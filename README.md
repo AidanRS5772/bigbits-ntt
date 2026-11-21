@@ -95,6 +95,15 @@ fn main() {
 The first line it prints is `c[0] = 0x0 0000000000000002 fffffffffffffffd`, which is
 3 · (2^64 − 1).
 
+## Using it
+
+It is not on crates.io, so name a commit of this repository:
+
+```toml
+[dependencies]
+bigbits-ntt = { git = "https://github.com/AidanRS5772/bigbits-ntt", rev = "<a commit>" }
+```
+
 ## Building
 
 ```

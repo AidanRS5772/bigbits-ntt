@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Number-theoretic transforms mod three 63-bit primes with 5-smooth sizes, and their CRT"
 readme = "README.md"
+repository = "https://github.com/AidanRS5772/bigbits-ntt"
 publish = false
 
 [dependencies]
