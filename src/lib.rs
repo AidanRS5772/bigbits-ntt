@@ -1,6 +1,8 @@
-//! Number-theoretic transforms mod three 63-bit primes, of any 5-smooth size: radix-2, -3 and -5
-//! butterflies on Montgomery arithmetic, twiddle tables kept per thread, one prime's cyclic
-//! convolution, and the CRT that turns a coefficient's three residues into its three limbs.
+//! Number-theoretic transforms mod a pool of primes under 2^30, at 1, 3, 5, 9 or 15 times a
+//! power of two points: radix-2, -3 and -5 butterflies on Shoup's multiply (a rounded form of
+//! it on AArch64) and Harvey's lazy forms, in lanes of a vector where the target has them,
+//! twiddle tables kept for the process, one prime's cyclic convolution, and the CRT that turns
+//! a coefficient's five or six residues into its three limbs.
 //!
 //! Nothing here reads a tuning knob or takes scratch of its own: a caller passes the pool gates
 //! ([`Gates`]) and the buffers.
@@ -16,6 +18,8 @@ mod transform;
 mod twiddles;
 
 #[cfg(test)]
+mod profile;
+#[cfg(test)]
 mod tests;
 
 pub use convolution::*;
@@ -25,9 +29,8 @@ pub use size::*;
 pub use transform::*;
 pub use twiddles::*;
 
-/// The lengths past which a transform splits its work on rayon's pool. `ntt_scratch_len` reads
-/// them too: a step that splits gives each part scratch of its own, so a transform and the
-/// scratch sized for it must take the same gates.
+/// The lengths past which a transform splits its work on rayon's pool. A transform is in place
+/// and takes no scratch, so the gates decide nothing else.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gates {
     /// Points past which a convolution runs its two forward transforms side by side.
@@ -36,6 +39,9 @@ pub struct Gates {
     pub par_radix3: usize,
     /// Points past which a radix-5 step runs its five.
     pub par_radix5: usize,
+    /// Points past which the power-of-two core runs its four quarters side by side, and a pass
+    /// over all of it is split into stretches across the pool.
+    pub par_core: usize,
 }
 
 impl Gates {
@@ -44,6 +50,7 @@ impl Gates {
         par: usize::MAX,
         par_radix3: usize::MAX,
         par_radix5: usize::MAX,
+        par_core: usize::MAX,
     };
 }
 
@@ -60,4 +67,14 @@ where
         return (a(), b());
     }
     rayon::join(a, b)
+}
+
+// a and b side by side where `par`, in turn otherwise.
+fn join_if(par: bool, a: impl FnOnce() + Send, b: impl FnOnce() + Send) {
+    if par {
+        join(a, b);
+    } else {
+        a();
+        b();
+    }
 }
