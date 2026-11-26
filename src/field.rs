@@ -1,16 +1,31 @@
-//! The pool's primes and arithmetic mod each: Montgomery's form for constants and the pointwise
-//! product, Shoup's multiply by a known factor, the butterflies' lazy forms, all over the lanes of
-//! a vector.
+//! Primes, modular arithmetic, and the vector lanes the kernels run on.
 use super::twiddles::{DynNTTCache32, DynNTTCache64};
 use std::marker::PhantomData;
-use std::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
 pub(crate) const NTT_RADIX_CNT: usize = 3;
 
 pub(crate) const NTT_RADIX: [usize; NTT_RADIX_CNT] = [2, 3, 5];
 
-/// The odd parts a transform's length may have: a length is one of these times a power of two.
+/// Odd parts of the pool's transform lengths: a length is one of these times a power of two.
 pub const NTT_ODD_PARTS: [usize; 5] = [1, 3, 5, 9, 15];
+
+/// The 60-bit tier's odd parts: the pool's and 7.
+pub const NTT_ODD_PARTS64: [usize; 6] = [1, 3, 5, 7, 9, 15];
+
+// The pool's sizes are a subset of the 60-bit tier's.
+const _: () = {
+    let mut i = 0;
+    while i < NTT_ODD_PARTS.len() {
+        let mut found = false;
+        let mut j = 0;
+        while j < NTT_ODD_PARTS64.len() {
+            found |= NTT_ODD_PARTS64[j] == NTT_ODD_PARTS[i];
+            j += 1;
+        }
+        assert!(found);
+        i += 1;
+    }
+};
 
 pub const fn exp_cnt(mut p: u64) -> [usize; NTT_RADIX_CNT] {
     let mut exp = [0; NTT_RADIX_CNT];
@@ -26,7 +41,7 @@ pub const fn exp_cnt(mut p: u64) -> [usize; NTT_RADIX_CNT] {
     return exp;
 }
 
-// Whether a prime whose P - 1 holds these powers of 2, 3 and 5 has transforms of odd part `odd`.
+// Whether a prime with these powers of 2, 3 and 5 in p - 1 has transforms of odd part `odd`.
 pub const fn odd_part_fits(odd: usize, exp: [usize; NTT_RADIX_CNT]) -> bool {
     match odd {
         1 => true,
@@ -65,15 +80,24 @@ pub const fn mod_pow32(a: u32, mut exp: u64, p: u32) -> u32 {
     result
 }
 
-// A size's odd part, by its place in `NTT_ODD_PARTS`, and its twos. None for what is no size.
+// A size's index in `NTT_ODD_PARTS` and its twos; None for a non-size.
 pub(crate) const fn size_parts(size: usize) -> Option<(usize, usize)> {
+    parts_among(size, &NTT_ODD_PARTS)
+}
+
+// The same over `NTT_ODD_PARTS64`.
+pub(crate) const fn size_parts64(size: usize) -> Option<(usize, usize)> {
+    parts_among(size, &NTT_ODD_PARTS64)
+}
+
+const fn parts_among(size: usize, odds: &[usize]) -> Option<(usize, usize)> {
     if size == 0 {
         return None;
     }
     let twos = size.trailing_zeros() as usize;
     let mut part = 0;
-    while part < NTT_ODD_PARTS.len() {
-        if NTT_ODD_PARTS[part] == size >> twos {
+    while part < odds.len() {
+        if odds[part] == size >> twos {
             return Some((part, twos));
         }
         part += 1;
@@ -81,19 +105,18 @@ pub(crate) const fn size_parts(size: usize) -> Option<(usize, usize)> {
     None
 }
 
-/// A prime of the pool: its value and its place in the pool. The pool is fixed, so the trait
-/// is sealed: its constants and tables are `Prime32`'s, which the crate keeps.
+/// A prime of the pool. Sealed: its constants and tables are `Prime32`'s.
 pub trait NTTPrime32: Prime32 + Send + Sync {
     const P: u32 = Self::PRIME;
     const IDX: usize;
 }
 
-// What the crate knows of a pool prime, all of it worked out from the prime when compiled.
+// A pool prime's constants, all compile-time.
 pub trait Prime32: Sized + 'static {
-    // Between 2^29 and 2^30: four times it fits a lane, which the lazy forms need.
+    // In (2^29, 2^30): 4p fits a lane.
     const PRIME: u32;
     const EXP: [usize; NTT_RADIX_CNT] = exp_cnt(Self::PRIME as u64 - 1);
-    // The largest transform the prime has: its largest odd part times every 2 in P - 1.
+    // The largest transform: the largest odd part times every 2 in p - 1.
     const MAX_SIZE: u64 = {
         let (mut odd, mut idx) = (1u64, 0);
         while idx < NTT_ODD_PARTS.len() {
@@ -109,14 +132,13 @@ pub trait Prime32: Sized + 'static {
     const R_SQR: u32 = mod_mul32(Self::R, Self::R, Self::PRIME);
     const R_CUB: u32 = mod_mul32(Self::R, Self::R_SQR, Self::PRIME);
 
-    // The process's twiddle tables for the prime.
     fn cache() -> &'static DynNTTCache32<Self>
     where
         Self: NTTPrime32;
 }
 
-// The pool: each prime's index, type, twiddle cache and value; `$m` is handed the list. The
-// cheapest pool of the fewest primes that keeps the guarantee (`examples/pool_search.rs`).
+// The pool, handed to `$m`: index, type, table cache, value. The fewest, cheapest primes that keep
+// the size guarantee (`examples/pool_search.rs`).
 macro_rules! ntt_pool {
     ($m:ident) => {
         $m! {
@@ -175,7 +197,7 @@ macro_rules! pool_primes {
 }
 ntt_pool!(pool_primes);
 
-/// A factor known ahead and the second word this target's multiply by it wants (`factor`).
+/// A known factor and its second word for this target's multiply (`factor`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Shoup {
     pub w: u32,
@@ -200,13 +222,13 @@ pub(crate) const fn rounded_pre(w: u32, p: u32) -> u32 {
     rounded_from(shoup_pre(w, p))
 }
 
-// `rounded_pre` from `shoup_pre`, for what has the one already.
+// `rounded_pre` from `shoup_pre`.
 #[inline(always)]
 pub(crate) const fn rounded_from(floor: u32) -> u32 {
     ((floor as u64 + 1) >> 1) as u32
 }
 
-// The word a multiply wants beside a known factor w: the rounded one's or Shoup's.
+// The second word for the rounded multiply or for Shoup's.
 #[inline(always)]
 pub(crate) const fn factor_as(rounded: bool, w: u32, p: u32) -> u32 {
     if rounded {
@@ -216,15 +238,13 @@ pub(crate) const fn factor_as(rounded: bool, w: u32, p: u32) -> u32 {
     }
 }
 
-/// The word kept beside a known factor w on this target (the tables' second words, every
-/// `Shoup`): the one the target's policy (`Red`) multiplies by.
+/// The second word this target's policy (`Red`) multiplies by: every table's and `Shoup`'s.
 #[inline(always)]
 pub(crate) const fn factor(w: u32, p: u32) -> u32 {
     factor_as(<Red as Reduce>::ROUNDED, w, p)
 }
 
-/// w d mod p as a signed value in (-p, p), for signed d and f = `rounded_pre(w)`: d w less p times
-/// the rounded product of d and f over 2^31.
+/// w d mod p, signed in (-p, p), for signed d and f = `rounded_pre(w)`.
 #[inline(always)]
 #[cfg(test)]
 pub(crate) const fn mul_rounded(d: u32, w: u32, f: u32, p: u32) -> u32 {
@@ -239,37 +259,36 @@ pub(crate) const fn mul_shoup(x: u32, w: u32, wp: u32, p: u32) -> u32 {
     w.wrapping_mul(x).wrapping_sub(q.wrapping_mul(p))
 }
 
-/// A limb mod p in [0, 2p): its high half times 2^32, by Shoup's multiply, and its low half.
+/// A limb mod p in [0, 2p).
 #[inline(always)]
 pub(crate) fn limb_residue<P: NTTPrime32>(limb: u64) -> u32 {
     let m = Modulus::<u32>::new::<P>();
     load_residue::<u32, P>(limb as u32, (limb >> 32) as u32, &m)
 }
 
-// Lanes of u32 and the arithmetic the kernels are written in. A lane on its own (`u32`) is the
-// scalar form every vector form must agree with.
+// u32 lanes and the operations kernels are written in. `u32` alone is the scalar form every vector
+// form must match.
 pub(crate) trait Lanes: Copy {
     const N: usize;
-    // Whether a table's second words are worked out in these lanes (`factors_on`): not in
-    // WebAssembly's, nor a lane at a time.
+    // Whether tables' second words are computed in these lanes (`factors_on`): not in WebAssembly's
+    // or one lane.
     const FACTORS_IN_LANES: bool;
     fn splat(x: u32) -> Self;
     unsafe fn load(src: *const u32) -> Self;
     unsafe fn store(self, dst: *mut u32);
-    // Wrapping, as the lazy forms' subtractions rely on.
+    // Wrapping.
     fn vadd(self, rhs: Self) -> Self;
     fn vsub(self, rhs: Self) -> Self;
     fn vmin(self, rhs: Self) -> Self;
     fn mul_lo(self, rhs: Self) -> Self;
     fn mul_hi(self, rhs: Self) -> Self;
-    // The lanes as signed: their product over 2^31, rounded (the half up). Only the forms of a
-    // target whose policy multiplies this way have it (`Rounded`, on AArch64).
+    // Signed lanes: their product over 2^31, rounded half up. Only for the rounded policy's target
+    // (AArch64).
     #[cfg_attr(all(not(target_arch = "aarch64"), not(test)), allow(dead_code))]
     fn mul_hi_rd(self, _rhs: Self) -> Self {
         unreachable!("this target's policy does not multiply by a rounding high multiply")
     }
-    // The lanes as signed, for the same forms: twice their product over 2^32, rounded down,
-    // and half their difference.
+    // Signed, for the same target: twice the product over 2^32 rounded down; half the difference.
     #[cfg_attr(all(not(target_arch = "aarch64"), not(test)), allow(dead_code))]
     fn mul_hi_dbl(self, _rhs: Self) -> Self {
         unreachable!("this target's policy does not multiply by a doubling high multiply")
@@ -278,18 +297,16 @@ pub(crate) trait Lanes: Copy {
     fn half_sub(self, _rhs: Self) -> Self {
         unreachable!("this target's policy takes no half differences")
     }
-    // Whether every lane is under `bound`: for the debug checks of the lazy forms' ranges.
+    // Whether every lane is under `bound` (debug range checks).
     fn all_lt(self, bound: u32) -> bool;
-    // For a layer whose halves, of H points, are shorter than a vector: two vectors of points to
-    // every block's first halves and second halves, and back. H is a power of two under N.
+    // For a layer with halves of H < N points: two vectors to every block's first and second
+    // halves, and back.
     fn split<const H: usize>(a: Self, b: Self) -> (Self, Self);
     fn join<const H: usize>(x: Self, y: Self) -> (Self, Self);
-    // N limbs' low halves and their high halves, a limb a lane, in the limbs' order.
+    // N limbs' low and high halves, a limb a lane, in order.
     unsafe fn load_limbs(src: *const u64) -> (Self, Self);
-    // The lanes in the opposite order.
     fn reverse(self) -> Self;
-    // A hint that the lanes at `ptr` are about to be read. It reads nothing, so any address
-    // will do and giving none is right too: only NEON's is measured, so only NEON gives one.
+    // A hint that `ptr` is about to be read. Only NEON's is measured, so only NEON gives one.
     #[inline(always)]
     fn prefetch(_ptr: *const u32) {}
 }
@@ -297,8 +314,20 @@ pub(crate) trait Lanes: Copy {
 // The most lanes a vector has.
 pub(crate) const MAX_LANES: usize = 16;
 
-// `Lanes::split` as a table, for lanes that shuffle by one: which of two vectors' 2N points go to
-// each lane of the first halves' vector ([0]) and the second halves' ([1]).
+// A hint that `ptr` is about to be read. Only AArch64 gives one.
+#[inline(always)]
+pub(crate) fn ahead<T>(ptr: *const T) {
+    // SAFETY: a prefetch faults on no address and writes nothing.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) ptr, options(nostack, preserves_flags, readonly))
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = ptr;
+}
+
+// `Lanes::split` as a table for one-permute lanes: the points (of 2N) each lane of the first-halves
+// ([0]) and second-halves ([1]) vector takes.
 #[cfg(any(target_arch = "x86_64", test))]
 pub(crate) const fn split_lanes<const N: usize>(h: usize) -> [[u32; N]; 2] {
     let mut out = [[0; N]; 2];
@@ -314,14 +343,14 @@ pub(crate) const fn split_lanes<const N: usize>(h: usize) -> [[u32; N]; 2] {
     out
 }
 
-// `Lanes::join` as a table: where each point of the first vector ([0]) and the second ([1])
-// comes back from, a lane of the first halves' vector, or N plus a lane of the second halves'.
+// `Lanes::join` as a table: where each point of the first ([0]) and second ([1]) vector comes from,
+// a first-halves lane or N plus a second-halves lane.
 #[cfg(any(target_arch = "x86_64", test))]
 pub(crate) const fn join_lanes<const N: usize>(h: usize) -> [[u32; N]; 2] {
     let mut out = [[0; N]; 2];
     let mut point = 0;
     while point < 2 * N {
-        // Its block's place among the blocks, times a half, plus its place in its half.
+        // Block index times a half, plus place in the half.
         let lane = point / (2 * h) * h + point % h;
         let from = if point % (2 * h) < h { lane } else { N + lane };
         out[point / N][point % N] = from as u32;
@@ -330,11 +359,11 @@ pub(crate) const fn join_lanes<const N: usize>(h: usize) -> [[u32; N]; 2] {
     out
 }
 
-// The most lanes the kernels may take: the machine's widest unless capped.
+// The kernels' lane cap; `usize::MAX` for the widest.
 static LANES_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 
-/// Caps the lanes the kernels run in, for the whole process, to time one form against another.
-/// `usize::MAX` lifts it. Every form gives the same values.
+/// Caps the kernels' lanes process-wide, to time one form against another (`usize::MAX` lifts it).
+/// Every form gives the same values.
 #[doc(hidden)]
 pub fn set_ntt_lanes_cap(cap: usize) {
     LANES_CAP.store(cap, std::sync::atomic::Ordering::Relaxed);
@@ -365,8 +394,8 @@ pub fn ntt_lanes() -> usize {
     }
 }
 
-// The vector lanes of a target that has one form of them, known when the crate is built:
-// NEON, WebAssembly's SIMD, or none. x86-64 has two and asks the CPU.
+// The one vector form of targets with one: NEON, WebAssembly's SIMD, or none. x86-64 picks between
+// two at run time.
 #[cfg(target_arch = "aarch64")]
 pub(crate) type Vector = Neon;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -483,7 +512,7 @@ impl Lanes for Neon {
     fn mul_lo(self, rhs: Self) -> Self {
         unsafe { Neon(core::arch::aarch64::vmulq_u32(self.0, rhs.0)) }
     }
-    // The two widening multiplies' products, and of each its high half.
+    // High halves of the two widening products.
     #[inline(always)]
     fn mul_hi(self, rhs: Self) -> Self {
         use core::arch::aarch64::*;
@@ -493,8 +522,8 @@ impl Lanes for Neon {
             Neon(vuzp2q_u32(vreinterpretq_u32_u64(lo), vreinterpretq_u32_u64(hi)))
         }
     }
-    // One instruction: the signed, saturating, rounding, doubling high multiply. It saturates
-    // only for -2^31 by -2^31, and a factor is positive.
+    // One instruction (signed saturating rounding doubling high multiply). It saturates only at
+    // -2^31 by -2^31, and factors are positive.
     #[inline(always)]
     fn mul_hi_rd(self, rhs: Self) -> Self {
         use core::arch::aarch64::*;
@@ -503,7 +532,7 @@ impl Lanes for Neon {
             Neon(vreinterpretq_u32_s32(high))
         }
     }
-    // One instruction each. The multiply saturates only for -2^31 by -2^31.
+    // One instruction each; the multiply saturates only at -2^31 by -2^31.
     #[inline(always)]
     fn mul_hi_dbl(self, rhs: Self) -> Self {
         use core::arch::aarch64::*;
@@ -522,10 +551,7 @@ impl Lanes for Neon {
     }
     #[inline(always)]
     fn prefetch(ptr: *const u32) {
-        // SAFETY: a prefetch faults on no address and writes nothing.
-        unsafe {
-            core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) ptr, options(nostack, preserves_flags, readonly));
-        }
+        ahead(ptr)
     }
     #[inline(always)]
     fn all_lt(self, bound: u32) -> bool {
@@ -581,8 +607,7 @@ impl Lanes for Neon {
     }
 }
 
-// AVX2: eight lanes. Only to be used where the CPU has it (`ntt_lanes` asks), and inside a
-// function compiled for it, which is where these inline.
+// AVX2: eight lanes. Only inside a function compiled for it, where the CPU has it (`ntt_lanes`).
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 pub(crate) struct Avx2(core::arch::x86_64::__m256i);
@@ -619,8 +644,8 @@ impl Lanes for Avx2 {
     fn mul_lo(self, rhs: Self) -> Self {
         unsafe { Avx2(core::arch::x86_64::_mm256_mullo_epi32(self.0, rhs.0)) }
     }
-    // The widening multiply takes the even lanes: once as they lie, once with the odd lanes
-    // shifted down, and the two sets of high halves interleaved.
+    // The widening multiply takes even lanes: once as they are, once with odd lanes shifted down;
+    // the high halves interleaved.
     #[inline(always)]
     fn mul_hi(self, rhs: Self) -> Self {
         use core::arch::x86_64::*;
@@ -636,8 +661,8 @@ impl Lanes for Avx2 {
         unsafe { self.store(lanes.as_mut_ptr()) };
         lanes.iter().all(|&lane| lane < bound)
     }
-    // H = 4: the low halves and the high. H = 2 and H = 1: the same within each half of a vector,
-    // so the lanes come out in an order of their own, which a layer's twiddles follow.
+    // H = 4: low halves and high. H = 2, 1: the same within each 128-bit half, so lanes come out in
+    // an order of their own, which the layer's twiddles follow.
     #[inline(always)]
     fn split<const H: usize>(a: Self, b: Self) -> (Self, Self) {
         use core::arch::x86_64::*;
@@ -678,8 +703,8 @@ impl Lanes for Avx2 {
             }
         }
     }
-    // The even lanes of two vectors of limbs are the low halves, the odd the high: the shuffle
-    // takes them within each half of a vector, and the permute puts the limbs back in order.
+    // Even lanes of two limb vectors are the low halves, odd the high: shuffle within each 128-bit
+    // half, then permute the limbs back in order.
     #[inline(always)]
     unsafe fn load_limbs(src: *const u64) -> (Self, Self) {
         use core::arch::x86_64::*;
@@ -702,8 +727,8 @@ impl Lanes for Avx2 {
     }
 }
 
-// AVX-512: sixteen lanes, from AVX-512F alone. Under the same terms as `Avx2`. Its shuffles are
-// one two-source permute each, on `split_lanes` and `join_lanes`.
+// AVX-512: sixteen lanes, AVX-512F alone, used as `Avx2` is. Each shuffle is one two-source permute
+// on `split_lanes`/`join_lanes`.
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 pub(crate) struct Avx512(core::arch::x86_64::__m512i);
@@ -715,7 +740,7 @@ impl Avx512 {
     const JOIN: [[[u32; 16]; 2]; 4] = [join_lanes(1), join_lanes(2), join_lanes(4), join_lanes(8)];
     const REVERSE: [u32; 16] = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
 
-    // Each lane of the two results from the lane of a or (16 and up) of b that `table` names.
+    // Each result lane from the lane of a (or b, from 16) that `table` names.
     #[inline(always)]
     fn permute2(a: Self, b: Self, table: &[[u32; 16]; 2]) -> (Self, Self) {
         use core::arch::x86_64::*;
@@ -762,8 +787,7 @@ impl Lanes for Avx512 {
     fn mul_lo(self, rhs: Self) -> Self {
         unsafe { Avx512(core::arch::x86_64::_mm512_mullo_epi32(self.0, rhs.0)) }
     }
-    // As AVX2's: the even lanes' products, the odd lanes' with them shifted down, and the high
-    // halves interleaved, the mask taking the odd lanes from the second.
+    // As AVX2's; the mask takes the odd lanes from the second.
     #[inline(always)]
     fn mul_hi(self, rhs: Self) -> Self {
         use core::arch::x86_64::*;
@@ -801,8 +825,7 @@ impl Lanes for Avx512 {
     }
 }
 
-// WebAssembly's SIMD: four lanes, where the module is built with `simd128` (a module either has
-// it or does not: there is nothing to ask at run time).
+// WebAssembly's SIMD: four lanes, when built with `simd128` (nothing to ask at run time).
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[derive(Clone, Copy)]
 pub(crate) struct Wasm(core::arch::wasm32::v128);
@@ -839,7 +862,7 @@ impl Lanes for Wasm {
     fn mul_lo(self, rhs: Self) -> Self {
         Wasm(core::arch::wasm32::u32x4_mul(self.0, rhs.0))
     }
-    // The two widening multiplies' products, and of each its high half: the odd 32-bit lanes.
+    // High halves of the two widening products: the odd 32-bit lanes.
     #[inline(always)]
     fn mul_hi(self, rhs: Self) -> Self {
         use core::arch::wasm32::*;
@@ -881,8 +904,7 @@ impl Lanes for Wasm {
             _ => unreachable!(),
         }
     }
-    // Four limbs are eight 32-bit lanes, low half first (WebAssembly is little-endian): the
-    // even ones and the odd.
+    // Four limbs are eight lanes, low half first (little-endian): the even and the odd.
     #[inline(always)]
     unsafe fn load_limbs(src: *const u64) -> (Self, Self) {
         Self::split::<1>(Self::load(src as *const u32), Self::load(src.add(2) as *const u32))
@@ -928,7 +950,7 @@ macro_rules! by_arch {
 }
 pub(crate) use by_arch;
 
-// A prime across the lanes: p, 2p, and p itself for the debug checks.
+// p and 2p across the lanes, and p for debug checks.
 #[derive(Clone, Copy)]
 pub(crate) struct Modulus<V> {
     pub p: V,
@@ -965,19 +987,15 @@ pub(crate) fn shoup_under<V: Lanes>(x: V, w: V, wp: V, p: V) -> V {
     r.vmin(r.vsub(p))
 }
 
-// How a butterfly keeps its values in range and multiplies by a known factor: Harvey's lazy
-// forms. A value is narrow ([0, 2p)) or wide ([0, 4p), which fits a lane). The sums are shared:
-//   add, sub: narrow, narrow -> wide        fold: wide -> narrow        narrow: any lane -> narrow
-// The products are the policy's, each taking a factor w with its second word f and giving a
-// narrow value, and each named for what it takes, as the rounded multiply wants a signed lane:
-//   mul_diff: (a - b) w and mul_sum: (a + b) w, of narrow a and b        mul_wide: x w, of wide x
-//   sub_mul: acc - x w, wide, of narrow acc and x under 2^31 (the CRT's step)
-//   gs, ct: the radix-2 butterflies whole, narrow to narrow and wide to wide
-//   pointwise: a b / 2^32, wide, of narrow a and b and no known factor
-// A debug build checks each step's range.
+// Harvey's lazy forms: how a butterfly keeps values in range and multiplies by a known factor w
+// with second word f. Narrow is [0, 2p), wide [0, 4p).
+// Shared: add, sub (narrow, narrow -> wide), fold (wide -> narrow), narrow (any lane -> narrow).
+// The policy's, each giving narrow: mul_diff (a - b) w and mul_sum (a + b) w of narrow a, b;
+// mul_wide x w of wide x; sub_mul acc - x w (wide) of narrow acc and x < 2^31, the CRT's step; gs
+// and ct, the radix-2 butterflies, narrow to narrow and wide to wide; pointwise a b / 2^32 (wide)
+// of narrow a, b. Debug builds check every range.
 pub(crate) trait Reduce {
-    // Whether the products are the rounded multiply's (second word round(w 2^31 / p)) or Shoup's
-    // (floor(w 2^32 / p)).
+    // Whether products use the rounded multiply (round(w 2^31 / p)) or Shoup's (floor(w 2^32 / p)).
     const ROUNDED: bool;
 
     fn mul_diff<V: Lanes>(a: V, b: V, w: V, f: V, m: &Modulus<V>) -> V;
@@ -987,8 +1005,7 @@ pub(crate) trait Reduce {
     // (x, y) -> (x + y w, x - y w), wide to wide.
     fn ct<V: Lanes>(x: V, y: V, w: V, f: V, m: &Modulus<V>) -> (V, V);
 
-    // a b / 2^32, wide, of narrow a and b: the pointwise product. `p_inv` is p's inverse mod
-    // 2^32 (the negative of `NTTPrime32::P_INV`).
+    // a b / 2^32, wide, of narrow a and b. `p_inv` is p's inverse mod 2^32 (minus `P_INV`).
     fn pointwise<V: Lanes>(a: V, b: V, p_inv: V, m: &Modulus<V>) -> V;
 
     // (x, y) -> (x + y, (x - y) w), narrow to narrow.
@@ -1017,7 +1034,7 @@ pub(crate) trait Reduce {
         a.vadd(m.p2).vsub(b)
     }
 
-    // A lane is under 2^32, which is under 8p: one correction by 4p, then one by 2p.
+    // Any lane is under 8p: one correction by 4p, then one by 2p.
     #[inline(always)]
     fn narrow<V: Lanes>(x: V, m: &Modulus<V>) -> V {
         let x = x.vmin(x.vsub(m.p2.vadd(m.p2)));
@@ -1025,8 +1042,7 @@ pub(crate) trait Reduce {
     }
 }
 
-// Products by Shoup's multiply: f is floor(w 2^32 / p) and the multiply takes any lane, so a
-// product is the sum or difference, then the multiply.
+// Shoup's multiply takes any lane, so a product is the sum or difference, then the multiply.
 #[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
 pub(crate) struct Lazy;
 
@@ -1074,8 +1090,8 @@ impl Reduce for Lazy {
     }
 }
 
-// Products by the rounded multiply: it takes a signed lane to a signed value in (-p, p), which p
-// added makes narrow. A difference of two narrow values is signed already.
+// The rounded multiply takes a signed lane to (-p, p), which p added makes narrow. A difference of
+// narrow values is already signed.
 #[cfg_attr(all(not(target_arch = "aarch64"), not(test)), allow(dead_code))]
 pub(crate) struct Rounded;
 
@@ -1116,8 +1132,8 @@ impl Reduce for Rounded {
         acc.vadd(m.p).vsub(Self::signed(x, w, f, m))
     }
 
-    // Montgomery's reduction on the signed doubling high multiply: a b / 2^32 mod p in (-p / 2, 3p
-    // / 2), which p added makes wide.
+    // Montgomery's reduction on the doubling high multiply: in (-p/2, 3p/2), which p added makes
+    // wide.
     #[inline(always)]
     fn pointwise<V: Lanes>(a: V, b: V, p_inv: V, m: &Modulus<V>) -> V {
         debug_assert!(a.all_lt(2 * m.q) && b.all_lt(2 * m.q));
@@ -1125,7 +1141,7 @@ impl Reduce for Rounded {
         a.mul_hi_dbl(b).half_sub(quotient.mul_hi_dbl(m.p)).vadd(m.p)
     }
 
-    // The product stays signed: x and p, plus it and less it.
+    // The product stays signed: x + p, plus and minus it.
     #[inline(always)]
     fn ct<V: Lanes>(x: V, y: V, w: V, f: V, m: &Modulus<V>) -> (V, V) {
         debug_assert!(y.all_lt(4 * m.q));
@@ -1135,14 +1151,14 @@ impl Reduce for Rounded {
     }
 }
 
-// The policy the kernels run with, which is the one `factor` makes the tables for.
+// The kernels' policy, which `factor` makes the tables for.
 #[cfg(target_arch = "aarch64")]
 pub(crate) type Red = Rounded;
 #[cfg(not(target_arch = "aarch64"))]
 pub(crate) type Red = Lazy;
 
-// A limb's residue, narrow, from its two halves: the high one times 2^32 mod p, by Shoup's
-// multiply under every policy, as it is any lane at all.
+// A limb's narrow residue from its halves. The high one is times 2^32 by Shoup's multiply under
+// every policy, since it is any lane.
 #[inline(always)]
 pub(crate) fn load_residue<V: Lanes, P: NTTPrime32>(lo: V, hi: V, m: &Modulus<V>) -> V {
     let (r, rp) = Montgomery::<P>::SHOUP_R;
@@ -1191,12 +1207,6 @@ pub(crate) const fn sub_mod(a: u32, b: u32, p: u32) -> u32 {
     diff.wrapping_add(p & mask)
 }
 
-#[inline(always)]
-pub(crate) const fn neg_mod(a: u32, p: u32) -> u32 {
-    let mask = ((a != 0) as u32).wrapping_neg();
-    p.wrapping_sub(a) & mask
-}
-
 impl<P: NTTPrime32> Montgomery<P> {
     const fn raw(val: u32) -> Self {
         Montgomery { val, _phantom: PhantomData }
@@ -1206,7 +1216,7 @@ impl<P: NTTPrime32> Montgomery<P> {
 
     pub(super) const HALF: Self = Self::to((P::P as u64 + 1) / 2);
 
-    pub(super) const G: Self = Self::prim_root();
+    pub(super) const G: Self = Self::to(generator(P::P as u64, &NTT_ODD_PARTS));
 
     // A primitive cube root of one, where P - 1 has a 3.
     pub(super) const G3: Self = Self::G.pow((P::P as u64 - 1) / 3);
@@ -1214,8 +1224,8 @@ impl<P: NTTPrime32> Montgomery<P> {
     // A primitive fifth root, where it has a 5.
     pub(super) const G5: Self = Self::G.pow((P::P as u64 - 1) / 5);
 
-    // The roots of one the tables are made of: at [i][k], a primitive root of order
-    // NTT_ODD_PARTS[i] 2^k (0 where the prime has no such size), every one a power of G.
+    // Roots of one the tables are made of: [i][k] has order NTT_ODD_PARTS[i] 2^k (0 where the prime
+    // has no such size), each a power of G.
     pub(super) const ROOTS: [[u32; 32]; NTT_ODD_PARTS.len()] = {
         let mut roots = [[0; 32]; NTT_ODD_PARTS.len()];
         let mut i = 0;
@@ -1239,7 +1249,7 @@ impl<P: NTTPrime32> Montgomery<P> {
         roots
     };
 
-    // 2^32 mod p, a limb's high half's weight, and its factor for Shoup's multiply.
+    // 2^32 mod p (a limb's high-half weight) and its Shoup factor.
     pub(super) const SHOUP_R: (u32, u32) = (P::R, shoup_pre(P::R, P::P));
 
     // The radix-3 butterfly's constant: G3.
@@ -1275,24 +1285,6 @@ impl<P: NTTPrime32> Montgomery<P> {
 
     const fn const_sub(self, rhs: Self) -> Self {
         Self::raw(sub_mod(self.val, rhs.val, P::P))
-    }
-
-    // The least g past 1 whose order holds every 2, 3 and 5 of P - 1, so g to the (P - 1) / n
-    // is a primitive n-th root for each size n the prime has.
-    const fn prim_root() -> Self {
-        let mut g = Montgomery::ONE;
-        let mut found = false;
-        while !found {
-            g = g.const_add(Self::ONE);
-            found = true;
-            let mut idx = 0;
-            while idx < NTT_RADIX_CNT && found {
-                let q = NTT_RADIX[idx] as u64;
-                found &= P::EXP[idx] == 0 || g.pow((P::P as u64 - 1) / q).val != P::R;
-                idx += 1;
-            }
-        }
-        return g;
     }
 
     /// Any limb's Montgomery form: its low half by R^2 and its high half by R^3.
@@ -1342,38 +1334,8 @@ impl<P: NTTPrime32> PartialEq for Montgomery<P> {
 
 impl<P: NTTPrime32> Eq for Montgomery<P> {}
 
-// Each operator and its assigning form, from the const form of the same.
-macro_rules! montgomery_ops {
-    ($($op:ident $f:ident $assign:ident $f_assign:ident $by:ident;)*) => {$(
-        impl<P: NTTPrime32> $op for Montgomery<P> {
-            type Output = Self;
-            fn $f(self, rhs: Self) -> Self {
-                self.$by(rhs)
-            }
-        }
-
-        impl<P: NTTPrime32> $assign for Montgomery<P> {
-            fn $f_assign(&mut self, rhs: Self) {
-                *self = self.$by(rhs);
-            }
-        }
-    )*};
-}
-montgomery_ops! {
-    Add add AddAssign add_assign const_add;
-    Sub sub SubAssign sub_assign const_sub;
-    Mul mul MulAssign mul_assign const_mul;
-}
-
-impl<P: NTTPrime32> Neg for Montgomery<P> {
-    type Output = Self;
-    fn neg(self) -> Self {
-        Self::raw(neg_mod(self.val, P::P))
-    }
-}
-
-// The tier above the pool (`docs/ntt-60bit.md`): three primes under 2^60, whole 64-bit limbs
-// as coefficients, Montgomery's multiply with 2^64. Every item of it carries a 64.
+// The 60-bit tier (`docs/ntt-60bit.md`): three primes under 2^60 on whole limbs. Its items carry a
+// 64.
 
 /// p's inverse mod 2^64, for p odd.
 pub(crate) const fn inv_mod_2_64(p: u64) -> u64 {
@@ -1404,8 +1366,8 @@ pub(crate) const fn mod_pow64(a: u64, mut exp: u64, p: u64) -> u64 {
     result
 }
 
-/// a b / 2^64 mod p in (0, 2p), for any a and b under p: Montgomery's reduction without its last
-/// subtraction. What the tests hold the pointwise product to.
+/// a b / 2^64 mod p in (0, 2p) for a, b under p: lazy Montgomery, what the tests hold the pointwise
+/// product to.
 #[cfg(test)]
 pub(crate) const fn mont_mul_lazy64(a: u64, b: u64, p: u64, p_inv: u64) -> u64 {
     let t = mul_wide64(a, b);
@@ -1429,24 +1391,26 @@ pub(crate) const fn shoup64(w: u64, p: u64) -> u64 {
     (((w as u128) << 64) / p as u128) as u64
 }
 
-/// x w mod p in [0, 2p), for any x and for a root w under p with its second word wq
-/// (`shoup64`): three multiplies, where Montgomery's product of two unknowns is four.
+/// x w mod p in [0, 2p) for any x and a root w with second word wq (`shoup64`).
 #[inline(always)]
 pub(crate) const fn mul_shoup64(x: u64, [w, wq]: [u64; 2], p: u64) -> u64 {
     x.wrapping_mul(w).wrapping_sub(mul_hi64(x, wq).wrapping_mul(p))
 }
 
-// The least element whose order holds every 2, 3 and 5 of p - 1: each root a transform uses is
-// a power of it.
-const fn generator64(p: u64) -> u64 {
-    let exp = exp_cnt(p - 1);
+// The least g past 1 whose order holds every 2 of p - 1 and every one of these odd parts' (a
+// composite part adds nothing its primes do not): each root a transform uses is a power of it.
+const fn generator(p: u64, odds: &[usize]) -> u64 {
+    // Whether g's order holds the q's of p - 1.
+    const fn holds(g: u64, q: u64, p: u64) -> bool {
+        (p - 1) % q != 0 || mod_pow64(g, (p - 1) / q, p) != 1
+    }
     let mut g = 2;
     loop {
-        let mut found = true;
-        let mut idx = 0;
-        while idx < NTT_RADIX_CNT {
-            let q = NTT_RADIX[idx] as u64;
-            found &= exp[idx] == 0 || mod_pow64(g, (p - 1) / q, p) != 1;
+        let mut found = holds(g, 2, p);
+        // Past the odd part 1.
+        let mut idx = 1;
+        while idx < odds.len() {
+            found &= holds(g, odds[idx] as u64, p);
             idx += 1;
         }
         if found {
@@ -1456,54 +1420,52 @@ const fn generator64(p: u64) -> u64 {
     }
 }
 
-/// A prime of the 60-bit tier: its value and its index among the three. Sealed, as the pool's
-/// primes are.
+/// A 60-bit prime. Sealed, as the pool's are.
 pub trait NTTPrime64: Prime64 + Send + Sync {
     const P: u64 = Self::PRIME;
     const IDX: usize;
 }
 
-// What the crate knows of a 60-bit prime.
+// A 60-bit prime's constants.
 pub trait Prime64: Sized + 'static {
-    // Under 2^60: sixteen times it fits a word, which the lazy schedule rests on.
+    // In (2^59, 2^60): 16p fits a word (the lazy schedule) and a word is under 32p (the load, `F`).
     const PRIME: u64;
-    const EXP: [usize; NTT_RADIX_CNT] = exp_cnt(Self::PRIME - 1);
-    // The prime's inverse mod 2^64: the positive one, as `mont_mul_lazy64` takes it.
+    // p's positive inverse mod 2^64, as `mont_mul_lazy64` takes it.
     const P_INV: u64 = inv_mod_2_64(Self::PRIME);
     const R: u64 = ((1u128 << 64) % Self::PRIME as u128) as u64;
-    const G: u64 = generator64(Self::PRIME);
+    const G: u64 = generator(Self::PRIME, &NTT_ODD_PARTS64);
     // floor(2^123 / p), from which a root's second word is made with no division.
     const F: u64 = ((1u128 << 123) / Self::PRIME as u128) as u64;
-    // floor(2^72 / p): a word's top twelve bits times this, over 2^20, is the word over p or
-    // one less (`quotient_step64`).
+    // floor(2^72 / p), for `quotient_step64`.
     const M52: u64 = ((1u128 << 72) / Self::PRIME as u128) as u64;
-    // The 15th and the 9th roots of one, w^i at [i], each with its second word: an outer
-    // stage's constants and its blocks' twiddles.
+    // 15th and 9th roots of one, w^i at [i] with second words: outer stages' constants and blocks'
+    // twiddles.
     const W15: [[u64; 2]; 15] = unit_roots64::<Self, 15>();
     const W9: [[u64; 2]; 9] = unit_roots64::<Self, 9>();
-    // The radix-5 butterfly's five constants (`dft5` in `transform.rs`), each with its second
-    // word.
+    // The radix-5 butterfly's constants (`dft5`), with second words.
     const K5: [[u64; 2]; 5] = radix5_constants64::<Self>();
+    // The 7th roots of one, and the radix-7 butterfly's eight constants (`dft7`).
+    const W7: [[u64; 2]; 7] = unit_roots64::<Self, 7>();
+    const K7: [[u64; 2]; 8] = radix7_constants64::<Self>();
 
-    // The process's twiddle tables for the prime.
     fn cache() -> &'static DynNTTCache64<Self>
     where
         Self: NTTPrime64;
 }
 
-// Whether a word is brought under 2p by one step on its quotient or by conditional subtracts is the
-// target's (`preset.rs`).
+// Whether a word comes under 2p by one quotient step or by conditional subtracts: the target's
+// (`preset.rs`).
 pub(crate) use super::preset::QUOTIENT_STEP;
 
-// Any word x brought under 2p with two short multiplies: q, from x's top twelve bits times
-// floor(2^72 / p), is floor(x / p) or one less.
+// Any word x under 2p with two short multiplies: x's top twelve bits times floor(2^72 / p), over
+// 2^20, is floor(x / p) or one less.
 #[inline(always)]
 pub(crate) const fn quotient_step64(x: u64, m52: u64, p: u64) -> u64 {
     x - (((x >> 52) * m52) >> 20) * p
 }
 
-/// w^num for w the primitive den-th root of one that is a power of the prime's generator, as
-/// it is (not in Montgomery form). `den` divides Q::P - 1.
+/// w^num for w the primitive den-th root (a power of G), plain, not Montgomery. `den` divides p -
+/// 1.
 pub(crate) const fn root64<Q: Prime64>(num: u64, den: u64) -> u64 {
     debug_assert!((Q::PRIME - 1) % den == 0);
     mod_pow64(Q::G, (Q::PRIME - 1) / den * (num % den), Q::PRIME)
@@ -1514,8 +1476,8 @@ const fn shoup_pair64<Q: Prime64>(w: u64) -> [u64; 2] {
     [w, shoup64(w, Q::PRIME)]
 }
 
-/// The same for a root worked out at run time, with no division: floor(w F / 2^59) is the
-/// second word or up to two less, and what that leaves of w 2^64 says by how much.
+/// The same at run time with no division: floor(w F / 2^59) is the second word or up to two less,
+/// and the remainder says which.
 #[inline(always)]
 pub(crate) fn shoup_of64<Q: Prime64>(w: u64) -> [u64; 2] {
     let q = (mul_wide64(w, Q::F) >> 59) as u64;
@@ -1553,24 +1515,52 @@ const fn radix5_constants64<Q: Prime64>() -> [[u64; 2]; 5] {
     ]
 }
 
-/// w^num with its second word, for w the primitive den-th root of one, den one of 1, 3, 5, 9,
-/// 15.
+// With w the primitive seventh root, C_m = (w^m + w^-m) / 2, S_m = (w^m - w^-m) / 2 and
+// s = (S_1 + S_2 + S_4) / 3: -1/6, C_1 + 1/6, C_2 + 1/6, C_3 + 1/6, then s, S_1 - s, S_2 - s,
+// S_4 - s. Each half is a mean and three constants that sum to nothing.
+const fn radix7_constants64<Q: Prime64>() -> [[u64; 2]; 8] {
+    let p = Q::PRIME;
+    let half = (p + 1) / 2;
+    let sixth = mod_pow64(6, p - 2, p);
+    // (w^m + w^-m) / 2, or with `odd` (w^m - w^-m) / 2.
+    const fn part<Q: Prime64>(m: usize, odd: bool, half: u64) -> u64 {
+        let p = Q::PRIME;
+        let (up, down) = (Q::W7[m][0], Q::W7[7 - m][0]);
+        mod_mul64((up + if odd { p - down } else { down }) % p, half, p)
+    }
+    let s = [part::<Q>(1, true, half), part::<Q>(2, true, half), part::<Q>(4, true, half)];
+    let mean = mod_mul64((s[0] + s[1] + s[2]) % p, mod_pow64(3, p - 2, p), p);
+    let mut k = [[0; 2]; 8];
+    k[0] = shoup_pair64::<Q>(p - sixth);
+    k[4] = shoup_pair64::<Q>(mean);
+    let mut i = 0;
+    while i < 3 {
+        k[1 + i] = shoup_pair64::<Q>((part::<Q>(i + 1, false, half) + sixth) % p);
+        k[5 + i] = shoup_pair64::<Q>((s[i] + p - mean) % p);
+        i += 1;
+    }
+    k
+}
+
+/// w^num with its second word, for w the primitive den-th root, den one of 1, 3, 5, 7, 9, 15.
 #[inline(always)]
 pub(crate) fn unit_root64<Q: NTTPrime64>(num: usize, den: usize) -> [u64; 2] {
+    debug_assert!(matches!(den, 7 | 9) || 15 % den == 0, "no table holds the {den}th roots");
     match den {
+        7 => Q::W7[num % 7],
         9 => Q::W9[num % 9],
         _ => Q::W15[num * (15 / den) % 15],
     }
 }
 
-// The tier's primes: each one's index, type, twiddle cache and value. All three have
-// 45 2^48 dividing p - 1 and are 1 mod 2^32 (which only a GPU's reduction uses).
+// The 60-bit primes: index, type, table cache, value. All in (2^59, 2^60), with 315 2^45 dividing p
+// - 1, and 1 mod 2^32 (for a GPU reduction).
 macro_rules! ntt_primes64 {
     ($m:ident) => {
         $m! {
-            0 Q1 DYN_NTT_CACHE_Q1 861313428734607361;  // 17 * 2^50 * 3^2 * 5 + 1
-            1 Q2 DYN_NTT_CACHE_Q2 937311672446484481;  // 37 * 2^49 * 3^2 * 5 + 1
-            2 Q3 DYN_NTT_CACHE_Q3 1076641785918259201; // 17 * 2^48 * 3^2 * 5^2 + 1
+            0 Q1 DYN_NTT_CACHE_Q1 1086141566382243841; // 2^46 * 3^2 * 5 * 7^3 + 1
+            1 Q2 DYN_NTT_CACHE_Q2 809064636182691841;  // 73 * 2^45 * 3^2 * 5 * 7 + 1
+            2 Q3 DYN_NTT_CACHE_Q3 964227717094440961;  // 29 * 2^45 * 3^3 * 5 * 7 + 1
         }
     };
 }
@@ -1589,7 +1579,7 @@ macro_rules! primes64 {
             impl NTTPrime64 for $name {
                 const IDX: usize = $idx;
             }
-            const _: () = assert!($p < 1u64 << 60 && ($p - 1) % (45u64 << 48) == 0 && $p % (1u64 << 32) == 1);
+            const _: () = assert!($p > 1u64 << 59 && $p < 1u64 << 60 && ($p - 1) % (315u64 << 45) == 0 && $p % (1u64 << 32) == 1);
         )*
 
         /// The 60-bit tier's primes by index.
@@ -1598,8 +1588,8 @@ macro_rules! primes64 {
 }
 ntt_primes64!(primes64);
 
-// The high word of a b from the four products of their halves: what a vector does, and what
-// a word does where a 128-bit product is a call (every target without 64-bit registers).
+// The high word of a b from four half products: what vectors do, and words where a 128-bit product
+// is a call (targets without 64-bit registers).
 #[cfg(any(not(target_pointer_width = "64"), test))]
 #[inline(always)]
 pub(crate) const fn mul_hi_halves(a: u64, b: u64) -> u64 {
@@ -1610,7 +1600,7 @@ pub(crate) const fn mul_hi_halves(a: u64, b: u64) -> u64 {
     hh + (lh >> 32) + (hl >> 32) + (mid >> 32)
 }
 
-// a b whole: one multiply where the target has 64-bit registers, and of halves elsewhere.
+// a b whole: one multiply with 64-bit registers, half products elsewhere.
 #[inline(always)]
 pub(crate) const fn mul_wide64(a: u64, b: u64) -> u128 {
     #[cfg(target_pointer_width = "64")]
@@ -1623,18 +1613,16 @@ pub(crate) const fn mul_wide64(a: u64, b: u64) -> u128 {
     }
 }
 
-// The high word of a b.
 #[inline(always)]
 pub(crate) const fn mul_hi64(a: u64, b: u64) -> u64 {
     (mul_wide64(a, b) >> 64) as u64
 }
 
-// The 60-bit tier's lanes: one word, or a vector of 64-bit lanes. None of the vector sets has the
-// high half of a 64 by 64 product, so each makes it of four 32 by 32 ones. There is no NEON form.
+// The 60-bit tier's lanes: a word or a vector of 64-bit lanes. No vector set has a 64-bit high
+// multiply, so each builds it of four 32-bit ones. No NEON form.
 pub(crate) trait Lanes64: Copy {
     const N: usize;
-    // The lanes that what a vector leaves of a stretch is done in: half as many where the
-    // target has them, or one.
+    // Lanes for what a vector leaves of a stretch: half as many, or one.
     type Narrow: Lanes64;
     fn splat(x: u64) -> Self;
     unsafe fn load(src: *const u64) -> Self;
@@ -1642,8 +1630,8 @@ pub(crate) trait Lanes64: Copy {
     // Sums and differences wrap.
     fn vadd(self, rhs: Self) -> Self;
     fn vsub(self, rhs: Self) -> Self;
-    // Each lane under 2 kp brought under kp, for kp at most 2^63: the difference's sign says which,
-    // so no unsigned compare is needed.
+    // Each lane under 2kp brought under kp (kp at most 2^63), by the difference's sign: no unsigned
+    // compare needed.
     fn under(self, kp: Self) -> Self;
     // The low and the high word of the lanes' 128-bit products.
     fn mul_lo(self, rhs: Self) -> Self;
@@ -1653,16 +1641,15 @@ pub(crate) trait Lanes64: Copy {
     unsafe fn load2(src: *const u64) -> [Self; 2];
     unsafe fn load4(src: *const u64) -> [Self; 4];
     unsafe fn store4(x: [Self; 4], dst: *mut u64);
-    // The lanes in the opposite order.
     fn reverse(self) -> Self;
-    // Each lane under 16p brought under 2p, for the pointwise product: by conditional
-    // subtracts, or where `QUOTIENT_STEP` says by the step on its quotient.
+    // Each lane under 16p brought under 2p (the pointwise product): conditional subtracts, or the
+    // quotient step where `QUOTIENT_STEP`.
     #[inline(always)]
     fn settled<Q: Prime64>(self) -> Self {
         let p = Q::PRIME;
         self.under(Self::splat(8 * p)).under(Self::splat(4 * p)).under(Self::splat(2 * p))
     }
-    // The greatest lane: for the kernels' range checks, which only a debug build makes.
+    // The greatest lane, for debug range checks.
     fn top(self) -> u64 {
         let mut lanes = [0; MAX_LANES64];
         unsafe { self.store(lanes.as_mut_ptr()) };
@@ -1673,8 +1660,7 @@ pub(crate) trait Lanes64: Copy {
 // The most 64-bit lanes a vector has (AVX-512's).
 pub(crate) const MAX_LANES64: usize = 8;
 
-// `mul_shoup64` across the lanes, each by a root of its own: x w in [0, 2p) for any x, wq
-// being w's second word.
+// `mul_shoup64` across lanes, each by its own root: [0, 2p) for any x.
 #[inline(always)]
 pub(crate) fn shoup_on<V: Lanes64>(x: V, [w, wq]: [V; 2], p: V) -> V {
     x.mul_lo(w).vsub(x.mul_hi(wq).mul_lo(p))
@@ -1775,7 +1761,7 @@ impl Lanes64 for Avx2x64 {
     fn vsub(self, rhs: Self) -> Self {
         unsafe { Avx2x64(core::arch::x86_64::_mm256_sub_epi64(self.0, rhs.0)) }
     }
-    // A blend by the difference's own sign bit: the lane where it is set.
+    // Blend by the difference's sign bit.
     #[inline(always)]
     fn under(self, kp: Self) -> Self {
         use core::arch::x86_64::*;
@@ -1784,7 +1770,7 @@ impl Lanes64 for Avx2x64 {
             Avx2x64(_mm256_castpd_si256(_mm256_blendv_pd(d, x, d)))
         }
     }
-    // The low halves' product and, shifted up a half, the low word of the two cross products.
+    // The low halves' product plus the cross products' low words shifted up.
     #[inline(always)]
     fn mul_lo(self, rhs: Self) -> Self {
         use core::arch::x86_64::*;
@@ -1813,8 +1799,7 @@ impl Lanes64 for Avx2x64 {
             Avx2x64(_mm256_add_epi64(_mm256_add_epi64(hh, carried), _mm256_srli_epi64::<32>(mid)))
         }
     }
-    // An unpack takes the even (odd) words of each 128-bit half of two vectors, which leaves
-    // the halves' middle words crossed.
+    // Unpacking takes even (odd) words of each 128-bit half, leaving the middle words crossed.
     #[inline(always)]
     unsafe fn load2(src: *const u64) -> [Self; 2] {
         use core::arch::x86_64::*;
@@ -1843,8 +1828,7 @@ impl Lanes64 for Avx2x64 {
 
 #[cfg(target_arch = "x86_64")]
 impl Avx2x64 {
-    // Four vectors of four as the rows of a square, to its columns: taking sixteen words
-    // apart by fours, and putting them back, are both this.
+    // Rows of a 4x4 square to its columns; taking words apart by fours and back are both this.
     #[inline(always)]
     unsafe fn transpose([r0, r1, r2, r3]: [Self; 4]) -> [Self; 4] {
         use core::arch::x86_64::*;
@@ -1918,8 +1902,7 @@ impl Lanes64 for Avx512x64 {
         let (v0, v1) = (Self::load(src), Self::load(src.add(8)));
         [Self::pick(v0, &PICK64.evens, v1), Self::pick(v0, &PICK64.odds, v1)]
     }
-    // In two steps: each pair of vectors to its words by fours, a leg a half, then the
-    // halves of two of those together.
+    // Two steps: each pair of vectors to its words by fours, then halves of two of those together.
     #[inline(always)]
     unsafe fn load4(src: *const u64) -> [Self; 4] {
         let v = [Self::load(src), Self::load(src.add(8)), Self::load(src.add(16)), Self::load(src.add(24))];
@@ -1958,8 +1941,7 @@ impl Avx512x64 {
     }
 }
 
-// What AVX-512's 64-bit lanes take words apart and put them back by, as plain tables a test can
-// follow on any machine.
+// AVX-512's 64-bit permutes as plain tables, which a test can follow on any machine.
 #[cfg(any(target_arch = "x86_64", test))]
 pub(crate) struct Pick64 {
     // Sixteen words to their even ones and their odd ones.
@@ -2024,7 +2006,7 @@ impl Lanes64 for Wasm64 {
     fn vsub(self, rhs: Self) -> Self {
         Wasm64(core::arch::wasm32::i64x2_sub(self.0, rhs.0))
     }
-    // The lane where the difference's sign, shifted across the word, is set.
+    // The lane where the difference's sign, shifted across, is set.
     #[inline(always)]
     fn under(self, kp: Self) -> Self {
         use core::arch::wasm32::*;
@@ -2035,8 +2017,8 @@ impl Lanes64 for Wasm64 {
     fn mul_lo(self, rhs: Self) -> Self {
         Wasm64(core::arch::wasm32::i64x2_mul(self.0, rhs.0))
     }
-    // Each lane's low halves and its high halves are brought together in the low two 32-bit
-    // lanes, where a widening multiply gives both lanes' product of them.
+    // Each lane's low and high halves are moved to the low two 32-bit lanes, where a widening
+    // multiply gives both products.
     #[inline(always)]
     fn mul_hi(self, rhs: Self) -> Self {
         use core::arch::wasm32::*;
@@ -2096,8 +2078,8 @@ pub fn ntt_lanes64() -> usize {
     }
 }
 
-// The widest form the machine has at or under `most` lanes (`Tuning::lanes64`): past
-// AVX-512's eight that is AVX2's four, and under any vector a word at a time.
+// The widest form at or under `most` lanes (`Tuning::lanes64`): AVX-512's eight falls to AVX2's
+// four, anything else to one.
 #[inline(always)]
 pub(crate) fn lanes64_within(most: usize) -> usize {
     let lanes = ntt_lanes64();
@@ -2110,14 +2092,13 @@ pub(crate) fn lanes64_within(most: usize) -> usize {
     }
 }
 
-// A kernel of the 60-bit tier on a prime Q: a struct of its arguments, run in whichever
-// lanes.
+// A 60-bit kernel on prime Q: a struct of its arguments, run in any lanes.
 pub(crate) trait Kernel64<Q> {
     unsafe fn run<V: Lanes64>(self);
 }
 
-// `kernel` in the widest lanes the machine has, of at most `most`. `run` and all it calls must be
-// `#[inline(always)]` with no closures holding vector work.
+// `kernel` in the widest lanes, at most `most`. `run` and all under it must be `#[inline(always)]`
+// with no closures holding vector work.
 #[inline(always)]
 pub(crate) fn on_lanes64<Q, K: Kernel64<Q>>(kernel: K, most: usize) {
     #[cfg(target_arch = "x86_64")]

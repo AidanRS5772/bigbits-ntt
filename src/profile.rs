@@ -774,7 +774,7 @@ fn profile_costs() {
 fn profile_sizes64() {
     use super::convolution::{product_on, Plan};
     let (from, to, rounds) = (env_or("NTT_FROM", 6usize), env_or("NTT_TO", 18usize), env_or("NTT_ROUNDS", 9usize));
-    let octave = env_list("NTT_OCTAVE", &[8, 9, 10, 12, 15, 16]);
+    let octave = env_list("NTT_OCTAVE", &[8, 9, 10, 12, 14, 15, 16]);
     control();
     println!("\n== the 60-bit tier's products by size ({} threads in the pool), {} lanes", rayon::current_num_threads(), ntt_lanes64());
     for k in from..=to {
@@ -830,10 +830,15 @@ fn profile_passes64() {
         for kind in [
             "top8_fwd", "pass4_fwd_unit", "pass2_fwd", "pass4_fwd", "pass4_fwd_fold", "top8_bwd", "pass4_bwd_unit",
             "pass2_bwd", "pass4_bwd", "stage3_fwd_unit", "stage3_fwd", "stage3_bwd", "stage5_fwd_unit", "stage5_fwd", "stage5_bwd",
-            "reduced",
+            "stage7_fwd_unit", "stage7_fwd", "stage7_bwd", "reduced",
         ] {
-            // A radix stage's legs are a third or a fifth of what the buffer holds of them.
-            let radix = if kind.starts_with("stage3") { 3 } else if kind.starts_with("stage5") { 5 } else { 1 };
+            // A radix stage's legs are a third, a fifth or a seventh of what the buffer holds of them.
+            let radix = match kind.get(..6) {
+                Some("stage3") => 3,
+                Some("stage5") => 5,
+                Some("stage7") => 7,
+                _ => 1,
+            };
             let x = &mut x[..n / radix * radix];
             let serial = best(|| probe_pass64::<Q1>(kind, black_box(x), roots, usize::MAX, &SERIAL));
             let pool = best(|| probe_pass64::<Q1>(kind, black_box(x), roots, grain, &SERIAL));

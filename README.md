@@ -54,15 +54,20 @@ and BigBits does not build against it yet. It is not on crates.io.
 
 The pool's guarantee stops at 2^23 coefficients. Past that a product runs on three primes
 under 2^60 (`Q1`, `Q2`, `Q3`), with whole 64-bit limbs as coefficients and all three at one
-size. It runs a word at a time on AArch64 (NEON has no 64-bit multiply) and in vectors of
+size. All three have 315 2^45 in p - 1, and the tier's sizes are 1, 3, 5, 7, 9 or 15 times a
+power of two: the pool's, and 7 2^k, whose radix-7 stage is the outermost and is eight
+multiplies for seven points. On an M1 a product that just fits 7 2^k is 4 to 6% faster there
+than at the power of two above on one thread (from 57,000 limbs an operand), and 7 to 17% on
+four and eight threads from half a million. It runs a word at a time on AArch64 (NEON has no 64-bit multiply) and in vectors of
 64-bit lanes with AVX2, AVX-512 or WebAssembly's SIMD. It is slower than the pool up to a few
 million limbs an operand and faster at the top of the pool's reach (on an M1 they cross near
 2^23 limbs on one thread and near 2^22 on eight); `ntt_product` takes the pool wherever it has
 sizes all the same. Its items are the same ones suffixed `64`:
 
-`ntt_size64(n, terms)` gives the size, or `Err(NttTooLarge)` where no size reaches n or a
-coefficient has more terms than the three primes hold (`NTT_MAX_TERMS64`, about 2^51). The
-example below runs a product on either tier.
+`ntt_size64(n, terms)` gives the size, the least of those at or above n, or
+`Err(NttTooLarge)` where no size reaches n (the longest is 15 2^45 points) or a coefficient
+has more terms than the three primes hold (`NTT_MAX_TERMS64`, about 2^51). The example below
+runs a product on either tier.
 
 A convolution leaves each coefficient times n over 2^64, anywhere in [0, 16p);
 `CRT64::scaled` undoes both. The tables are the process's (two words a root, about 2n words a

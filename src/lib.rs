@@ -1,6 +1,7 @@
 //! Number-theoretic transforms mod a pool of eight primes under 2^30 (in SIMD lanes) and three
-//! under 2^60, at 1, 3, 5, 9 or 15 times a power of two points: transforms, one prime's cyclic
-//! convolution, the CRT to three limbs a coefficient, and a whole product.
+//! under 2^60, at 1, 3, 5, 9 or 15 times a power of two points (and 7 times one on the three):
+//! transforms, one prime's cyclic convolution, the CRT to three limbs a coefficient, and a whole
+//! product.
 //!
 //! The caller passes every buffer and a [`Tuning`]; the twiddle tables are cached for the process.
 
@@ -46,7 +47,7 @@ pub use size::ntt_cost;
 pub use transform::{ntt64_reduced, ntt_one_lane};
 #[doc(hidden)]
 pub mod dev {
-    pub use crate::field::{exp_cnt, mod_mul32, mod_pow32, odd_part_fits, NTT_ODD_PARTS};
+    pub use crate::field::{exp_cnt, mod_mul32, mod_pow32, odd_part_fits, NTT_ODD_PARTS, NTT_ODD_PARTS64};
     pub use crate::size::NTT_MAX_LEN;
     pub use crate::transform::transform32;
 }

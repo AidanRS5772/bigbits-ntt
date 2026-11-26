@@ -11,9 +11,9 @@ The README states the calling contract and has a worked example. The design is
 `docs/ntt-30bit-simd.md`.
 
 Above the pool's reach there is a second tier in the same modules, every item of it suffixed
-`64`: three primes under 2^60 on whole 64-bit limbs, a word at a time on AArch64 and in
-vectors of 64-bit lanes on x86-64 and WebAssembly (`docs/ntt-60bit.md`, built on the CPU; see
-"The 60-bit tier" below). `docs/ntt-gpu.md` is the plan for running either tier on a
+`64`: three primes under 2^60 on whole 64-bit limbs, at the pool's sizes and at 7 times a power
+of two, a word at a time on AArch64 and in vectors of 64-bit lanes on x86-64 and WebAssembly
+(`docs/ntt-60bit.md`, built on the CPU; see "The 60-bit tier" below). `docs/ntt-gpu.md` is the plan for running either tier on a
 GPU, and is not built.
 
 ## What it is optimized for
@@ -460,7 +460,7 @@ The lazy networks' (a caller's `ntt32` takes and leaves [0, p), with no scale):
 convolution's result without the CRT has to undo both (see `read` in `tests.rs`).
 
 **Sizes (`size.rs`).** A size is a·2^k with a in {1, 3, 5, 9, 15}, within the powers dividing
-P − 1 (so 25, 27 and 45 are never sizes). **Sizes and primes are chosen by cost, not length.**
+P − 1 (so 25, 27 and 45 are never sizes, nor is 7 on the pool, which is the 60-bit tier's). **Sizes and primes are chosen by cost, not length.**
 `NTT_COSTS` is a measured table of what a convolution costs a point at each size, and
 `ntt_cost(size)` reads it. The least size at or above a target is often not the cheapest: a
 radix-3 or radix-5 stage costs more a point than the core's layers it stands in for (15·2^k
@@ -562,12 +562,24 @@ reach the 60-bit tier at small sizes.
 
 ## The 60-bit tier
 
-`Q1`, `Q2`, `Q3` (`NTTPrime64`), all with 45·2^48 dividing p − 1 and all 1 mod 2^32. A product
-runs all three at **one size** (they share their sizes), on whole limbs as coefficients, for a
-shorter operand of up to `NTT_MAX_TERMS64` limbs (about 2^51). It shares no kernel with the
-30-bit tier. What it reuses is the size rule (`size_parts`, `stages`, `ntt_radix`), the
-tests of what splits (`Tuning::splits`, `core_splits`, `Cut`), the cache's shape and the
-tests' references.
+`Q1`, `Q2`, `Q3` (`NTTPrime64`), all between 2^59 and 2^60, with 315·2^45 dividing p − 1 and
+all 1 mod 2^32. A product runs all three at **one size** (they share their sizes), on whole
+limbs as coefficients, for a shorter operand of up to `NTT_MAX_TERMS64` limbs (about 2^51). It
+shares no kernel with the 30-bit tier. What it reuses is the size rule (`stages`,
+`ntt_radix`), the tests of what splits (`Tuning::splits`, `core_splits`, `Cut`), the cache's
+shape and the tests' references.
+
+- **Its sizes are the pool's and 7 times a power of two** (`NTT_ODD_PARTS64`: 1, 3, 5, 7, 9,
+  15; `size_parts64`), to 15·2^45 points. The primes were changed for the 7 on 2026-11-25
+  (the three before had 45·2^48), and **7 is the only odd part added**, the user's choice:
+  315 would also give 21, 35, 45, 63, 105 and 315, none of which is a size. The pool's list
+  (`NTT_ODD_PARTS`, `size_parts`) is its own and has no 7, though P2 − 1 and P7 − 1 hold
+  one. What takes either tier's word (the reordering, `NttSpectrum`) goes by the wider list.
+- **The primes must stay above 2^59**, which the list asserts. Three things rest on it and
+  none of them says so where it fails: `F` = floor(2^123 / p) must fit a word (under 2^59 it
+  wraps, and every second word made at run time is wrong), a limb must be under 32p for the
+  load's subtracts from 16p to reach, and the quotient step's bound (65/64 p). A first set of
+  primes for the 7, under 2^59, was dropped for these.
 
 - **Arithmetic.** A product by a root is Shoup's: a root is a pair `[w, wq]`, wq =
   floor(w 2^64 / p), and `mul_shoup64(x, [w, wq])` = x·w − hi(x·wq)·p is in [0, 2p) for *any*
@@ -584,12 +596,64 @@ tests' references.
   three operations each. Every form on a target does the one. The load keeps the
   subtracts everywhere: its loop runs them in NEON's lanes, and the step there was slower.
 - **A twiddle a block, not a butterfly.** A block of m points is a polynomial mod z^m − c. It
-  starts as the whole buffer with c = 1, and each stage splits a block by c's roots: radix 5,
-  then 3 (twist leg i by rho^i, then a length-r transform on constants), then the core's
+  starts as the whole buffer with c = 1, and each stage splits a block by c's roots: radix 7
+  or 5, then 3 (twist leg i by rho^i, then a length-r transform on constants), then the core's
   halvings ((x, y) → (x + s·y, x − s·y) for s = √c). A wide layer reads one root for a whole
   block. Backward is the transpose on the same roots, so backward after forward is n·x[−j]
   and a convolution loads limb j at slot (n − j) mod n, as the tier below does. The
   spectrum's order is the tier below's (`spectrum_order` in the tests).
+- **The radix-7 stage** (`dft7`, `Stage7Fwd`, `Stage7Bwd`) is the length-7 transform across
+  seven legs in **eight products by constants** (`Prime64::K7`), where radix 5 takes five.
+  The six legs' sums by pairs meet three constants as a 3 by 3 circulant, and so do their
+  differences; a circulant of three is its mean (one product) and three products on
+  differences of its inputs, since the constants less their mean sum to nothing. Nothing is
+  brought back into range inside: from leg 0 under 4p and the others under 2p every output
+  is under 16p (leg 0's bound and 12p).
+  - **It is only ever the outermost stage** (7 is the one odd part with a 7), on the whole
+    buffer mod z^n − 1, so its legs are never twisted and it carries no roots: forward on a
+    loaded operand it is `dft7` alone, 8 products in 7 points, and backward it is the last
+    step. From values under 16p (`takes` of 16: tests and the lazy profiles) the six legs
+    are brought under 2p (`settled`) and leg 0 under 4p, which is `grows`' fold for a step
+    that adds twelve.
+  - **Backward takes its legs under 4p as they come** (`dft7`'s `WIDE` form, the flag its
+    type as `FOLD` is a pass's). A product takes any word, so only what is added to leg 0
+    has to come back into range: the pair sums' total is folded twice to stay under 8p and
+    the differences' once to stay under 16p. Three conditional subtracts where bringing
+    each leg under 2p first was six: the loop 119 instructions to 107, the stage 0.99 to
+    0.89 ns a point, a backward transform 1.2 to 2.5% faster. Its bounds sit at the edge,
+    so a fold left out fails the tests in a release build too.
+  - `ntt_radix` takes 7 before 5 before 3: the outermost stage is the one that is not
+    twisted, so the dearest radix goes there.
+  - **A twisted form is not written**, because nothing would reach it. A size of 21 or 35
+    needs one (a `rho` of six roots, as `Stage5Fwd` has four), a way to bring leg 0 under 4p
+    on the way in, and the 21st or 35th roots' core tables.
+  - **Its constants are the butterfly's own words** (`Stage7Fwd::k`, a copy of `K7`), not
+    `Q::K7` named where they are used. A word at a time the loop has sixteen constant words
+    and seven pointers for some twenty-eight registers, and as constants of the code LLVM
+    built eleven of them again every turn, four instructions a word: 49 of the loop's 138
+    instructions. As words it loads them: 104 instructions, 1.007 to 0.860 ns a point forward
+    and 1.229 to 0.994 backward. Forward, **4p and 6p are words too** (`Stage7Fwd::m`): as
+    constants that loop built them and their sum again each turn, eight instructions, and
+    as words it is 0.860 to 0.807. Backward they stay constants: that loop built neither,
+    and as words it read 0.2% slower. (The gain is the plain pass's. Where the first pass
+    takes the limbs a tile at a time, on the pool, the same change reads level: 1.000 to
+    1.001 on a pool of one thread, which is how that path is read without the pool's
+    noise, `gated64` with `--threads 1`.) **None of this is a rule for every constant**: the
+    same done to the primes in `ScaledCrt64` made the CRT 13% slower, because a prime here
+    is a few set bits and the compiler multiplies by it more cheaply as a constant than as
+    a word. Roots, their second words and multiples that are only added have no such
+    shape. (The twisted radix-5 loops build theirs again too, 33 instructions in 99, but no
+    size runs them outside the tests, and the core's loops build none: 41 instructions, 12
+    of them multiplies.) **Look for it by counting `mov` and `movk` inside a hot loop's
+    assembly**, which is how each of these was found.
+  - Measured on the M1 (`profile_passes64`), ns a point: on one thread 0.81 forward and 0.89
+    backward, in the cache and over 64 MB alike, where radix 5 untwisted is 0.63, a power of
+    two's top two layers 0.24 to 0.32 and its top three in one trip 0.53 to 0.62. So on one
+    thread the stage is dearer than the layers it stands for (2.8 of them). On eight threads
+    over 64 MB it is 0.27, as every pass is there: one trip over the buffer for 2.8 layers.
+    In a one-thread product at 7·2^20 points the stage was 12.7% of the time before those
+    two changes (a sampling profile, `.prof-opt/2026-11-25-radix7/`), the CRT 9.1% and the
+    core the rest.
 - **Roots of one are not multiplied by.** The whole transform's block is mod z^n − 1, so the
   top pass of a power of two has one product in four points (`Pass4FwdUnit` and its
   transpose), and the outermost radix stage does not twist its legs (`unit`). With an odd
@@ -602,19 +666,20 @@ tests' references.
   in range: `forward64` loads a limb under 4p for a power of two and under 2p for a mixed
   size, and `transform64` is told what its input is under (`takes`): 16 where nothing is
   known, and what a loaded operand's would be from `ntt64`, whose input is residues.
-- **Tables.** An outer stage's twiddles are constants (`W15`, `W9`, `K5`, pairs). The core's
+- **Tables.** An outer stage's twiddles are constants (`W15`, `W9`, `W7`, `K5`, `K7`, pairs). The core's
   are `T[m + i]` = the root of block i of the layer with m blocks: the roots in bit-reversed
   order, one table a prime for every power of two, the table for 2^k being the front of the
   table for 2^(k+1). Under an outer stage each block has a c of its own, so its table is T
   times a root of that c a layer (`fill_core64`, whose step roots are worked out once a
-  table). They are cached by kind of block (`core_kind`: 21 kinds, the 15th roots of one and
-  the 9th roots that are no 3rd roots), and `outer_freq` says which kind a block is. Two
+  table). They are cached by kind of block (`core_kind`: 27 kinds, the 15th roots of one, the
+  9th roots that are no 3rd roots and the 7th roots that are not one), and `frequency` says
+  which kind a block is. Two
   words a root, so about 2n words a prime. There are no lent tables.
 - **The lazy schedule** (the doc's section 5). A word holds sixteen of a prime. Forward
   (Cooley-Tukey) takes and leaves [0, 16p): a step adds to the bound of the points it does
-  not multiply (2p a layer, 4p a radix-3 stage, 8p a radix-5 one), and `grows` brings those
-  points back under 8p where the bound would pass 16p, which is every four layers of the
-  core. Backward (the transpose) takes [0, 4p) and keeps to it between passes (a sum of sums
+  not multiply (2p a layer, 4p a radix-3 stage, 8p a radix-5 one, 12p a radix-7 one:
+  `stage_adds`), and `grows` brings those points back under 8p where the bound would pass
+  16p, which is every four layers of the core (under 4p before a radix-7 stage). Backward (the transpose) takes [0, 4p) and keeps to it between passes (a sum of sums
   reaches 16p in a two-layer pass and is brought back by two steps), but **leaves [0, 16p)**:
   its last step has nothing after it to keep in range, and the CRT takes any word. Each
   butterfly asserts its ranges in a debug build. The pointwise product takes two spectra
@@ -672,7 +737,14 @@ tests' references.
 - **CRT.** `CRT64.scaled(n)`: Garner's three digits multiplied out, six Shoup products a
   coefficient with the size and the 2^64 in each prime's first constant, the digits lazy
   until each is brought under its prime (`digits`, in lanes), then three limbs from them a
-  word at a time (`assemble`: sums with carries).
+  word at a time (`assemble`: sums with carries). **Its speed moves with the primes' bits**:
+  the loop builds their multiples each coefficient, and the primes of 2026-11-25 take a
+  `movk` more each than the ones before (88 instructions for 81), which was 3.7% of the CRT
+  and 0.3 to 0.4% of a product on one thread, the only thing the change of primes moved
+  (convolutions at the sizes there were read 0.999 to 1.002, 1.009 at 4,096 points). The
+  loop a word at a time then lost its three bounds checks a coefficient (every slice cut to
+  the limbs' length before it: 88 instructions to 77), which gave the 3.7% back (2.0 to
+  3.2% of the CRT).
 - **Sizes.** `ntt_size64(n, terms)` is the least size at or above n, or `Err(NttTooLarge)`
   where there is none or `terms` passes `NTT_MAX_TERMS64`. A mixed size costs 2-9% more a
   point than a power of two, so the least is the cheapest (by 8-30% over the next, from
@@ -692,6 +764,19 @@ tests' references.
     for the next), where 15·2^k pays its lone layer a block at a time (1.3 and 0.8, still).
   - Under 2^16 limbs padding is the faster on one thread, but the tier below is the one to
     run there (61 ns a limb against 110 at 65,536), so `ntt_size64` has no threshold for it.
+  - **7·2^k is the cheapest size for what just fits it**, so the least-size rule holds with 7
+    in the list (2026-11-25, `NTT_OCTAVE=12,14,15,16`; a product of operands that just fit
+    7·2^(k+1) points, at 2^(k+4) and at 15·2^k, as time over its own):
+    - One thread: 1.025 and 1.05 at 28,672 limbs an operand, then 1.04 to 1.06 and 1.05 to
+      1.09 at every length from 57,344 limbs to 3,670,016.
+    - Every gate open, from 458,752 limbs to 3,670,016: 1.07 to 1.14 and 1.05 to 1.13 on four
+      threads, 1.09 to 1.17 and 1.08 to 1.18 on eight; on two, from 917,504, 1.06 to 1.09 and
+      1.04 to 1.08.
+    - On eight threads under that it is level with the power of two (0.99 at 28,672 limbs,
+      0.97 at 57,344), lengths this tier does not serve.
+    - A point of it costs more than a point of either neighbour (operands that just fit
+      3·2^(k+1) take 1.18 to 1.23 times as long at 7·2^k, for 1.17 times the points); it
+      wins by having 7% and 14% fewer of them.
 - **What has run where.** AArch64 (a word at a time) and WebAssembly (both forms) are run
   and timed here. AVX2 runs under Rosetta, for correctness only. AVX-512 has never run.
   **Nothing on x86-64 has been timed**: AVX2's four lanes take ten 32-bit multiplies for a
@@ -849,9 +934,9 @@ is one of a pool's, and whether the pool is one thread (`placed`).
       convolution, and its square and a caller's transform of the same count where those
       are sizes. Judged on the pool's convolutions alone a threshold came out four times
       too high for the 60-bit tier's, which is why that tier now has its own.
-    - **The ladder is every size a transform has** (all five odd parts), so the size the
-      field lands on is one that was timed. On powers of two alone a gate sat an octave
-      under its least win, and 20,480 points fell in between.
+    - **The ladder is every size a transform has** (all five odd parts, and 7 on the 60-bit
+      tier's), so the size the field lands on is one that was timed. On powers of two alone
+      a gate sat an octave under its least win, and 20,480 points fell in between.
     - **The sum, not the first loss from the top.** A split's gain can turn at the top:
       stopping at the first loss shut a gate that gained 12 to 30% under it.
     - **`pool_from` is settled on the worse of two readings**, the calls back to back and
@@ -993,8 +1078,11 @@ doing anything else. `profile_one` prints one figure and nothing else: `NTT_ONE`
 `order_back64`, and every frequency of one read where it lies `spectrum`; and for the 63-bit
 crate `old_forward`, `old_convolution`)
 and `NTT_N` is its size. `forward` and `backward` (and their `64`s) are the lazy networks;
-`NTT_GATED=1` opens every gate for those and for a caller's. `NTT_LANES_CAP` caps the lanes (1: a lane at a time), which is how two forms are
-compared in one build. (`product` leaves out what a product does before its first transform;
+`NTT_GATED=1` opens every gate for those and for a caller's. **`forward64` hands the network
+values under 16p**, so at a mixed size it times the outermost stage's form for those (legs
+twisted by one, or for radix 7 brought into range), which no product runs: a change to the
+stage a product runs shows in `convolution64` and `ntt_forward64`, not there. `NTT_LANES_CAP`
+caps the lanes (1: a lane at a time), which is how two forms are compared in one build. (`product` leaves out what a product does before its first transform;
 `setup` is that alone.) `pool_product` is `ntt_product` kept on the pool's tier and
 `ntt_product` the same on whichever tier the tuning sends it to (each with `_gated`).
 
@@ -1096,8 +1184,14 @@ schoolbook products, a 192-bit CRT reference) and against the one-lane form.
   `test_split_transforms64_match` and the products' test). **The first pass that loads is
   only reached from 2^18 points with every gate open**, so
   `test_convolutions64_match_the_cyclic_sum` has one size for each kind of first pass (2^18,
-  2^19, 3·2^17, 5·2^16), asserts that each fills (`fills64`), gives it operands that end in
-  each half of the transform, and hands it buffers full of what a load must overwrite.
+  2^19, 3·2^17, 5·2^16, 7·2^16), asserts that each fills (`fills64`), gives it operands that
+  end in each half of the transform, and hands it buffers full of what a load must overwrite.
+  **The 7·2^k sizes are in every list that walks the tier's sizes** (`sizes64`, from
+  `all_sizes64`) and by hand where a list reaches a path (past a leaf, the stage in stretches
+  at 7·2^14, the reordering's seven rows through the stack and in chunks). The radix-7
+  stage's fold from 16p is held by `dft7`'s assertion alone: random values almost never
+  reach its bound, so a release build passes with the fold left at 8p and a debug build
+  does not.
 - **The 60-bit tier's lanes.** `lanes64_agree_with` holds every operation of a `Lanes64` form
   to a word's (and the two products the kernels are made of to their scalar forms), for each
   form the machine can run. The kernels have no one-lane entry of their own, so

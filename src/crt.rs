@@ -1,6 +1,6 @@
 //! The CRT over the primes a product ran on: a coefficient's residues to its three limbs.
 use super::field::{
-    by_arch, Kernel64, Lanes, Lanes64, MAX_LANES64, mod_mul32, mod_mul64, mod_pow32, mod_pow64, Modulus, mul_wide64, NTT_ODD_PARTS, NTT_POOL, NTT_POOL_CNT, NTT_PRIMES64, on_lanes64, Red, Reduce, Shoup, shoup64, shoup_on, size_parts, splat2,
+    by_arch, Kernel64, Lanes, Lanes64, MAX_LANES64, mod_mul32, mod_mul64, mod_pow32, mod_pow64, Modulus, mul_wide64, NTT_ODD_PARTS, NTT_ODD_PARTS64, NTT_POOL, NTT_POOL_CNT, NTT_PRIMES64, on_lanes64, Red, Reduce, Shoup, shoup64, shoup_on, size_parts, size_parts64, splat2,
 };
 use super::size::{NttSizes, NTT_MAX_PRIMES, NTT_MIN_PRIMES};
 
@@ -206,17 +206,10 @@ use super::Tuning;
 pub(crate) trait Block {
     const N: usize;
 }
-macro_rules! blocks {
-    ($($name:ident $n:literal)*) => {
-        $(
-            pub(crate) struct $name;
-            impl Block for $name {
-                const N: usize = $n;
-            }
-        )*
-    };
+pub(crate) struct Blk<const N: usize>;
+impl<const N: usize> Block for Blk<N> {
+    const N: usize = N;
 }
-blocks!(B64 64 B128 128 B256 256 B512 512 B1024 1024);
 // The most a block holds: what the stack has room for.
 const BLOCK_MOST: usize = 1024;
 
@@ -328,11 +321,11 @@ impl ScaledCrt32 {
         assert!(res.iter().all(|r| r.len() >= lo.len()));
         // The sizes `Tuning::with_crt_block` leaves.
         match tuning.crt_block {
-            64 => crt_any::<B64>(self, res, lo, mid, hi),
-            128 => crt_any::<B128>(self, res, lo, mid, hi),
-            256 => crt_any::<B256>(self, res, lo, mid, hi),
-            512 => crt_any::<B512>(self, res, lo, mid, hi),
-            _ => crt_any::<B1024>(self, res, lo, mid, hi),
+            64 => crt_any::<Blk<64>>(self, res, lo, mid, hi),
+            128 => crt_any::<Blk<128>>(self, res, lo, mid, hi),
+            256 => crt_any::<Blk<256>>(self, res, lo, mid, hi),
+            512 => crt_any::<Blk<512>>(self, res, lo, mid, hi),
+            _ => crt_any::<Blk<1024>>(self, res, lo, mid, hi),
         }
     }
 
@@ -359,15 +352,15 @@ pub static CRT32: CRT32 = CRT32::new();
 pub struct CRT64 {
     // inv[i][j]: prime i, inverted mod prime j.
     inv: [[u64; 3]; 3],
-    // odd[j][i]: a size's odd part `NTT_ODD_PARTS[i]`, inverted mod prime j.
-    odd: [[u64; NTT_ODD_PARTS.len()]; 3],
+    // odd[j][i]: a size's odd part `NTT_ODD_PARTS64[i]`, inverted mod prime j.
+    odd: [[u64; NTT_ODD_PARTS64.len()]; 3],
 }
 
 impl CRT64 {
     const fn new() -> Self {
         let p = NTT_PRIMES64;
         let mut inv = [[0; 3]; 3];
-        let mut odd = [[0; NTT_ODD_PARTS.len()]; 3];
+        let mut odd = [[0; NTT_ODD_PARTS64.len()]; 3];
         let mut j = 0;
         while j < 3 {
             let mut i = 0;
@@ -378,8 +371,8 @@ impl CRT64 {
                 i += 1;
             }
             let mut i = 0;
-            while i < NTT_ODD_PARTS.len() {
-                odd[j][i] = mod_pow64(NTT_ODD_PARTS[i] as u64, p[j] - 2, p[j]);
+            while i < NTT_ODD_PARTS64.len() {
+                odd[j][i] = mod_pow64(NTT_ODD_PARTS64[i] as u64, p[j] - 2, p[j]);
                 i += 1;
             }
             j += 1;
@@ -390,7 +383,7 @@ impl CRT64 {
     /// The CRT for `ntt_convolution64`'s residues: each prime's is its coefficient times n over
     /// 2^64.
     pub fn scaled(&self, n: usize) -> ScaledCrt64 {
-        let parts = size_parts(n).filter(|&(_, twos)| twos < 64);
+        let parts = size_parts64(n).filter(|&(_, twos)| twos < 64);
         let (part, twos) = parts.expect("not a transform's size");
         let p = NTT_PRIMES64;
         let mut k = [[[0; 2]; 3]; 3];
@@ -489,8 +482,10 @@ impl Kernel64<()> for Crt64Kernel<'_> {
                 t += V::N;
             }
         }
+        // Every slice at the limbs' length, so no index is checked a coefficient.
+        let ([r0, r1, r2], mid, hi) = (res.map(|r| &r[..len]), &mut mid[..len], &mut hi[..len]);
         for t in t..len {
-            [lo[t], mid[t], hi[t]] = crt.limbs([res[0][t], res[1][t], res[2][t]]);
+            [lo[t], mid[t], hi[t]] = crt.limbs([r0[t], r1[t], r2[t]]);
         }
     }
 }

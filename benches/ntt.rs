@@ -197,12 +197,13 @@ fn tune(group: &mut criterion::BenchmarkGroup<criterion::measurement::WallTime>,
 }
 
 // Balanced products of `limbs` limbs an operand: powers of two, where every stage is the core's,
-// and two lengths whose transforms take the radix-3 and radix-5 stages.
+// two lengths whose transforms take the radix-3 and radix-5 stages, and one that takes the 60-bit
+// tier's radix-7 stage (7 2^12 limbs).
 fn products(c: &mut Criterion) {
     let widths = widths();
     println!("30-bit kernels run on: {}", lanes_name(widths[0]));
     let mut group = c.benchmark_group("product");
-    let shapes = [1 << 11, 1 << 13, 1 << 15, 3 << 14, 15 << 12, 1 << 17, 1 << 19, 1 << 21];
+    let shapes = [1 << 11, 1 << 13, 1 << 15, 7 << 12, 3 << 14, 15 << 12, 1 << 17, 1 << 19, 1 << 21];
     for limbs_each in shapes {
         let (a, b) = (limbs(limbs_each, 1), limbs(limbs_each, 2));
         tune(&mut group, 2 * limbs_each);

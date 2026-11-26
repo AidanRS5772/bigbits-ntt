@@ -7,10 +7,10 @@
 //! transpose on the same tables: there is no inverse table.
 use super::field::{
     by_arch, factor, mod_mul32, mul_shoup, mul_shoup64, ntt_pool, ntt_primes64, root64, rounded_from,
-    shoup_of64, shoup_pre, shoup_under, size_parts, Lanes, Montgomery, NTTPrime32,
+    shoup_of64, shoup_pre, shoup_under, size_parts, size_parts64, Lanes, Montgomery, NTTPrime32,
     NTTPrime64, Red, Reduce,
 };
-use super::transform::ntt_radix;
+use super::transform::{frequency, ntt_radix};
 use std::marker::PhantomData;
 use std::sync::{Arc, RwLock};
 
@@ -64,7 +64,7 @@ pub fn ntt_root32<P: NTTPrime32>(n: usize) -> u32 {
 
 /// The same for a prime of the 60-bit tier (`ntt64`).
 pub fn ntt_root64<Q: NTTPrime64>(n: usize) -> u64 {
-    assert!(size_parts(n).is_some() && (Q::P - 1) % n as u64 == 0, "{} has no transform of {n} points", Q::P);
+    assert!(size_parts64(n).is_some() && (Q::P - 1) % n as u64 == 0, "{} has no transform of {n} points", Q::P);
     root64::<Q>(1, n as u64)
 }
 
@@ -215,7 +215,7 @@ pub(crate) fn stages(mut n: usize) -> ([(usize, usize); 2], usize) {
         cnt += 1;
         n /= radix;
     }
-    debug_assert!(n.is_power_of_two(), "a size is 1, 3, 5, 9 or 15 times a power of two");
+    debug_assert!(n.is_power_of_two(), "a size is 1, 3, 5, 7, 9 or 15 times a power of two");
     (outer, n)
 }
 
@@ -409,26 +409,20 @@ pub trait Tables64<Q: NTTPrime64>: Send + Sync {
     fn core(&self, block: usize) -> &[[u64; 2]];
 }
 
-// Which power of the primitive odd-th root of one outer block `block` is twisted by.
-pub(crate) fn outer_freq(odd: usize, block: usize) -> usize {
-    match odd {
-        9 => block / 3 + 3 * (block % 3),
-        15 => block / 3 + 5 * (block % 3),
-        _ => block,
-    }
-}
-
 // A core table's kind by its block's twist: its place in the cache and the root as w_den^num. The
-// 15th roots take the first fifteen places, the 9th roots that are no 3rd roots the six after.
+// 15th roots take the first fifteen places, the 9th roots that are no 3rd roots the six after, the
+// 7th roots that are not one the six after those.
 fn core_kind(odd: usize, freq: usize) -> (usize, u64, u64) {
     if odd == 9 && freq % 3 != 0 {
         (15 + freq - freq / 3 - 1, freq as u64, 9)
+    } else if odd == 7 && freq != 0 {
+        (20 + freq, freq as u64, 7)
     } else {
         let num = freq * 15 / odd;
         (num, num as u64, 15)
     }
 }
-const CORE_KINDS: usize = 21;
+const CORE_KINDS: usize = 27;
 
 // A core table past its first `have` entries, for blocks twisted by w_den^num. Layer [m, 2m): its
 // first block's root is a 2m-th root of the twist, and block i + l has block i's root times the
@@ -473,7 +467,7 @@ impl<Q: NTTPrime64> DynNTTTables64<Q> {
     fn handles(&self, odd: usize, core: usize) -> Option<DynNTTTwidles64<Q>> {
         let mut cores = [const { None }; 15];
         for (block, slot) in cores.iter_mut().enumerate().take(odd) {
-            let (kind, ..) = core_kind(odd, outer_freq(odd, block));
+            let (kind, ..) = core_kind(odd, frequency(odd, block));
             *slot = Some(Arc::clone(self.cores[kind].as_ref().filter(|table| table.len() >= core)?));
         }
         Some(DynNTTTwidles64 { cores, _phantom: PhantomData })
@@ -535,7 +529,7 @@ pub fn dyn_ntt_table64<Q: NTTPrime64>(n: usize) -> DynNTTTwidles64<Q> {
     }
     let mut cache = Q::cache().write().unwrap_or_else(|e| e.into_inner());
     for block in 0..odd {
-        cache.ensure(core_kind(odd, outer_freq(odd, block)), core);
+        cache.ensure(core_kind(odd, frequency(odd, block)), core);
     }
     cache.handles(odd, core).unwrap()
 }

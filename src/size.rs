@@ -1,8 +1,8 @@
 //! Transform sizes: the cheapest size a prime has for a length, and the primes a product runs on.
 
 use super::field::{
-    odd_part_fits, size_parts, NTTPrime32, NTT_ODD_PARTS, NTT_POOL, NTT_POOL_CNT, NTT_POOL_EXP,
-    NTT_PRIMES64, NTT_RADIX_CNT,
+    odd_part_fits, size_parts, NTTPrime32, NTT_ODD_PARTS, NTT_ODD_PARTS64, NTT_POOL, NTT_POOL_CNT,
+    NTT_POOL_EXP, NTT_PRIMES64, NTT_RADIX_CNT,
 };
 
 /// The most primes a product runs on: six pass 2^174, enough for any coefficient the pool's sizes
@@ -148,11 +148,21 @@ impl NttSizes {
     }
 }
 
-// Every size there is, least first.
+// Every size the pool has, least first.
 #[cfg(test)]
 pub(crate) fn all_sizes() -> Vec<usize> {
-    let mut sizes: Vec<usize> =
-        NTT_ODD_PARTS.iter().flat_map(|&odd| (0..=NTT_MAX_TWOS32).map(move |k| odd << k)).collect();
+    sizes_among(&NTT_ODD_PARTS)
+}
+
+// Every size of the 60-bit tier to as many twos as the pool's go, least first.
+#[cfg(test)]
+pub(crate) fn all_sizes64() -> Vec<usize> {
+    sizes_among(&NTT_ODD_PARTS64)
+}
+
+#[cfg(test)]
+fn sizes_among(odds: &[usize]) -> Vec<usize> {
+    let mut sizes: Vec<usize> = odds.iter().flat_map(|&odd| (0..=NTT_MAX_TWOS32).map(move |k| odd << k)).collect();
     sizes.sort_unstable();
     sizes
 }
@@ -218,8 +228,16 @@ pub fn ntt_sizes32(n: usize, terms: usize) -> Result<NttSizes, NttTooLarge> {
     best.map(|(_, sizes)| sizes).ok_or(too_large)
 }
 
-/// The most twos a 60-bit size has.
-pub(crate) const NTT_MAX_TWOS64: usize = 48;
+/// The most twos a 60-bit size has: what its three primes share.
+pub(crate) const NTT_MAX_TWOS64: usize = {
+    let (p, mut i, mut least) = (NTT_PRIMES64, 0, u32::MAX);
+    while i < p.len() {
+        let twos = (p[i] - 1).trailing_zeros();
+        least = if twos < least { twos } else { least };
+        i += 1;
+    }
+    least as usize
+};
 
 /// The most terms a 60-bit coefficient may sum: the three primes' product over 2^128, about 2^51.
 pub(crate) const NTT_MAX_TERMS64: u64 = {
@@ -230,9 +248,9 @@ pub(crate) const NTT_MAX_TERMS64: u64 = {
 };
 
 /// The 60-bit tier's size for a product of n coefficients of at most `terms` limb products: the
-/// least there is (its primes share their sizes).
+/// least there is, of 1, 3, 5, 7, 9 or 15 times a power of two (its primes share their sizes).
 pub fn ntt_size64(n: usize, terms: usize) -> Result<usize, NttTooLarge> {
-    let least = NTT_ODD_PARTS
+    let least = NTT_ODD_PARTS64
         .iter()
         .filter_map(|&odd| {
             let twos = least_twos(n, odd);

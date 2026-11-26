@@ -1,6 +1,6 @@
 # BigBits NTT, tier 2: three 60-bit primes and lazy Montgomery
 
-Status: built on the CPU 2026-11-24, in the crate's existing modules with every item suffixed `64`; section 11 records what differs from this design and what was measured. What follows that sentence is the design as agreed 2026-11-19/20, before it was built. Operation counts are derived by hand, prime searches were run by script with deterministic Miller-Rabin, and the Rust code is an untested sketch. The GPU part of this design moved to `ntt-gpu.md` on 2026-11-23; this document is the tier on the CPU.
+Status: built on the CPU 2026-11-24, in the crate's existing modules with every item suffixed `64`; section 11 records what differs from this design and what was measured. The primes of section 3 were changed on 2026-11-25 for a radix-7 stage (11.9); the table there is the primes as they are now. What follows that sentence is the design as agreed 2026-11-19/20, before it was built. Operation counts are derived by hand, prime searches were run by script with deterministic Miller-Rabin, and the Rust code is an untested sketch. The GPU part of this design moved to `ntt-gpu.md` on 2026-11-23; this document is the tier on the CPU.
 
 Companion documents: `ntt-30bit-simd.md` covers the tier below this one, and `ntt-gpu.md` covers running either tier on a GPU.
 
@@ -19,19 +19,18 @@ Companion documents: `ntt-30bit-simd.md` covers the tier below this one, and `nt
 
 ## 3. The primes
 
-All three satisfy 45 * 2^48 | p - 1 and are 1 mod 2^32. The second property is for the GPU, where it takes a multiply out of each word of the reduction (`ntt-gpu.md` 4.2); nothing on the CPU uses it.
+All three satisfy 315 * 2^45 | p - 1, lie between 2^59 and 2^60, and are 1 mod 2^32. The last property is for the GPU, where it takes a multiply out of each word of the reduction (`ntt-gpu.md` 4.2); nothing on the CPU uses it.
 
 | Prime | p - 1 | log2 |
 |---|---|---|
-| 861313428734607361 | 17 * 2^50 * 3^2 * 5 | 59.58 |
-| 937311672446484481 | 37 * 2^49 * 3^2 * 5 | 59.70 |
-| 1076641785918259201 | 17 * 2^48 * 3^2 * 5^2 | 59.90 |
+| 1086141566382243841 | 2^46 * 3^2 * 5 * 7^3 | 59.91 |
+| 809064636182691841 | 73 * 2^45 * 3^2 * 5 * 7 | 59.49 |
+| 964227717094440961 | 29 * 2^45 * 3^3 * 5 * 7 | 59.74 |
 
-- Product is about 2^179.2, so the smaller operand can be about 2^51 limbs (roughly 16 petabytes). A terabyte is 2^37 limbs.
-- Transform lengths `a * 2^k` with `a` in {1, 3, 5, 9, 15} are supported by all three, up to 15 * 2^48.
+- Product is about 2^179.1, so the smaller operand can be about 2^51 limbs (roughly 16 petabytes). A terabyte is 2^37 limbs.
+- Transform lengths `a * 2^k` with `a` in {1, 3, 5, 7, 9, 15} are supported by all three, up to 15 * 2^45. (315 would allow 21, 35, 45, 63, 105 and 315 as well; only 7 was added, 11.9.)
 - All three share the same supported lengths, so per-prime padding is optional in this tier.
-- No prime in (2^59, 2^60) has the literal form `a * 2^n + 1` for those `a`; the cofactors 17 and 37 are unavoidable.
-- Alternatives if ever needed: 77 primes in the range have 45 * 2^44 | p - 1, 16 have 2^46, 4 have 2^48.
+- The three this replaced, as designed and first built: 861313428734607361, 937311672446484481 and 1076641785918259201, with 45 * 2^48 | p - 1 and lengths to 15 * 2^48.
 
 ### Why 60 bits and not 62 or 63
 
@@ -330,3 +329,63 @@ On eight threads the inner gates came out no lower than the others: half the cor
 - *That pass's loop was at the mercy of where a build put it.* Forward it is a load, two operations and a store a vector, which with its branch is all a core does in a cycle; adding a field anywhere moved it and it took two (0.17 ns a point for 0.09, 4 to 7% of a caller's forward transform, with the instructions unchanged). Four vectors a turn it is 0.06 ns a point wherever it lands.
 
 And one thing that is no field: on a machine whose cores are not alike the pool's width is worth more than any of this. On one tuning the M1's eight-thread pool is slower than its four-thread pool from the floor to about half a million points (a 65,536-point convolution 0.52 of its time on one thread against 0.33) and a few percent faster from a million, because a piece a slow core takes holds up what waits on it; and a caller that is one of the pool's own threads saves the 5 to 37 microseconds a call from outside spends being handed over.
+
+### 11.9 Radix 7, and the primes for it (2026-11-25)
+
+The primes of section 3 were changed so that all three have a 7 in p - 1, and the tier gained sizes of 7 2^k. Its odd parts are now 1, 3, 5, 7, 9 and 15; the pool's stay 1, 3, 5, 9 and 15.
+
+**The primes.** 1086141566382243841, 809064636182691841 and 964227717094440961: all with 315 2^45 | p - 1, all 1 mod 2^32, all between 2^59 and 2^60. The longest size falls from 15 2^48 points to 15 2^45, and the terms a coefficient may sum stay about 2^51. 315 would also allow 21, 35, 45, 63, 105 and 315 as odd parts; only 7 was added, which keeps the network at two outer stages at most and makes the radix-7 stage always the outermost.
+
+A first set of three under 2^59 was considered and dropped. Three things in the code rest on a prime being above 2^59, and none of them fails loudly: the constant floor(2^123 / p), from which every second word made at run time comes, must fit a word (under 2^59 it wraps); a limb must be under 32p for the load's conditional subtracts from 16p to reach; and the quotient step's bound of 65/64 p. The list now asserts the lower bound. (Under 2^59 a word would hold 32p, which would halve the folds of section 5.2; that was not what the change was for.)
+
+**The butterfly.** With t_1 to t_6 the six legs past the first, a_j = t_j + t_(7-j) and b_j = t_j - t_(7-j), output k and output 7 - k are x_0 + U_k plus and minus V_k, where U is a 3 by 3 circulant of the constants C_m = (w^m + w^-m)/2 on (a_1, a_2, a_3), and V the same shape of S_m = (w^m - w^-m)/2 on (b_1, b_2, -b_3) with the third output negated. A circulant of three is its mean and a remainder whose constants sum to nothing, so it is one product (the inputs' sum by the mean) and three products on differences of the inputs:
+
+```
+U_1 = mu + E_1 (a_1 - a_3) + E_2 (a_2 - a_3)      mu = -(a_1 + a_2 + a_3) / 6
+U_2 = mu - E_3 (a_1 - a_2) - E_1 (a_1 - a_3)      E_m = C_m + 1/6
+U_3 = mu + E_3 (a_1 - a_2) - E_2 (a_2 - a_3)
+```
+
+Eight products for the two halves, where radix 5 has five, and with the six twists fourteen for seven points. Lazy bounds: every product is under 2p, so each half is under 6p and every output under x_0's bound plus 12p. From x_0 under 4p that is 16p with no correction inside, the same property 5.5 chose 60 bits for.
+
+**It is never twisted.** 7 is the only odd part with a 7, so the stage is always the outermost, on the whole buffer mod z^n - 1, and the radix order is 7, then 5, then 3: the outermost stage is the one whose twists are by one, so the dearest radix goes there. Forward on a loaded operand (legs under 2p) it is the eight products alone and leaves under 14p; backward it is the last step. A twisted form, which a size of 21 or 35 would need, was not written. The six 7th roots that are not one each have a core table, so the kinds of table go from 21 to 27.
+
+**Where its constants live.** As first written the loop took 1.007 ns a point in the cache, slow for its multiplies. A word at a time it has sixteen constant words and seven pointers for about twenty-eight registers, and with the constants named in the code the compiler built eleven of them again every turn, four instructions a word: 49 of 138 instructions. Carried in the butterfly as its own words they are loaded: 104 instructions, 0.860 ns a point forward (1.229 to 0.994 backward). The same done to the primes in the CRT made it 13% slower, since a prime of this form is a few set bits and is multiplied by more cheaply as a constant; so it is a measure for constants with no such shape, not a rule.
+
+**Measured** (M1, `profile_passes64`, ns a point):
+
+| Pass | 32 KB, one thread | 64 MB, one thread | 64 MB, 8 threads |
+|---|---:|---:|---:|
+| Two layers on roots of one | 0.241 | 0.322 | 0.278 |
+| The top three layers in one trip | 0.528 | 0.618 | 0.305 |
+| A radix-3 stage, untwisted | 0.387 | 0.457 | 0.269 |
+| A radix-5 stage, untwisted | 0.627 | 0.639 | 0.266 |
+| A radix-7 stage, untwisted | 0.860 | 0.866 | 0.273 |
+| A radix-7 stage, backward | 0.994 | 0.996 | 0.274 |
+
+On one thread the stage costs more than the layers it stands for (2.8 of them, where a power of two's top three are 0.53 to 0.62). On the pool, where a pass over a large buffer waits on memory (11.7), it is one trip like any other.
+
+**7 2^k against the sizes above it** (`profile_sizes64`): a product of operands that just fit 7 2^(k+1) points, timed there, at 15 2^k and at 2^(k+4), as time over its time at its own size.
+
+| Limbs an operand | 15 2^k, one thread | 2^(k+4), one thread | 15 2^k, 8 threads | 2^(k+4), 8 threads |
+|---:|---:|---:|---:|---:|
+| 28,672 | 1.052 | 1.025 | 1.040 | 0.994 |
+| 57,344 | 1.091 | 1.053 | 1.012 | 0.972 |
+| 458,752 | 1.059 | 1.047 | 1.076 | 1.093 |
+| 917,504 | 1.076 | 1.052 | 1.176 | 1.163 |
+| 1,835,008 | 1.055 | 1.043 | 1.098 | 1.168 |
+| 3,670,016 | 1.085 | 1.062 | 1.122 | 1.107 |
+
+On four threads the same from 458,752 limbs is 1.05 to 1.13 and 1.07 to 1.14, and on two from 917,504 it is 1.04 to 1.08 and 1.06 to 1.09. So the size is the cheapest for what just fits it on one thread at every length, and on the pool from about half a million limbs; under that on eight threads it is level with the power of two, at lengths this tier does not serve. `ntt_size64` still takes the least size, and no cost table was needed. A point at 7 2^k costs more than a point at either neighbour (operands that just fit 3 2^(k+1) take 1.18 to 1.23 times as long at 7 2^k, for 1.17 times the points); it wins by having fewer.
+
+**What the change of primes moved.** Old build against new in paired runs, at sizes both have: convolutions 0.999 to 1.002 on one thread (1.009 at 4,096 points) and within 1% on eight; a whole product 0.3 to 0.4% slower on one thread and level on four and eight. That is the CRT, which reads 3.7% slower alone: its loop builds the primes' multiples each coefficient, and these primes take one more instruction each to build (88 instructions for 81).
+
+**A profiling pass over the change, the same day** (`.prof-opt/2026-11-25-radix7/`). A sampling profile of a one-thread product at 7 2^20 points put the stage at 12.7% of it, the CRT at 9.1% and the core at the rest; three small things were kept, each measured against the build before it, and the table above is as the stage was before them:
+
+- *The CRT's loop a word at a time checked three indices a coefficient.* With every slice cut to the limbs' length before the loop it is 77 instructions for 88: the CRT 1.020 to 1.032x faster, which is what the new primes had cost it.
+- *Backward, the stage takes its legs under 4p as they come.* Only what is added to the first leg has to be brought back into range, so the pair sums' total is folded twice and the differences' once: three conditional subtracts for six, the stage 0.99 to 0.89 ns a point, a backward transform 1.012 to 1.025x faster.
+- *Forward, 4p and 6p are the butterfly's words too.* As constants that loop built them and their sum again each turn (eight instructions); as words the stage is 0.860 to 0.807 ns a point and a caller's forward transform 1.007 to 1.011x faster. Backward they stay constants, where as words they read 0.2% slower.
+
+Together, start against end in paired runs on one thread: a convolution at 7 2^k 1.010 to 1.013x faster (level at one size of five), a whole product 1.010 to 1.017x, a backward transform 1.012 to 1.025x. On two, four and eight threads nothing that can be told from the pool's noise; the forward change does not reach the tile-filled first pass the pool takes. The figures are in that directory's `final.md`. Not built: the stage and its blocks' top pass in one trip on the pool, whose nearest precedent (two passes a trip) did not pay under the presets on this machine.
+
+**Left.** 21 and 35, which need the twisted stage above and a way to bring its first leg under 4p on the way in; whether they would pay is not measured. The stage has not been timed on x86-64 or in WebAssembly's lanes, where it has run and agrees with a word at a time.

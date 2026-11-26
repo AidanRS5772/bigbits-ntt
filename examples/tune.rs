@@ -62,6 +62,7 @@ use bigbits_ntt::{
     ntt_product, ntt_product_scratch_len, ntt_sizes32, ntt_sqr_convolution32, ntt_sqr_convolution64, with_ntt_prime,
     NTTBackward, NTTForward, NTTPrime32, NTTPrimeFn, Tuning, CRT32, NTT_POOL, NTT_PRIMES64, Q1,
 };
+use bigbits_ntt::dev::{NTT_ODD_PARTS, NTT_ODD_PARTS64};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::hint::black_box;
@@ -170,7 +171,7 @@ impl Figure {
     }
 
     fn ntt64(n: usize, back: bool) -> Option<Self> {
-        if !sized(n) {
+        if !sized(n, &NTT_ODD_PARTS64) {
             return None;
         }
         let mut rng = StdRng::seed_from_u64(6);
@@ -184,13 +185,14 @@ impl Figure {
     }
 
     fn sqr64(n: usize) -> Option<Self> {
-        if !sized(n) {
+        if !sized(n, &NTT_ODD_PARTS64) {
             return None;
         }
         Self::of(format!("60-bit square, {n} points"), Work::Sqr64 { a: limbs(n / 2, 1), res: vec![0; n] })
     }
 
     fn order32(n: usize) -> Option<Self> {
+        prime_with(n)?;
         let buf = limbs(n, 4).iter().map(|&l| l as u32).collect();
         Self::of(format!("a spectrum of {n} 32-bit words reordered"), Work::Order32 { buf })
     }
@@ -201,7 +203,7 @@ impl Figure {
     }
 
     fn conv64(n: usize) -> Option<Self> {
-        if !sized(n) {
+        if !sized(n, &NTT_ODD_PARTS64) {
             return None;
         }
         Self::of(format!("60-bit convolution, {n} points"), Work::Conv64 { a: limbs(n / 2, 1), b: limbs(n / 2, 2), res: vec![0; n], second: vec![0; n] })
@@ -327,14 +329,18 @@ impl Figure {
     }
 }
 
-// The first of the pool's primes with a transform of n points.
+// The first of the pool's primes with a transform of n points (never 7 times a power of two, which
+// two of them have and no size of theirs does).
 fn prime_with(n: usize) -> Option<usize> {
+    if !sized(n, &NTT_ODD_PARTS) {
+        return None;
+    }
     NTT_POOL.iter().position(|&p| (p as usize - 1) % n == 0)
 }
 
-// Whether a transform has n points: an odd part of 1, 3, 5, 9 or 15 times a power of two.
-fn sized(n: usize) -> bool {
-    n > 0 && [1, 3, 5, 9, 15].contains(&(n >> n.trailing_zeros()))
+// Whether n is one of these odd parts times a power of two.
+fn sized(n: usize, odds: &[usize]) -> bool {
+    n > 0 && odds.contains(&(n >> n.trailing_zeros()))
 }
 
 // A logarithm of a ratio as percent slower.
@@ -574,14 +580,14 @@ impl Tuner {
         // a row begins to use the pool for that kind; a reordering's count is a part of its
         // points, so its sizes go further up.
         type Makes = fn(usize, usize) -> [Option<Figure>; 2];
-        const TRANSFORMS: &[usize] = &[1 << 13, 15 << 10, 1 << 14, 9 << 11, 5 << 12, 3 << 13, 15 << 11, 1 << 15, 9 << 12, 5 << 13, 3 << 14, 15 << 12, 1 << 16, 9 << 13, 5 << 14, 3 << 15, 1 << 17, 1 << 18, 1 << 20, 1 << 22];
+        const TRANSFORMS: &[usize] = &[1 << 13, 7 << 11, 15 << 10, 1 << 14, 9 << 11, 5 << 12, 3 << 13, 7 << 12, 15 << 11, 1 << 15, 9 << 12, 5 << 13, 3 << 14, 7 << 13, 15 << 12, 1 << 16, 9 << 13, 5 << 14, 3 << 15, 1 << 17, 1 << 18, 1 << 20, 1 << 22];
         let kinds: [(&str, &[usize], Makes); 6] = [
-            ("conv", &[1 << 10, 1 << 12, 9 << 9, 5 << 10, 3 << 11, 1 << 13, 9 << 10, 5 << 11, 3 << 12, 15 << 10, 1 << 14, 5 << 12, 3 << 13, 15 << 11, 1 << 15, 3 << 14, 1 << 16, 1 << 17, 1 << 18, 15 << 16, 1 << 20], |n, _| [Figure::conv32(n), Figure::conv64(n)]),
+            ("conv", &[1 << 10, 1 << 12, 9 << 9, 5 << 10, 3 << 11, 7 << 10, 1 << 13, 9 << 10, 5 << 11, 3 << 12, 7 << 11, 15 << 10, 1 << 14, 5 << 12, 3 << 13, 7 << 12, 15 << 11, 1 << 15, 3 << 14, 1 << 16, 1 << 17, 1 << 18, 15 << 16, 1 << 20], |n, _| [Figure::conv32(n), Figure::conv64(n)]),
             ("product", &[128, 512, 2048, 8192, 32768, 131072, 1 << 20], |l, max| [Figure::product(l, max), None]),
             ("transform", TRANSFORMS, |n, _| [Figure::ntt32(n, false), Figure::ntt64(n, false)]),
             ("back", TRANSFORMS, |n, _| [Figure::ntt32(n, true), Figure::ntt64(n, true)]),
-            ("square", &[1 << 12, 15 << 9, 1 << 13, 9 << 10, 3 << 12, 15 << 10, 1 << 14, 9 << 11, 5 << 12, 3 << 13, 1 << 15, 9 << 12, 5 << 13, 3 << 14, 1 << 16, 1 << 18, 1 << 20], |n, _| [Figure::sqr32(n), Figure::sqr64(n)]),
-            ("order", &[1 << 13, 1 << 14, 15 << 11, 1 << 15, 9 << 12, 5 << 13, 3 << 14, 15 << 12, 1 << 16, 9 << 13, 5 << 14, 3 << 15, 1 << 17, 9 << 14, 5 << 15, 3 << 16, 15 << 14, 1 << 18, 3 << 17, 1 << 19, 1 << 20, 1 << 22], |n, _| [Figure::order32(n), Figure::order(n)]),
+            ("square", &[1 << 12, 15 << 9, 1 << 13, 9 << 10, 3 << 12, 7 << 11, 15 << 10, 1 << 14, 9 << 11, 5 << 12, 3 << 13, 1 << 15, 9 << 12, 5 << 13, 3 << 14, 1 << 16, 1 << 18, 1 << 20], |n, _| [Figure::sqr32(n), Figure::sqr64(n)]),
+            ("order", &[1 << 13, 1 << 14, 15 << 11, 1 << 15, 9 << 12, 5 << 13, 3 << 14, 7 << 13, 15 << 12, 1 << 16, 9 << 13, 5 << 14, 3 << 15, 1 << 17, 9 << 14, 5 << 15, 3 << 16, 15 << 14, 1 << 18, 3 << 17, 1 << 19, 1 << 20, 1 << 22], |n, _| [Figure::order32(n), Figure::order(n)]),
         ];
         if let Some(name) = work.iter().find(|name| kinds.iter().all(|(kind, ..)| kind != name)) {
             panic!("--work takes {}, not {name:?}", kinds.map(|(kind, ..)| kind).join(","));
@@ -723,7 +729,7 @@ impl Tuner {
         println!("\n-- the work a call uses the pool from, from a thread outside it ({} threads)", rayon::current_num_threads());
         let max = self.max_limbs;
         let work = move |n: usize| Figure::conv32(n).into_iter().chain(product_of(n, max)).collect::<Vec<_>>();
-        self.threshold(t, "pool_from", self.tie, true, ladder(sizes(&[1, 3, 5, 9, 15], 9, 19), |n| 3 * n, work));
+        self.threshold(t, "pool_from", self.tie, true, ladder(sizes(&NTT_ODD_PARTS, 9, 19), |n| 3 * n, work));
     }
 
     fn floor64(&self, t: &mut Tuning) {
@@ -731,7 +737,7 @@ impl Tuner {
         // A square and a transform of the same count, where those are sizes (the ladder's
         // are all even).
         let work = |n: usize| Figure::conv64(n).into_iter().chain(Figure::sqr64(3 * n / 2)).chain(Figure::ntt64(3 * n, false)).collect::<Vec<_>>();
-        self.threshold(t, "pool_from64", self.tie, true, ladder(sizes(&[1, 3, 5, 9, 15], 9, 19), |n| 3 * n, work));
+        self.threshold(t, "pool_from64", self.tie, true, ladder(sizes(&NTT_ODD_PARTS64, 9, 19), |n| 3 * n, work));
     }
 
     // Where a product changes tier, and whether the 60-bit tier's passes go two a trip.
