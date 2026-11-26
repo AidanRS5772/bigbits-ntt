@@ -2,27 +2,27 @@
 //! convolutions against the cyclic sum, the CRT and the size search on their own, and whole
 //! products against schoolbook.
 use super::convolution::{
-    load, load_head, load_stretch_on, load_top, load_top_head, load_top_stretch_on, pointwise,
+    load32, load_head, load_stretch_on, load_top, load_top_head, load_top_stretch_on, pointwise32,
     pointwise_stretch_on,
 };
 use super::field::{factor_as, size_parts, Lanes, Lazy, Modulus, Reduce, Rounded};
 use super::size::{all_sizes, POOL_COST_BOUND, POOL_SIX_PRIME_LENGTHS};
-use super::transform::{ntt_radix, pool_grain, stage_on, stage_stretch, stretches, Shared, LEAF_LOG, STAGE};
-use super::twiddles::{factors_on, stages, NTTDir, CORE_FRONT};
-use super::*;
+use super::transform::{fills64, ntt_radix, pool_grain, stage_on, stage_stretch, stretches, Knobs32, Shared};
+use super::twiddles::{factors_on, stages, NTTDir};
+use super::{convolution::*, crt::*, field::*, size::*, transform::*, twiddles::*, *};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 // `$f::<P>(args)` for every prime of the pool.
-macro_rules! each_prime {
+macro_rules! each_prime32 {
     ($f:ident) => {
-        each_prime!($f, (), ())
+        each_prime32!($f, (), ())
     };
     ($f:ident, $ty:ty, $args:expr) => {{
         struct Visit($ty);
         impl NTTPrimeFn for Visit {
             type Out = ();
-            fn call<P: NTTPrime>(self) {
+            fn call<P: NTTPrime32>(self) {
                 $f::<P>(self.0)
             }
         }
@@ -66,11 +66,11 @@ fn test_ntt_const_arithmetic_helpers() {
         (P2::P - 2, P2::P - 3, P2::P),
     ] {
         let expected = ((a as u64) * (b as u64) % (p as u64)) as u32;
-        assert_eq!(mod_mul(a, b, p), expected, "mod_mul({a}, {b}, {p})");
+        assert_eq!(mod_mul32(a, b, p), expected, "mod_mul32({a}, {b}, {p})");
     }
-    assert_eq!(mod_pow(3, 0, P1::P), 1);
-    assert_eq!(mod_pow(3, 20, P1::P), (3u64.pow(20) % P1::P as u64) as u32);
-    assert_eq!(mod_pow(7, P3::P as u64 - 1, P3::P), 1);
+    assert_eq!(mod_pow32(3, 0, P1::P), 1);
+    assert_eq!(mod_pow32(3, 20, P1::P), (3u64.pow(20) % P1::P as u64) as u32);
+    assert_eq!(mod_pow32(7, P3::P as u64 - 1, P3::P), 1);
 }
 
 #[test]
@@ -83,7 +83,7 @@ fn test_montgomery_public_arithmetic_paths() {
     assert_eq!((three - two).from(), 1);
     assert_eq!((-three).from(), P1::P - 3);
     assert_eq!(two.pow(10).from(), 1024);
-    assert_eq!(Montgomery::<P1>::fuse_mul_to(7, 9).from(), 63);
+    assert_eq!((Montgomery::<P1>::to(7) * Montgomery::<P1>::to(9)).from(), 63);
     // A whole limb goes in by its halves.
     assert_eq!(Montgomery::<P1>::to(u64::MAX).from() as u64, u64::MAX % P1::P as u64);
 
@@ -92,30 +92,22 @@ fn test_montgomery_public_arithmetic_paths() {
     assert_eq!(acc.from(), 5);
     acc -= two;
     assert_eq!(acc.from(), 3);
-
-    let mut res = vec![0u32; 4];
-    acc_convolution::<P1, _>(&[2, 3], &[4, 5], &mut res, |a, b| {
-        Montgomery::fuse_mul_to(a, b)
-    });
-    let mont: &[Montgomery<P1>] = unsafe { std::mem::transmute(&res[..]) };
-    let got: Vec<u32> = mont.iter().map(|&m| m.from()).collect();
-    assert_eq!(&got[..3], &[8, 22, 15]);
 }
 
 // Miller-Rabin on the bases that decide every 32-bit number.
-fn is_prime(n: u32) -> bool {
+fn is_prime32(n: u32) -> bool {
     let (mut d, mut s) = (n - 1, 0);
     while d % 2 == 0 {
         d /= 2;
         s += 1;
     }
     [2u32, 7, 61].iter().all(|&a| {
-        let mut x = mod_pow(a, d as u64, n);
+        let mut x = mod_pow32(a, d as u64, n);
         if x == 1 || x == n - 1 {
             return true;
         }
         (1..s).any(|_| {
-            x = mod_mul(x, x, n);
+            x = mod_mul32(x, x, n);
             x == n - 1
         })
     })
@@ -123,9 +115,9 @@ fn is_prime(n: u32) -> bool {
 
 // A pool prime is a prime between 2^29 and 2^30, its generator's powers are primitive roots of
 // every size it has, and its butterflies' constants are the roots they are meant to be.
-fn prime_is_sound<P: NTTPrime>(_: ()) {
+fn prime_is_sound<P: NTTPrime32>(_: ()) {
     let p = P::P;
-    assert!(is_prime(p), "{p} is not prime");
+    assert!(is_prime32(p), "{p} is not prime");
     assert!(p > 1 << 29 && p < 1 << 30);
     assert_eq!(NTT_POOL[P::IDX], p);
     assert_eq!(p.wrapping_mul(P::P_INV), u32::MAX);
@@ -140,7 +132,7 @@ fn prime_is_sound<P: NTTPrime>(_: ()) {
     }
     assert_eq!(g.pow(p as u64 - 1).from(), 1);
 
-    let pow = |w: u32, e: u64| mod_pow(w, e, p);
+    let pow = |w: u32, e: u64| mod_pow32(w, e, p);
     if P::EXP[1] > 0 {
         let g3 = Montgomery::<P>::W3;
         assert!(g3.w != 1 && pow(g3.w, 3) == 1);
@@ -159,7 +151,7 @@ fn prime_is_sound<P: NTTPrime>(_: ()) {
 
 #[test]
 fn test_pool_primes_are_sound() {
-    each_prime!(prime_is_sound);
+    each_prime32!(prime_is_sound);
     for i in 0..NTT_POOL_CNT {
         for j in 0..i {
             assert_ne!(NTT_POOL[i], NTT_POOL[j]);
@@ -180,11 +172,11 @@ fn lane(rng: &mut StdRng, p: u32, bound: u32) -> u32 {
 
 // Shoup's multiply for any lane, a limb's residue and the lazy Montgomery product: each is the
 // value it stands for and inside its range.
-fn lazy_forms_hold<P: NTTPrime>(seed: u64) {
+fn lazy_forms_hold<P: NTTPrime32>(seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed ^ P::P as u64);
     let p = P::P;
     let m = Modulus::<u32>::new::<P>();
-    let r_inv = mod_pow(P::R, p as u64 - 2, p);
+    let r_inv = mod_pow32(P::R, p as u64 - 2, p);
     for _ in 0..20_000 {
         let w = lane(&mut rng, p, p);
         let x = match rng.gen_range(0..4) {
@@ -194,7 +186,7 @@ fn lazy_forms_hold<P: NTTPrime>(seed: u64) {
         };
         let got = mul_shoup(x, w, shoup_pre(w, p), p);
         assert!(got < 2 * p, "mul_shoup({x}, {w}) leaves {got}");
-        assert_eq!(got % p, mod_mul(x % p, w, p), "mul_shoup({x}, {w})");
+        assert_eq!(got % p, mod_mul32(x % p, w, p), "mul_shoup({x}, {w})");
 
         let limb: u64 = match rng.gen_range(0..4) {
             0 => u64::MAX,
@@ -208,19 +200,19 @@ fn lazy_forms_hold<P: NTTPrime>(seed: u64) {
         let (a, b) = (lane(&mut rng, p, 2 * p), lane(&mut rng, p, 2 * p));
         let got = Lazy::pointwise::<u32>(a, b, P::P_INV.wrapping_neg(), &m);
         assert!(got > 0 && got < 2 * p, "the lazy pointwise product of {a} and {b} leaves {got}");
-        assert_eq!(got % p, mod_mul(mod_mul(a % p, b % p, p), r_inv, p), "the lazy pointwise product of {a} and {b}");
+        assert_eq!(got % p, mod_mul32(mod_mul32(a % p, b % p, p), r_inv, p), "the lazy pointwise product of {a} and {b}");
     }
 }
 
 // A policy's products and butterflies a lane at a time: each the value it stands for, inside
 // the range it promises, from operands at the ends of the ranges it takes. Both policies on
 // every target, whichever one the target runs.
-fn policy_holds<R: Reduce, P: NTTPrime>(seed: u64) {
+fn policy_holds<R: Reduce, P: NTTPrime32>(seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed ^ P::P as u64);
     let p = P::P;
     let m = Modulus::<u32>::new::<P>();
-    let times = |x: u32, w: u32| mod_mul(x % p, w, p);
-    let r_inv = mod_pow(P::R, p as u64 - 2, p);
+    let times = |x: u32, w: u32| mod_mul32(x % p, w, p);
+    let r_inv = mod_pow32(P::R, p as u64 - 2, p);
     for _ in 0..20_000 {
         let w = lane(&mut rng, p, p);
         let f = factor_as(R::ROUNDED, w, p);
@@ -229,7 +221,7 @@ fn policy_holds<R: Reduce, P: NTTPrime>(seed: u64) {
 
         let got = R::pointwise(a, b, P::P_INV.wrapping_neg(), &m);
         assert!(got < 4 * p, "pointwise({a}, {b}) leaves {got}");
-        assert_eq!(got % p, mod_mul(mod_mul(a % p, b % p, p), r_inv, p), "pointwise({a}, {b})");
+        assert_eq!(got % p, mod_mul32(mod_mul32(a % p, b % p, p), r_inv, p), "pointwise({a}, {b})");
 
         let got = R::mul_diff(a, b, w, f, &m);
         assert!(got < 2 * p, "mul_diff({a}, {b}, {w}) leaves {got}");
@@ -266,16 +258,16 @@ fn policy_holds<R: Reduce, P: NTTPrime>(seed: u64) {
 
 #[test]
 fn test_lazy_forms_hold_their_values_and_ranges() {
-    each_prime!(lazy_forms_hold, u64, 0x1a2f);
-    fn both<P: NTTPrime>(seed: u64) {
+    each_prime32!(lazy_forms_hold, u64, 0x1a2f);
+    fn both<P: NTTPrime32>(seed: u64) {
         policy_holds::<Lazy, P>(seed);
         policy_holds::<Rounded, P>(seed);
     }
-    each_prime!(both, u64, 0x90f1);
+    each_prime32!(both, u64, 0x90f1);
 }
 
 // Every size P has up to `max` points: 1, 3, 5, 9 or 15 times a power of two, as P - 1 allows.
-fn sizes_of<P: NTTPrime>(max: usize) -> Vec<usize> {
+fn sizes32<P: NTTPrime32>(max: usize) -> Vec<usize> {
     let mut sizes = Vec::new();
     for odd in NTT_ODD_PARTS {
         if !odd_part_fits(odd, P::EXP) {
@@ -309,24 +301,12 @@ fn spectrum_order(n: usize) -> Vec<usize> {
 // 600 points: forward from order into the spectrum's order, backward from that order back.
 // The values run to the top of each direction's range, where a missing correction would wrap,
 // and every step's bound is asserted in a debug build.
-fn transforms_match<P: NTTPrime>(seed: u64) {
+fn transforms_match<P: NTTPrime32>(seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed ^ P::P as u64);
     let p = P::P;
-    for n in sizes_of::<P>(600) {
+    for n in sizes32::<P>(600) {
         let w = Montgomery::<P>::G.pow((p as u64 - 1) / n as u64).from();
-        let mut pw = vec![1u32; n];
-        for i in 1..n {
-            pw[i] = mod_mul(pw[i - 1], w, p);
-        }
-        let dft = |x: &[u32]| -> Vec<u32> {
-            (0..n)
-                .map(|k| {
-                    x.iter().enumerate().fold(0, |acc, (j, &x)| {
-                        add_mod(acc, mod_mul(x % p, pw[j * k % n], p), p)
-                    })
-                })
-                .collect()
-        };
+        let dft = |x: &[u32]| sums32::<P>(x, w);
         let order = spectrum_order(n);
         let mut table = vec![0x5ca7_c4ed_5ca7_c4ed; n];
         let tw = SliceNTTTwidles::<P>::build(&mut table);
@@ -340,7 +320,7 @@ fn transforms_match<P: NTTPrime>(seed: u64) {
             let x: Vec<u32> = (0..n).map(|_| top(2 * p, &mut rng)).collect();
             let want = dft(&x);
             let mut got = x.clone();
-            ntt::<P, NTTForward>(&mut got, &tw, Gates::SERIAL);
+            transform32::<P, NTTForward>(&mut got, &tw, &SERIAL);
             for (at, &k) in order.iter().enumerate() {
                 assert!(got[at] < 2 * p, "forward at {n} points leaves {} at {at}", got[at]);
                 assert_eq!(got[at] % p, want[k], "forward at {n} points, frequency {k}");
@@ -349,7 +329,7 @@ fn transforms_match<P: NTTPrime>(seed: u64) {
             let x: Vec<u32> = (0..n).map(|_| top(4 * p, &mut rng)).collect();
             let want = dft(&x);
             let mut got: Vec<u32> = order.iter().map(|&k| x[k]).collect();
-            ntt::<P, NTTBackward>(&mut got, &tw, Gates::SERIAL);
+            transform32::<P, NTTBackward>(&mut got, &tw, &SERIAL);
             for j in 0..n {
                 assert!(got[j] < 4 * p, "backward at {n} points leaves {} at {j}", got[j]);
                 assert_eq!(got[j] % p, want[j], "backward at {n} points, point {j}");
@@ -358,9 +338,217 @@ fn transforms_match<P: NTTPrime>(seed: u64) {
     }
 }
 
+// The sum of x[j] w^(j k) mod P at each k, for w an n-th root of one: what a transform stands
+// for.
+fn sums32<P: NTTPrime32>(x: &[u32], w: u32) -> Vec<u32> {
+    let (n, p) = (x.len(), P::P);
+    let mut pw = vec![1u32; n];
+    for i in 1..n {
+        pw[i] = mod_mul32(pw[i - 1], w, p);
+    }
+    (0..n).map(|k| x.iter().enumerate().fold(0, |acc, (j, &x)| add_mod(acc, mod_mul32(x % p, pw[j * k % n], p), p))).collect()
+}
+
+// The transforms as a caller has them (`ntt32`), at every size P has to 600 points, on
+// residues to p - 1. Forward leaves residues: the sum for each frequency, on the root
+// `ntt_root32` gives, in the stages' order, and in the frequencies' own once
+// `ntt_natural_order` has put them there. Backward after forward is the input, and backward
+// of any spectrum, brought from the frequencies' order by `ntt_transform_order`, is the
+// inverse's sum: on w's inverse, over n.
+fn caller_transforms_match<P: NTTPrime32>(seed: u64) {
+    let mut rng = StdRng::seed_from_u64(seed ^ P::P as u64);
+    let p = P::P;
+    for n in sizes32::<P>(600) {
+        let w = ntt_root32::<P>(n);
+        assert!(w == Montgomery::<P>::G.pow((p as u64 - 1) / n as u64).from());
+        let (w_inv, n_inv) = (mod_pow32(w, n as u64 - 1, p), mod_pow32(n as u32, p as u64 - 2, p));
+        let order = spectrum_order(n);
+        let tw = dyn_ntt_table32::<P>(n);
+        for case in 0..3 {
+            let x: Vec<u32> = (0..n).map(|_| if case == 0 { p - 1 } else { rng.gen_range(0..p) }).collect();
+            let want = sums32::<P>(&x, w);
+            let mut got = x.clone();
+            ntt32::<P, NTTForward>(&mut got, &tw, &SERIAL);
+            assert!((0..n).all(|slot| got[slot] == want[order[slot]]), "forward at {n} points");
+            let read = NttSpectrum::new(&got);
+            assert!((0..n).all(|k| read[k] == want[k]), "forward at {n} points, read by frequency");
+            let mut natural = got.clone();
+            ntt_natural_order(&mut natural, &SERIAL);
+            assert!(natural == want, "forward at {n} points, in the frequencies' order");
+            ntt_transform_order(&mut natural, &SERIAL);
+            assert!(natural == got, "the spectrum of {n} points, back in a transform's order");
+            ntt32::<P, NTTBackward>(&mut got, &tw, &SERIAL);
+            assert!(got == x, "backward after forward at {n} points");
+
+            let want: Vec<u32> = sums32::<P>(&x, w_inv).iter().map(|&sum| mod_mul32(sum, n_inv, p)).collect();
+            let mut got = x.clone();
+            ntt_transform_order(&mut got, &SERIAL);
+            ntt32::<P, NTTBackward>(&mut got, &tw, &SERIAL);
+            assert!(got == want, "backward at {n} points");
+        }
+    }
+}
+
+// A spectrum put in the frequencies' order and back (`reorder`) and read where it lies
+// (`NttSpectrum`), against `spectrum_order`. Every size to 2,000 points, and sizes that reach each
+// way through it: a bit reversal in place (to 2^13) and by tiles (past it, a middle of an even and
+// an odd count of bits), a mixed size through the stack whole (to 3,840 points) and cut into chunks
+// once and twice (9 2^17). In turn and across the pool, on either tier's word.
+#[test]
+fn test_points_go_to_their_frequencies() {
+    let large = [
+        1usize << 12, 1 << 13, 1 << 14, 1 << 15, 1 << 18, 3 << 10, 5 << 9, 9 << 8, 15 << 7, 15 << 8, 3 << 14, 15 << 11,
+        3 << 17, 5 << 16, 15 << 14, 9 << 17,
+    ];
+    for n in sizes64(2000).into_iter().chain(large) {
+        let order = spectrum_order(n);
+        assert!((0..n).all(|slot| frequency(n, slot) == order[slot]), "the frequencies' slots at {n} points");
+        let slots: Vec<u32> = (0..n as u32).collect();
+        let mut want = vec![0u32; n];
+        (0..n).for_each(|slot| want[order[slot]] = slot as u32);
+        for par in [false, true] {
+            let mut got = slots.clone();
+            reorder(&mut got, false, par, &SERIAL);
+            assert!(got == want, "{n} points in order, across the pool {par}");
+            reorder(&mut got, true, par, &SERIAL);
+            assert!(got == slots, "{n} points back in a transform's order, across the pool {par}");
+        }
+        // And read where they lie: the frequency at each slot is found there.
+        let read = NttSpectrum::new(&slots);
+        assert!((0..n).all(|slot| read.slot(order[slot]) == slot && read[order[slot]] == slot as u32), "{n} points read by frequency");
+        let mut got: Vec<u64> = (0..n as u64).collect();
+        reorder(&mut got, false, false, &SERIAL);
+        assert!(got.iter().zip(&want).all(|(&g, &w)| g == w as u64), "{n} words in order");
+        reorder(&mut got, true, false, &SERIAL);
+        assert!(got.iter().enumerate().all(|(slot, &g)| g == slot as u64), "{n} words back in a transform's order");
+    }
+}
+
 #[test]
 fn test_transforms_match_the_sums() {
-    each_prime!(transforms_match, u64, 0xd1f);
+    each_prime32!(transforms_match, u64, 0xd1f);
+    each_prime32!(caller_transforms_match, u64, 0xca11);
+}
+
+// What `ntt32` and `ntt64` add to a transform, and the spectrum's two orders, across the pool, at
+// sizes whose passes are cut (asserted, so a threshold that moves fails here), against the lazy
+// transforms' residues. The pairs backward turns are an odd count, so the stretches end at every
+// remainder of a vector.
+#[test]
+fn test_split_caller_transforms_match() {
+    let mut rng = StdRng::seed_from_u64(0xca12);
+    for n in [1usize << 18, 3 << 17, 5 << 16] {
+        assert!(SPLIT.cut_last.grain(n, core_splits(n, &SPLIT)) < n / 4 && pool_grain(n, &SPLIT) != usize::MAX, "{n} points are not cut");
+        let order = spectrum_order(n);
+
+        let p = P1::P;
+        let tw = dyn_ntt_table32::<P1>(n);
+        let n_inv = mod_pow32(n as u32, p as u64 - 2, p);
+        let x: Vec<u32> = (0..n).map(|_| rng.gen_range(0..p)).collect();
+        let (mut forward, mut lazy) = (x.clone(), x.clone());
+        transform32::<P1, NTTForward>(&mut forward, &tw, &SERIAL);
+        transform32::<P1, NTTBackward>(&mut lazy, &tw, &SERIAL);
+        forward.iter_mut().for_each(|sum| *sum %= p);
+        let backward: Vec<u32> = (0..n).map(|j| mod_mul32(lazy[(n - j) % n] % p, n_inv, p)).collect();
+        for gates in [&SERIAL, &SPLIT] {
+            let (mut got, mut inverse) = (x.clone(), x.clone());
+            ntt32::<P1, NTTForward>(&mut got, &tw, gates);
+            ntt32::<P1, NTTBackward>(&mut inverse, &tw, gates);
+            assert!(got == forward && inverse == backward, "a caller's transforms of {n} points, {gates:?}");
+            ntt_natural_order(&mut got, gates);
+            assert!((0..n).all(|slot| got[order[slot]] == forward[slot]), "{n} points in the frequencies' order, {gates:?}");
+            ntt_transform_order(&mut got, gates);
+            assert!(got == forward, "{n} points back in a transform's order, {gates:?}");
+        }
+
+        let p = Q1::P;
+        let tw = dyn_ntt_table64::<Q1>(n);
+        let n_inv = mod_pow64(n as u64, p - 2, p);
+        let x: Vec<u64> = (0..n).map(|_| word(&mut rng, p)).collect();
+        let (mut forward, mut plain) = (x.clone(), x.clone());
+        ntt64_reduced::<Q1, NTTForward>(&mut forward, &tw);
+        ntt64_reduced::<Q1, NTTBackward>(&mut plain, &tw);
+        let backward: Vec<u64> = (0..n).map(|j| mod_mul64(plain[(n - j) % n], n_inv, p)).collect();
+        for gates in [&SERIAL, &SPLIT] {
+            let (mut got, mut inverse) = (x.clone(), x.clone());
+            ntt64::<Q1, NTTForward>(&mut got, &tw, gates);
+            ntt64::<Q1, NTTBackward>(&mut inverse, &tw, gates);
+            assert!(got == forward && inverse == backward, "a caller's 60-bit transforms of {n} points, {gates:?}");
+            ntt_natural_order(&mut got, gates);
+            assert!((0..n).all(|slot| got[order[slot]] == forward[slot]), "{n} words in the frequencies' order, {gates:?}");
+        }
+    }
+}
+
+// A form of the 60-bit tier's lanes against a word on its own, at the lanes' ends and at
+// random: sums and differences that wrap, both halves of a product against the 128-bit one,
+// `under` over all it is defined on (a lane under 2 kp, for kp to 2^63), and the two
+// products the kernels are made of, against the forms the tests hold to the residues.
+fn lanes64_agree_with<V: Lanes64>(name: &str) {
+    let mut rng = StdRng::seed_from_u64(0x64a9e5);
+    let lane = |rng: &mut StdRng| match rng.gen_range(0..12) {
+        0 => 0,
+        1 => u64::MAX,
+        2 => 1 << 63,
+        3 => (1 << 63) - 1,
+        4 => u32::MAX as u64,
+        5 => 1 << 32,
+        6 => u64::MAX << 32,
+        7 => rng.gen::<u32>() as u64,
+        _ => rng.gen(),
+    };
+    let lanes = |v: V| {
+        let mut out = [0u64; MAX_LANES64];
+        unsafe { v.store(out.as_mut_ptr()) };
+        out[..V::N].to_vec()
+    };
+    let high = |a: u64, b: u64| ((a as u128 * b as u128) >> 64) as u64;
+    for _ in 0..5_000 {
+        let a: Vec<u64> = (0..V::N).map(|_| lane(&mut rng)).collect();
+        let b: Vec<u64> = (0..V::N).map(|_| lane(&mut rng)).collect();
+        let (va, vb) = unsafe { (V::load(a.as_ptr()), V::load(b.as_ptr())) };
+        let each = |f: &dyn Fn(u64, u64) -> u64| a.iter().zip(&b).map(|(&a, &b)| f(a, b)).collect::<Vec<_>>();
+        assert!(lanes(va) == a && lanes(V::splat(a[0])) == vec![a[0]; V::N], "{name}: load, store, splat");
+        assert!(lanes(va.vadd(vb)) == each(&u64::wrapping_add), "{name}: vadd of {a:?}, {b:?}");
+        assert!(lanes(va.vsub(vb)) == each(&u64::wrapping_sub), "{name}: vsub of {a:?}, {b:?}");
+        assert!(lanes(va.mul_lo(vb)) == each(&u64::wrapping_mul), "{name}: mul_lo of {a:?}, {b:?}");
+        assert!(lanes(va.mul_hi(vb)) == each(&high), "{name}: mul_hi of {a:?}, {b:?}");
+        assert!(each(&mul_hi_halves) == each(&high), "the high word from halves, of {a:?}, {b:?}");
+        assert!(va.top() == *a.iter().max().unwrap(), "{name}: top of {a:?}");
+        assert!(lanes(va.reverse()).iter().rev().eq(a.iter()), "{name}: reverse");
+
+        let kp: Vec<u64> = (0..V::N).map(|_| [1, 2, 1 << 63, rng.gen_range(1..=1 << 63)][rng.gen_range(0..4)]).collect();
+        let x: Vec<u64> = kp.iter().map(|&kp| [0, kp - 1, kp, kp - 1 + kp, word(&mut rng, kp) + word(&mut rng, kp)][rng.gen_range(0..5)]).collect();
+        let (vx, vkp) = unsafe { (V::load(x.as_ptr()), V::load(kp.as_ptr())) };
+        let want: Vec<u64> = x.iter().zip(&kp).map(|(&x, &kp)| if x < kp { x } else { x - kp }).collect();
+        assert!(lanes(vx.under(vkp)) == want, "{name}: under of {x:?} by {kp:?}");
+
+        // The product by a root, of any word, and the pointwise product, of two under 16p.
+        let (p, w) = (Q3::P, rng.gen_range(0..Q3::P));
+        let pair = [w, shoup64(w, p)];
+        let want: Vec<u64> = a.iter().map(|&a| mul_shoup64(a, pair, p)).collect();
+        assert!(lanes(shoup_on(va, splat2(pair), V::splat(p))) == want, "{name}: shoup_on of {a:?} by {w}");
+
+        // Words that lie in turn, taken apart by twos and by fours, and put back.
+        let words: Vec<u64> = (0..4 * V::N).map(|_| rng.gen()).collect();
+        let (two, four) = unsafe { (V::load2(words.as_ptr()), V::load4(words.as_ptr())) };
+        for k in 0..4 {
+            let every = |step: usize| words[k..].iter().step_by(step).take(V::N).copied().collect::<Vec<_>>();
+            assert!(k >= 2 || lanes(two[k]) == every(2), "{name}: load2, vector {k}");
+            assert!(lanes(four[k]) == every(4), "{name}: load4, vector {k}");
+        }
+        let mut back = vec![0u64; 4 * V::N];
+        unsafe { V::store4(four, back.as_mut_ptr()) };
+        assert!(back == words, "{name}: store4 after load4");
+        let x: Vec<u64> = (0..V::N).map(|_| word(&mut rng, 16 * p)).collect();
+        let y: Vec<u64> = (0..V::N).map(|_| word(&mut rng, 16 * p)).collect();
+        let (vx, vy) = unsafe { (V::load(x.as_ptr()), V::load(y.as_ptr())) };
+        // The second operand as a word brings it under 2p, which is the target's to choose.
+        let narrow = |y: u64| Lanes64::settled::<Q3>(y);
+        assert!(y.iter().all(|&y| narrow(y) < 2 * p && narrow(y) % p == y % p), "a word settled, of {y:?}");
+        let want: Vec<u64> = x.iter().zip(&y).map(|(&x, &y)| mont_mul_lazy64(x, narrow(y), p, Q3::P_INV)).collect();
+        assert!(lanes(point_on::<V, Q3>(vx, vy)) == want, "{name}: point_on of {x:?}, {y:?}");
+    }
 }
 
 // A vector form of the lanes' arithmetic against a lane on its own, at the lanes' ends and at
@@ -494,12 +682,36 @@ fn test_shuffle_tables() {
     check::<4>();
     check::<8>();
     check::<16>();
+
+    // The 60-bit tier's AVX-512 tables, followed here as its two-source permute follows
+    // them: lane i is word `by[i]` of a's eight and then b's. `load2`, `load4` and `store4`
+    // as they are written there must take words in turn apart by twos and by fours, and put
+    // them back.
+    let pick = |a: [u64; 8], by: &[i64; 8], b: [u64; 8]| by.map(|w| if w < 8 { a[w as usize] } else { b[w as usize - 8] });
+    let t = &super::field::PICK64;
+    let words: [u64; 32] = std::array::from_fn(|w| w as u64);
+    let v: [[u64; 8]; 4] = std::array::from_fn(|k| std::array::from_fn(|j| words[8 * k + j]));
+    let two = [pick(v[0], &t.evens, v[1]), pick(v[0], &t.odds, v[1])];
+    let (e01, o01) = (pick(v[0], &t.fours_low, v[1]), pick(v[0], &t.fours_high, v[1]));
+    let (e23, o23) = (pick(v[2], &t.fours_low, v[3]), pick(v[2], &t.fours_high, v[3]));
+    let four = [pick(e01, &t.low_halves, e23), pick(e01, &t.high_halves, e23), pick(o01, &t.low_halves, o23), pick(o01, &t.high_halves, o23)];
+    for k in 0..4 {
+        assert!(k >= 2 || two[k] == std::array::from_fn(|j| (2 * j + k) as u64), "AVX-512's load2, vector {k}");
+        assert!(four[k] == std::array::from_fn(|j| (4 * j + k) as u64), "AVX-512's load4, vector {k}");
+    }
+    let [a, b, c, d] = four;
+    let (ab_low, ab_high) = (pick(a, &t.turn_low, b), pick(a, &t.turn_high, b));
+    let (cd_low, cd_high) = (pick(c, &t.turn_low, d), pick(c, &t.turn_high, d));
+    let back = [pick(ab_low, &t.pairs_low, cd_low), pick(ab_low, &t.pairs_high, cd_low), pick(ab_high, &t.pairs_low, cd_high), pick(ab_high, &t.pairs_high, cd_high)];
+    assert!(back == v, "AVX-512's store4 after its load4");
+    assert!(pick(v[0], &t.reversed, v[0]) == std::array::from_fn(|j| v[0][7 - j]), "AVX-512's reverse");
 }
 
 #[test]
 fn test_vector_lanes_agree_with_one() {
     lanes_agree_with::<u32>("u32", true);
     narrow_shuffles_agree::<u32>("u32");
+    lanes64_agree_with::<u64>("u64");
     #[cfg(target_arch = "aarch64")]
     {
         lanes_agree_with::<super::field::Neon>("NEON", true);
@@ -510,6 +722,7 @@ fn test_vector_lanes_agree_with_one() {
         if std::is_x86_feature_detected!("avx2") {
             lanes_agree_with::<super::field::Avx2>("AVX2", false);
             narrow_shuffles_agree::<super::field::Avx2>("AVX2");
+            lanes64_agree_with::<super::field::Avx2x64>("AVX2, 64-bit lanes");
         } else {
             // Run with the feature (under Rosetta, ROSETTA_ADVERTISE_AVX=1) to check these.
             println!("AVX2 lanes NOT checked: this CPU reports no AVX2");
@@ -520,11 +733,17 @@ fn test_vector_lanes_agree_with_one() {
         } else {
             println!("AVX-512 lanes NOT checked: this CPU reports no AVX-512F");
         }
+        if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512dq") {
+            lanes64_agree_with::<super::field::Avx512x64>("AVX-512, 64-bit lanes");
+        } else {
+            println!("AVX-512's 64-bit lanes NOT checked: this CPU reports no AVX-512F with DQ");
+        }
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         lanes_agree_with::<super::field::Wasm>("WebAssembly SIMD", false);
         narrow_shuffles_agree::<super::field::Wasm>("WebAssembly SIMD");
+        lanes64_agree_with::<super::field::Wasm64>("WebAssembly SIMD, 64-bit lanes");
     }
     #[cfg(all(target_arch = "wasm32", not(target_feature = "simd128")))]
     println!("WebAssembly SIMD lanes NOT checked: built without simd128");
@@ -532,7 +751,7 @@ fn test_vector_lanes_agree_with_one() {
 }
 
 // An operand's load a lane at a time: its head, then the other limbs by the one-lane kernel.
-fn load_one_lane<P: NTTPrime>(src: &[u64], dst: &mut [u32]) {
+fn load_one_lane<P: NTTPrime32>(src: &[u64], dst: &mut [u32]) {
     let rest = load_head::<P>(src, dst);
     if !rest.is_empty() {
         // SAFETY: as `load` has it.
@@ -544,7 +763,7 @@ fn load_one_lane<P: NTTPrime>(src: &[u64], dst: &mut [u32]) {
 }
 
 // The load fused with the widest layer, a lane at a time.
-fn load_top_one_lane<P: NTTPrime>(src: &[u64], dst: &mut [u32], w: &[u32], wp: &[u32]) {
+fn load_top_one_lane<P: NTTPrime32>(src: &[u64], dst: &mut [u32], w: &[u32], wp: &[u32]) {
     let rest = load_top_head::<P>(src, dst, w, wp);
     let (h, dst) = (dst.len() / 2, Shared(dst.as_mut_ptr()));
     // SAFETY: as `load_top` has it.
@@ -553,25 +772,23 @@ fn load_top_one_lane<P: NTTPrime>(src: &[u64], dst: &mut [u32], w: &[u32], wp: &
 
 // A radix stage's butterflies over `x` in stretches of `grain`, against the stage whole a lane
 // at a time.
-fn stage_stretches_agree<P: NTTPrime, D: NTTDir>(x: &[u32], radix: usize, w: &[u32], wp: &[u32], grain: usize) {
+fn stage_stretches_agree<P: NTTPrime32, D: NTTDir>(x: &[u32], radix: usize, w: &[u32], wp: &[u32], grain: usize) {
     let n = x.len();
     let (mut got, mut want) = (x.to_vec(), x.to_vec());
     let at = Shared(got.as_mut_ptr());
-    stretches(n / radix, grain, &|from, to| stage_stretch::<P, D>(at, n, radix, w, wp, from, to));
+    stretches(n / radix, grain, &|from, to| stage_stretch::<P, D>(at, n, radix, w, wp, from, to, Knobs32::of(&SERIAL)));
     // SAFETY: the stage's tables, for a transform of this length.
-    unsafe { stage_on::<u32, P, D>(&mut want, radix, w, wp) };
+    unsafe { stage_on::<u32, P, D>(&mut want, radix, w, wp, Knobs32::of(&SERIAL)) };
     assert!(got == want, "radix-{radix} stage of {n} points in stretches of {grain} on {}", lanes_in_use());
 }
 
-// The kernels as this machine runs them against the same kernels a lane at a time: the same
-// steps on the same values, so every point agrees to the bit, lazy excess and all. Sizes past
-// those the sums above reach, each odd part, both directions, values to the top of each range.
-// Each pass the pool takes in stretches is run whole and cut, at a grain that cuts it here:
-// the grains a product meets start at sizes too large to run on every prime.
-fn kernels_agree<P: NTTPrime>(seed: u64) {
+// The kernels as this machine runs them against the same a lane at a time: every point agrees to
+// the bit, lazy excess and all. Each odd part, both directions, values to the top of each range;
+// each pass the pool takes in stretches is run whole and cut at a small grain.
+fn kernels_agree<P: NTTPrime32>(seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed ^ P::P as u64);
     let p = P::P;
-    let mut sizes = sizes_of::<P>(1 << 14);
+    let mut sizes = sizes32::<P>(1 << 14);
     sizes.retain(|&n| n <= 64 || (n >= 1 << 11 && n <= 1 << 13) || n == 1 << 14);
     for n in sizes {
         let mut table = vec![0u64; n];
@@ -582,8 +799,8 @@ fn kernels_agree<P: NTTPrime>(seed: u64) {
             };
             let x = fill(2 * p);
             let (mut got, mut want) = (x.clone(), x.clone());
-            ntt::<P, NTTForward>(&mut got, &tw, Gates::SERIAL);
-            ntt_one_lane::<P, NTTForward>(&mut want, &tw);
+            transform32::<P, NTTForward>(&mut got, &tw, &SERIAL);
+            ntt_one_lane::<P, NTTForward>(&mut want, &tw, &SERIAL);
             assert!(got == want, "forward at {n} points on {}", lanes_in_use());
 
             // The pointwise product and square.
@@ -593,16 +810,31 @@ fn kernels_agree<P: NTTPrime>(seed: u64) {
                 let (mut want, mut whole, mut cut) = (got.clone(), got.clone(), got.clone());
                 // SAFETY: the n points of `want`, and of `y` where there is one.
                 unsafe { pointwise_stretch_on::<u32, P>(Shared(want.as_mut_ptr()), b, 0, n) };
-                pointwise::<P>(&mut whole, b, usize::MAX);
-                pointwise::<P>(&mut cut, b, grain);
+                pointwise32::<P>(&mut whole, b, usize::MAX);
+                pointwise32::<P>(&mut cut, b, grain);
                 assert!(want == whole && want == cut, "pointwise product of {n} points on {}", lanes_in_use());
             }
 
             let wide = fill(4 * p);
             let (mut got, mut want) = (wide.clone(), wide.clone());
-            ntt::<P, NTTBackward>(&mut got, &tw, Gates::SERIAL);
-            ntt_one_lane::<P, NTTBackward>(&mut want, &tw);
+            transform32::<P, NTTBackward>(&mut got, &tw, &SERIAL);
+            ntt_one_lane::<P, NTTBackward>(&mut want, &tw, &SERIAL);
             assert!(got == want, "backward at {n} points on {}", lanes_in_use());
+
+            // The transforms as a caller has them, in these lanes: what the lazy ones leave
+            // of residues a lane at a time, brought under p, backward's turned about and
+            // over n.
+            let residues: Vec<u32> = x.iter().map(|&x| x % p).collect();
+            let (mut got, mut lazy) = (residues.clone(), residues.clone());
+            ntt32::<P, NTTForward>(&mut got, &tw, &SERIAL);
+            ntt_one_lane::<P, NTTForward>(&mut lazy, &tw, &SERIAL);
+            assert!(got.iter().zip(&lazy).all(|(&g, &l)| g == l % p), "a caller's forward at {n} points on {}", lanes_in_use());
+            let (mut got, mut lazy) = (residues.clone(), residues);
+            ntt32::<P, NTTBackward>(&mut got, &tw, &SERIAL);
+            ntt_one_lane::<P, NTTBackward>(&mut lazy, &tw, &SERIAL);
+            let n_inv = mod_pow32(n as u32, p as u64 - 2, p);
+            let turned = |j: usize| mod_mul32(lazy[(n - j) % n] % p, n_inv, p);
+            assert!((0..n).all(|j| got[j] == turned(j)), "a caller's backward at {n} points on {}", lanes_in_use());
 
             // The outermost radix stage's butterflies, both ways.
             let radix = ntt_radix(n);
@@ -616,9 +848,9 @@ fn kernels_agree<P: NTTPrime>(seed: u64) {
             // An operand's load, at lengths that leave every remainder of a vector.
             let limbs: Vec<u64> = (0..n - case * (n % 13)).map(|_| rng.gen()).collect();
             let (mut got, mut want, mut cut) = (vec![1u32; n], vec![2u32; n], vec![3u32; n]);
-            load::<P>(&limbs, &mut got, usize::MAX);
+            load32::<P>(&limbs, &mut got, usize::MAX);
             load_one_lane::<P>(&limbs, &mut want);
-            load::<P>(&limbs, &mut cut, grain);
+            load32::<P>(&limbs, &mut cut, grain);
             assert!(got == want && cut == want, "load of {} limbs at {n} points on {}", limbs.len(), lanes_in_use());
 
             // The load fused with the widest layer, at an operand that reaches the half and
@@ -634,11 +866,11 @@ fn kernels_agree<P: NTTPrime>(seed: u64) {
                 assert!(got == want && cut == want, "fused load of {} limbs at {n} points on {}", limbs.len(), lanes_in_use());
                 // And it is the load and that layer: the transform under it finishes the same.
                 let mut whole = vec![3u32; n];
-                load::<P>(limbs, &mut whole, usize::MAX);
-                ntt::<P, NTTForward>(&mut whole, &tw, Gates::SERIAL);
+                load32::<P>(limbs, &mut whole, usize::MAX);
+                transform32::<P, NTTForward>(&mut whole, &tw, &SERIAL);
                 let (lower, upper) = got.split_at_mut(n / 2);
-                ntt::<P, NTTForward>(lower, &tw, Gates::SERIAL);
-                ntt::<P, NTTForward>(upper, &tw, Gates::SERIAL);
+                transform32::<P, NTTForward>(lower, &tw, &SERIAL);
+                transform32::<P, NTTForward>(upper, &tw, &SERIAL);
                 assert!(got.iter().zip(&whole).all(|(&g, &w)| g % p == w % p && g < 2 * p), "fused load at {n} points");
             }
         }
@@ -647,7 +879,7 @@ fn kernels_agree<P: NTTPrime>(seed: u64) {
 
 #[test]
 fn test_kernels_agree_with_one_lane() {
-    each_prime!(kernels_agree, u64, 0x51d);
+    each_prime32!(kernels_agree, u64, 0x51d);
     // And every narrower form the machine has, which the widest otherwise keeps from running
     // (AVX2 on a CPU with AVX-512). The cap is the whole process's, and harmless to the other
     // tests: every form gives the same values.
@@ -661,15 +893,66 @@ fn test_kernels_agree_with_one_lane() {
         }
     }
     set_ntt_lanes_cap(usize::MAX);
+    // The 60-bit tier has no one-lane entry of its own: what its kernels leave under a tuning
+    // of one lane is the reference, and every vector form the machine has must leave the same
+    // words.
+    let (one, mut seen) = (kernels64_leave(0x64d, 1), vec![1]);
+    for lanes in [2, 4, 8] {
+        let has = lanes64_within(lanes);
+        if !seen.contains(&has) {
+            seen.push(has);
+            assert!(kernels64_leave(0x64d, lanes) == one, "the 60-bit tier's kernels in {has} lanes against one");
+        }
+    }
+    if seen.len() == 1 {
+        println!("the 60-bit tier's vector kernels NOT checked: this machine runs it a word at a time");
+    }
+}
+
+// What the 60-bit kernels leave in at most `lanes` lanes: both transforms (lazy and a caller's), a
+// convolution and a square, at every size to 300 points and one of each odd part past a leaf, some
+// with every gate open.
+fn kernels64_leave(seed: u64, lanes: usize) -> Vec<Vec<u64>> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let (p, mut out) = (Q2::P, Vec::new());
+    let (serial, split) = (SERIAL.with_lanes64(lanes), SPLIT.with_lanes64(lanes));
+    let large = [1usize << 13, 1 << 14, 3 << 13, 5 << 12, 9 << 12, 15 << 12].map(|n| (n, &serial));
+    let split = [(1usize << 16, &split), (15 << 14, &split)];
+    for (n, gates) in sizes64(300).into_iter().map(|n| (n, &serial)).chain(large).chain(split) {
+        let tw = dyn_ntt_table64::<Q2>(n);
+        for (bound, inverse) in [(16, false), (4, true)] {
+            let mut x: Vec<u64> = (0..n).map(|_| word(&mut rng, bound * p)).collect();
+            if inverse {
+                transform64::<Q2, NTTBackward>(&mut x, &tw, gates, 16);
+            } else {
+                transform64::<Q2, NTTForward>(&mut x, &tw, gates, 16);
+            }
+            out.push(x);
+        }
+        // The transforms as a caller has them, of residues.
+        let mut x: Vec<u64> = (0..n).map(|_| word(&mut rng, p)).collect();
+        ntt64::<Q2, NTTForward>(&mut x, &tw, gates);
+        out.push(x.clone());
+        x.reverse();
+        ntt64::<Q2, NTTBackward>(&mut x, &tw, gates);
+        out.push(x);
+        let (a, b): (Vec<u64>, Vec<u64>) = ((0..n).map(|_| rng.gen()).collect(), (0..n - n / 3).map(|_| rng.gen()).collect());
+        let (mut res, mut second) = (vec![0u64; n], vec![0u64; n]);
+        ntt_convolution64::<Q2>(&a, &b, &mut res, &tw, &mut second, gates);
+        out.push(res.clone());
+        ntt_sqr_convolution64::<Q2>(&a, &mut res, &tw, gates);
+        out.push(res);
+    }
+    out
 }
 
 // Both convolutions mod P against the cyclic sum worked out in u64, at every size P has to
 // 2,000 points. A convolution leaves a coefficient times its size over 2^32. Operands of up to
 // 48 limbs keep the reference short; to 96 points they wrap. The limbs run past P.
-fn convolutions_match<P: NTTPrime>((gates, seed): (Gates, u64)) {
+fn convolutions_match<P: NTTPrime32>((gates, seed): (&'static Tuning, u64)) {
     let mut rng = StdRng::seed_from_u64(seed ^ P::P as u64);
     let p = P::P as u64;
-    for n in sizes_of::<P>(2000) {
+    for n in sizes32::<P>(2000) {
         let len = n.min(48);
         let limb = |rng: &mut StdRng| match rng.gen_range(0..8) {
             0 => 0,
@@ -686,25 +969,25 @@ fn convolutions_match<P: NTTPrime>((gates, seed): (Gates, u64)) {
         let mut res = vec![0x5ca7_c4ed; n];
         let mut second = vec![0x5ca7_c4ed; n];
 
-        ntt_convolution::<P>(&a, &b, &mut res, &tw, &mut second, gates);
-        assert_eq!(read::<P>(&res), cyclic::<P>(&a, &b, n), "product at {n} points, {gates:?}");
+        ntt_convolution32::<P>(&a, &b, &mut res, &tw, &mut second, gates);
+        assert_eq!(read32::<P>(&res), cyclic32::<P>(&a, &b, n), "product at {n} points, {gates:?}");
 
-        ntt_sqr_convolution::<P>(&b, &mut res, &tw, gates);
-        assert_eq!(read::<P>(&res), cyclic::<P>(&b, &b, n), "square at {n} points, {gates:?}");
+        ntt_sqr_convolution32::<P>(&b, &mut res, &tw, gates);
+        assert_eq!(read32::<P>(&res), cyclic32::<P>(&b, &b, n), "square at {n} points, {gates:?}");
 
         // The process's cached tables are the same tables.
-        let tw = dyn_ntt_table::<P>(n);
-        ntt_convolution::<P>(&b, &a, &mut res, &tw, &mut second, gates);
-        assert_eq!(read::<P>(&res), cyclic::<P>(&a, &b, n), "product at {n} points on the cache");
+        let tw = dyn_ntt_table32::<P>(n);
+        ntt_convolution32::<P>(&b, &a, &mut res, &tw, &mut second, gates);
+        assert_eq!(read32::<P>(&res), cyclic32::<P>(&a, &b, n), "product at {n} points on the cache");
 
         // And with every point of the result in play.
-        dense_convolution_matches::<P>(n, &tw, &mut rng, Gates::SERIAL);
+        dense_convolution_matches::<P>(n, &tw, &mut rng, &SERIAL);
     }
 }
 
 // The cyclic convolution of a and b at n points mod P, each coefficient times n: what a
 // convolution leaves, as `read` gives it. b's zero limbs are passed over.
-fn cyclic<P: NTTPrime>(a: &[u64], b: &[u64], n: usize) -> Vec<u64> {
+fn cyclic32<P: NTTPrime32>(a: &[u64], b: &[u64], n: usize) -> Vec<u64> {
     let p = P::P as u64;
     let mut want = vec![0u64; n];
     for (j, &y) in b.iter().enumerate().filter(|(_, &y)| y != 0) {
@@ -719,12 +1002,33 @@ fn cyclic<P: NTTPrime>(a: &[u64], b: &[u64], n: usize) -> Vec<u64> {
     want
 }
 
-// Every gate open: each step that can split on the pool does.
-const SPLIT: Gates = Gates { par: 0, par_radix3: 0, par_radix5: 0, par_core: 0 };
+// The tests' own tunings, written out so a preset measured again cannot stop a test from reaching
+// its path. `SERIAL` never uses the pool; `ON_POOL` puts every call on it and splits every piece;
+// `SPLIT` is that as the code under a public call is handed it.
+pub(crate) const SERIAL: Tuning = Tuning::FLOOR
+    .with_leaf_log(12)
+    .with_load_top_from(512)
+    .with_prefetch_from(1 << 18)
+    .with_prefetch_ahead(256)
+    .with_crt_block(256)
+    .with_tile_ahead(4)
+    .with_tile_ask_from(8 << 20)
+    .with_line(128)
+    .with_leaf64(1 << 12)
+    .with_tile64(1 << 9)
+    .with_top8_min(1 << 11)
+    .with_lanes64(usize::MAX)
+    .with_cut_light(Cut { least: 1 << 15, count: 8 })
+    .with_cut_stage(Cut { least: 1 << 12, count: 4 })
+    .with_cut_core(Cut { least: 1 << 12, count: 1 })
+    .with_cut_crt(Cut { least: 1 << 12, count: 4 })
+    .with_cut_last(Cut { least: 1 << 15, count: 8 });
+pub(crate) const ON_POOL: Tuning = SERIAL.with_pool_from(0).with_pool_from64(0).with_split_from(0);
+pub(crate) const SPLIT: Tuning = ON_POOL.pooled();
 
 // A convolution's coefficients times its size, mod P, from what it leaves: a point times 2^32
 // is that, and the points are anywhere in [0, 4p).
-fn read<P: NTTPrime>(res: &[u32]) -> Vec<u64> {
+fn read32<P: NTTPrime32>(res: &[u32]) -> Vec<u64> {
     assert!(res.iter().all(|&r| r < 4 * P::P));
     res.iter().map(|&r| Montgomery::<P>::to(r as u64).val() as u64).collect()
 }
@@ -732,8 +1036,8 @@ fn read<P: NTTPrime>(res: &[u32]) -> Vec<u64> {
 #[test]
 fn test_convolutions_match_the_cyclic_sum() {
     // With no split, and with every step that can split doing so.
-    for gates in [Gates::SERIAL, SPLIT] {
-        each_prime!(convolutions_match, (Gates, u64), (gates, 0x9a7e));
+    for gates in [&SERIAL, &SPLIT] {
+        each_prime32!(convolutions_match, (&'static Tuning, u64), (gates, 0x9a7e));
     }
 }
 
@@ -741,34 +1045,34 @@ fn test_convolutions_match_the_cyclic_sum() {
 // passes: one operand fills the transform and the other is a few limbs far apart, so the result
 // is that many turned copies of the first, summed. Where a result is mostly zeros a butterfly
 // left out goes unseen (its points were zero going in), which this leaves no room for.
-fn dense_convolution_matches<P: NTTPrime>(
+fn dense_convolution_matches<P: NTTPrime32>(
     n: usize,
-    tw: &impl NTTTwidles<P>,
+    tw: &impl NTTTwidles32<P>,
     rng: &mut StdRng,
-    gates: Gates,
+    gates: &Tuning,
 ) {
     dense_convolution_of::<P>(n, (n, n), &[0, n / 3, n / 2 + 1, n - 1], tw, rng, gates);
 }
 
 // The same on operands of half the points (n / 2 and n / 2 + 1 limbs), the shape whose load is
 // one pass with the widest layer. Nothing wraps, and three copies still reach every point.
-fn half_convolution_matches<P: NTTPrime>(
+fn half_convolution_matches<P: NTTPrime32>(
     n: usize,
-    tw: &impl NTTTwidles<P>,
+    tw: &impl NTTTwidles32<P>,
     rng: &mut StdRng,
-    gates: Gates,
+    gates: &Tuning,
 ) {
     dense_convolution_of::<P>(n, (n / 2, n / 2 + 1), &[0, n / 3, n / 2], tw, rng, gates);
 }
 
 // One operand of `long` random limbs, the other `short` limbs that are zero but at `taps`.
-fn dense_convolution_of<P: NTTPrime>(
+fn dense_convolution_of<P: NTTPrime32>(
     n: usize,
     (long, short): (usize, usize),
     taps: &[usize],
-    tw: &impl NTTTwidles<P>,
+    tw: &impl NTTTwidles32<P>,
     rng: &mut StdRng,
-    gates: Gates,
+    gates: &Tuning,
 ) {
     let a: Vec<u64> = (0..long).map(|_| rng.gen()).collect();
     let mut b = vec![0u64; short];
@@ -776,23 +1080,23 @@ fn dense_convolution_of<P: NTTPrime>(
         b[at % n] = rng.gen();
     }
     let (mut res, mut second) = (vec![0u32; n], vec![0u32; n]);
-    ntt_convolution::<P>(&a, &b, &mut res, tw, &mut second, gates);
-    assert!(read::<P>(&res) == cyclic::<P>(&a, &b, n), "dense product of {long} by {short} limbs at {n} points, {gates:?}");
+    ntt_convolution32::<P>(&a, &b, &mut res, tw, &mut second, gates);
+    assert!(read32::<P>(&res) == cyclic32::<P>(&a, &b, n), "dense product of {long} by {short} limbs at {n} points, {gates:?}");
 }
 
 // That at sizes past a leaf of the core (2^12 points), where the core goes depth first: one and
 // two levels of it over leaves of both sizes, alone and under the radix-3 and radix-5 stages.
 // A pass at the wrong place, in the wrong order or short of its end is wrong at every point.
-fn large_convolutions_match<P: NTTPrime>(max: usize) {
+fn large_convolutions_match<P: NTTPrime32>(max: usize) {
     let mut rng = StdRng::seed_from_u64(0x1a26e ^ P::P as u64);
-    let mut sizes = sizes_of::<P>(max);
-    sizes.retain(|&n| n > 1 << LEAF_LOG && (n.is_power_of_two() || n.trailing_zeros() == LEAF_LOG + 1));
+    let mut sizes = sizes32::<P>(max);
+    sizes.retain(|&n| n > 1 << SERIAL.leaf_log && (n.is_power_of_two() || n.trailing_zeros() == SERIAL.leaf_log + 1));
     for n in sizes {
-        let tw = dyn_ntt_table::<P>(n);
-        dense_convolution_matches::<P>(n, &tw, &mut rng, Gates::SERIAL);
+        let tw = dyn_ntt_table32::<P>(n);
+        dense_convolution_matches::<P>(n, &tw, &mut rng, &SERIAL);
         // And by the load that is one pass with the widest layer, whose halves go on alone.
         if n.is_power_of_two() {
-            half_convolution_matches::<P>(n, &tw, &mut rng, Gates::SERIAL);
+            half_convolution_matches::<P>(n, &tw, &mut rng, &SERIAL);
         }
     }
 }
@@ -800,23 +1104,23 @@ fn large_convolutions_match<P: NTTPrime>(max: usize) {
 #[test]
 fn test_large_convolutions_match_the_cyclic_sum() {
     // Every prime to two sizes past a leaf, and two of them on to two levels.
-    each_prime!(large_convolutions_match, usize, 1 << 14);
+    each_prime32!(large_convolutions_match, usize, 1 << 14);
     large_convolutions_match::<P1>(1 << 17);
     large_convolutions_match::<P3>(1 << 15);
     // With every gate open: the core's quarters and its passes' stretches on the pool. A
     // stage's butterflies are cut into stretches from legs of 2^14 points (radix 5 at 15 2^13,
     // both radixes at 15 2^14), the loads and the pointwise product from 2^18 points. A size
     // short of those takes the same pass whole, and shows nothing of the stretches.
-    assert!(STAGE.grain((15 << 13) / 5, true, 0) != usize::MAX, "15 2^13 points no longer cut a radix-5 stage");
-    assert!(STAGE.grain((15 << 14) / 15, true, 0) != usize::MAX, "15 2^14 points no longer cut a radix-3 stage");
-    assert!(pool_grain(1 << 18, SPLIT.par_core) != usize::MAX, "2^18 points no longer cut a load");
+    assert!(SPLIT.cut_stage.grain((15 << 13) / 5, true) != usize::MAX, "15 2^13 points no longer cut a radix-5 stage");
+    assert!(SPLIT.cut_stage.grain((15 << 14) / 15, true) != usize::MAX, "15 2^14 points no longer cut a radix-3 stage");
+    assert!(pool_grain(1 << 18, &SPLIT) != usize::MAX, "2^18 points no longer cut a load");
     let mut rng = StdRng::seed_from_u64(0x9a7e5);
     for n in [1usize << 13, 1 << 16, 1 << 17, 15 << 13, 15 << 14, 1 << 18] {
-        dense_convolution_matches::<P1>(n, &dyn_ntt_table::<P1>(n), &mut rng, SPLIT);
+        dense_convolution_matches::<P1>(n, &dyn_ntt_table32::<P1>(n), &mut rng, &SPLIT);
     }
     // The fused load in stretches, and its halves side by side.
     for n in [1usize << 13, 1 << 18] {
-        half_convolution_matches::<P1>(n, &dyn_ntt_table::<P1>(n), &mut rng, SPLIT);
+        half_convolution_matches::<P1>(n, &dyn_ntt_table32::<P1>(n), &mut rng, &SPLIT);
     }
 }
 
@@ -824,7 +1128,7 @@ fn test_large_convolutions_match_the_cyclic_sum() {
 // lanes, and a word at a time as the lanes' tails and the forms without lanes for it make
 // them. At the ends of a residue's range and at random, and at lengths that leave every
 // remainder of a vector.
-fn factors_match<R: Reduce, P: NTTPrime>(seed: u64) {
+fn factors_match<R: Reduce, P: NTTPrime32>(seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed ^ P::P as u64);
     let p = P::P;
     for len in [1usize, 3, 4, 7, 8, 15, 16, 17, 31, 33, 64, 1000] {
@@ -841,7 +1145,7 @@ fn factors_match<R: Reduce, P: NTTPrime>(seed: u64) {
 }
 
 // Both policies' on every target, whichever one the target runs.
-fn lane_factors_match<P: NTTPrime>(seed: u64) {
+fn lane_factors_match<P: NTTPrime32>(seed: u64) {
     factors_match::<Lazy, P>(seed);
     factors_match::<Rounded, P>(seed);
 }
@@ -849,10 +1153,9 @@ fn lane_factors_match<P: NTTPrime>(seed: u64) {
 // A built table against what it is a table of: each stage's legs are the powers of the stage's
 // root, each layer of the core the powers of its root, every factor the one its power has, and
 // the roots fit together (a stage's root to its radix is the root of the stage under it).
-fn tables_hold_powers<P: NTTPrime>(_: ()) {
+fn tables_hold_powers<P: NTTPrime32>(_: ()) {
     let p = P::P;
-    // To two layers past the core's constant front, which are worked out.
-    for n in sizes_of::<P>(4 * CORE_FRONT) {
+    for n in sizes32::<P>(1 << 12) {
         let mut table = vec![0x5ca7_c4ed_5ca7_c4edu64; n];
         let tw = SliceNTTTwidles::<P>::build(&mut table);
         let root = |len: usize| Montgomery::<P>::G.pow((p as u64 - 1) / len as u64).from();
@@ -863,7 +1166,7 @@ fn tables_hold_powers<P: NTTPrime>(_: ()) {
             for leg in 1..radix {
                 for j in [0, 1, m / 2, m - 1].into_iter().filter(|&j| j < m) {
                     let at = (leg - 1) * m + j;
-                    assert_eq!(w[at], mod_pow(root(len), (leg * j) as u64, p), "{n}: radix {radix}, leg {leg}, {j}");
+                    assert_eq!(w[at], mod_pow32(root(len), (leg * j) as u64, p), "{n}: radix {radix}, leg {leg}, {j}");
                     assert_eq!(wp[at], factor(w[at], p));
                 }
             }
@@ -872,7 +1175,7 @@ fn tables_hold_powers<P: NTTPrime>(_: ()) {
         let mut h = 1;
         while 2 * h <= core {
             for j in 0..h {
-                assert_eq!(w[h + j], mod_pow(root(2 * h), j as u64, p), "{n}: layer {h}, power {j}");
+                assert_eq!(w[h + j], mod_pow32(root(2 * h), j as u64, p), "{n}: layer {h}, power {j}");
                 assert_eq!(wp[h + j], factor(w[h + j], p));
             }
             h *= 2;
@@ -882,21 +1185,21 @@ fn tables_hold_powers<P: NTTPrime>(_: ()) {
 
 #[test]
 fn test_tables_hold_the_powers_of_their_roots() {
-    each_prime!(lane_factors_match, u64, 0xfac7);
-    each_prime!(tables_hold_powers);
+    each_prime32!(lane_factors_match, u64, 0xfac7);
+    each_prime32!(tables_hold_powers);
 }
 
 // The cache's tables against tables built for the one size, asked for in an order that grows
 // the core under handles already given out.
-fn cached_tables_match<P: NTTPrime>(_: ()) {
-    let mut sizes = sizes_of::<P>(1 << 11);
+fn cached_tables_match<P: NTTPrime32>(_: ()) {
+    let mut sizes = sizes32::<P>(1 << 11);
     // Large, small, then the rest: the core grows twice, with handles still held.
     sizes.rotate_right(3);
     let mut held = Vec::new();
     for n in sizes {
         let mut table = vec![0u64; n];
         let slice = SliceNTTTwidles::<P>::build(&mut table);
-        let cached = dyn_ntt_table::<P>(n);
+        let cached = dyn_ntt_table32::<P>(n);
         let (outer, core) = stages(n);
         let (sw, swp) = slice.core();
         let (cw, cwp) = cached.core();
@@ -918,7 +1221,7 @@ fn cached_tables_match<P: NTTPrime>(_: ()) {
 
 #[test]
 fn test_cached_tables_match_built_ones() {
-    each_prime!(cached_tables_match);
+    each_prime32!(cached_tables_match);
 }
 
 // 192-bit helpers for the references: low limb first.
@@ -966,8 +1269,7 @@ fn test_ntt_crt_returns_the_coefficient() {
         let mut sizes = NttSizes { cnt, primes: [0; NTT_MAX_PRIMES], sizes: [0; NTT_MAX_PRIMES] };
         sizes.primes[..cnt].copy_from_slice(primes);
         sizes.sizes = size_sets[round / choices.len() % size_sets.len()];
-        let crt = CRT.scaled(&sizes);
-        assert_eq!(crt.cnt(), cnt);
+        let crt = CRT32.scaled(&sizes);
 
         // c by Horner from the top digit down.
         let x: Vec<u32> = primes.iter().map(|&i| digit(&mut rng, NTT_POOL[i])).collect();
@@ -980,9 +1282,9 @@ fn test_ntt_crt_returns_the_coefficient() {
             .map(|j| {
                 let p = NTT_POOL[primes[j]];
                 let n = (sizes.sizes[j] % p as usize) as u32;
-                let r_inv = mod_pow(((1u64 << 32) % p as u64) as u32, p as u64 - 2, p);
+                let r_inv = mod_pow32(((1u64 << 32) % p as u64) as u32, p as u64 - 2, p);
                 let rem = want.iter().rev().fold(0u128, |r, &l| ((r << 64) | l as u128) % p as u128) as u32;
-                let carried = mod_mul(mod_mul(rem, n, p), r_inv, p);
+                let carried = mod_mul32(mod_mul32(rem, n, p), r_inv, p);
                 carried + p * rng.gen_range(0..4)
             })
             .collect();
@@ -1004,7 +1306,7 @@ fn test_ntt_crt_returns_the_coefficient() {
             let res: Vec<Vec<u32>> = r.iter().map(|&r| vec![r; len]).collect();
             let refs: Vec<&[u32]> = res.iter().map(|r| &r[..]).collect();
             let (mut lo, mut mid, mut hi) = (vec![7u64; len], vec![7u64; len], vec![7u64; len]);
-            crt.crt(&refs, &mut lo, &mut mid, &mut hi);
+            crt.crt(&refs, &mut lo, &mut mid, &mut hi, &SERIAL);
             assert!((0..len).all(|t| [lo[t], mid[t], hi[t]] == want), "bulk CRT of {len} coefficients");
         }
     }
@@ -1012,7 +1314,7 @@ fn test_ntt_crt_returns_the_coefficient() {
 
 // Whether prime P has a transform of n points: 1, 3, 5, 9 or 15 times a power of two that
 // divides P - 1 with it.
-fn is_size_of<P: NTTPrime>(n: usize) -> bool {
+fn is_size_of<P: NTTPrime32>(n: usize) -> bool {
     size_parts(n).is_some_and(|(part, twos)| odd_part_fits(NTT_ODD_PARTS[part], P::EXP) && twos <= P::EXP[0])
 }
 
@@ -1025,11 +1327,11 @@ fn pool_holds(primes: &[usize], terms: usize) -> bool {
 
 // A prime's size for a target is one of its sizes, reaches the target, and costs no more than
 // any other of its sizes that does.
-fn size_is_cheapest<P: NTTPrime>(_: ()) {
+fn size_is_cheapest<P: NTTPrime32>(_: ()) {
     for n in (1usize..200).chain([255, 256, 257, 1000, 4097, 15000, 70_000, 1 << 20, (1 << 20) + 1]) {
-        let size = find_ntt_size::<P>(n);
+        let size = find_ntt_size::<P>(n).unwrap();
         assert!(size >= n && is_size_of::<P>(size), "{n} coefficients get {size} points");
-        for other in sizes_of::<P>(4 * n + 64).into_iter().filter(|&other| other >= n) {
+        for other in sizes32::<P>(4 * n + 64).into_iter().filter(|&other| other >= n) {
             assert!(ntt_cost(size) <= ntt_cost(other), "{n} coefficients: {size} points, but {other} cost less");
         }
     }
@@ -1037,19 +1339,19 @@ fn size_is_cheapest<P: NTTPrime>(_: ()) {
 
 #[test]
 fn test_ntt_sizes() {
-    each_prime!(size_is_cheapest);
+    each_prime32!(size_is_cheapest);
     // 45 and 25 are not sizes, though P3 - 1 holds both, nor is 27, which P8 - 1 holds. P2 - 1
     // has one 3, so no size of nine, and P7 - 1 no 5.
     assert!(!is_size_of::<P3>(45) && !is_size_of::<P3>(25) && !is_size_of::<P8>(27));
     assert!(!is_size_of::<P2>(9) && !is_size_of::<P7>(5) && is_size_of::<P1>(15 << 24));
-    assert_eq!(find_ntt_size::<P1>(1), 1);
+    assert_eq!(find_ntt_size::<P1>(1), Ok(1));
 
     for n in [1usize, 2, 3, 5, 25, 26, 27, 35, 513, 70_000, 1 << 20] {
         for terms in [1, n.div_ceil(2), n] {
-            let sizes = ntt_sizes(n, terms).unwrap();
+            let sizes = ntt_sizes32(n, terms).unwrap();
             assert!(sizes.cnt >= NTT_MIN_PRIMES && sizes.cnt <= NTT_MAX_PRIMES);
             for (i, (&idx, &size)) in sizes.primes().iter().zip(sizes.sizes()).enumerate() {
-                assert!(size >= n, "ntt_sizes({n}) gives {size}");
+                assert!(size >= n, "ntt_sizes32({n}) gives {size}");
                 assert_eq!(Some(size), size_within_pool(idx, n));
                 assert!(!sizes.primes()[..i].contains(&idx));
                 // Cheapest first.
@@ -1057,13 +1359,17 @@ fn test_ntt_sizes() {
             }
             // The primes' product holds a coefficient of that many terms.
             assert!(sizes.modulus()[2] as u128 >= terms as u128);
-            assert_eq!(find_max_ntt_size(n, terms), *sizes.sizes().iter().max().unwrap());
         }
     }
     // Five primes while they hold the coefficient, six past that, none past the pool's reach.
-    assert_eq!(ntt_sizes(1 << 10, 1 << 9).unwrap().cnt, 5);
-    assert_eq!(ntt_sizes(1 << 23, 1 << 22).unwrap().cnt, 6);
-    assert!(ntt_sizes(1 << 27, 1).is_none());
+    assert_eq!(ntt_sizes32(1 << 10, 1 << 9).unwrap().cnt, 5);
+    assert_eq!(ntt_sizes32(1 << 23, 1 << 22).unwrap().cnt, 6);
+    // The pool reaches 9 2^21 coefficients, the longest size six of its primes have. Past it
+    // the answer is the error, which says what was asked: such a product is the 60-bit tier's.
+    assert!(ntt_sizes32(9 << 21, 9 << 20).is_ok());
+    assert_eq!(ntt_sizes32((9 << 21) + 1, 3), Err(NttTooLarge { coefficients: (9 << 21) + 1, terms: 3 }));
+    assert!(ntt_sizes32(1 << 27, 1).is_err());
+    assert!(find_ntt_size::<P6>(9 << 19).is_ok() && find_ntt_size::<P6>((9 << 19) + 1).is_err());
 
     // The choice costs the least of every five and six of the pool's primes that hold the
     // coefficient, five on a tie: past each size from a million points up, where the cheapest
@@ -1072,7 +1378,7 @@ fn test_ntt_sizes() {
         let n = from + 1;
         let each: Vec<Option<usize>> = (0..NTT_POOL_CNT).map(|idx| size_within_pool(idx, n)).collect();
         for terms in [n / 2, n / 3, n / 4, 3 * n / 8] {
-            let got = ntt_sizes(n, terms).unwrap();
+            let got = ntt_sizes32(n, terms).unwrap();
             let total = |primes: &[usize]| primes.iter().map(|&idx| ntt_cost(each[idx].unwrap())).sum::<u64>();
             let mut least: Option<(u64, u32)> = None;
             for mask in 0u32..1 << NTT_POOL_CNT {
@@ -1097,7 +1403,7 @@ fn size_within_pool(idx: usize, n: usize) -> Option<usize> {
 
 // What the pool is for (`examples/pool_search.rs` chose it by this): every product to
 // `NTT_MAX_LEN` coefficients has five primes, or six where the cheapest five do not hold it,
-// each within `POOL_COST_BOUND` of the cheapest size there is, and `ntt_sizes` chooses primes
+// each within `POOL_COST_BOUND` of the cheapest size there is, and `ntt_sizes32` chooses primes
 // that cost no more together. A prime's size changes only past a size, so the worst case is
 // one coefficient past each, with the terms of the longest balanced product before the next.
 #[test]
@@ -1125,15 +1431,15 @@ fn test_the_pool_covers_every_length() {
             for &idx in plain {
                 assert!(under * cost(idx) <= over * ideal(n), "prime {idx} runs {n} coefficients at {:?} points", each[idx]);
             }
-            let got = ntt_sizes(n, terms).unwrap_or_else(|| panic!("no primes for {n} coefficients"));
+            let got = ntt_sizes32(n, terms).unwrap_or_else(|_| panic!("no primes for {n} coefficients"));
             assert!(pool_holds(got.primes(), terms) && total(got.primes()) <= total(plain));
             for (&idx, &size) in got.primes().iter().zip(got.sizes()) {
                 assert!(size >= n && Some(size) == each[idx]);
             }
             // The whole interval takes the same primes: its last length too.
-            assert_eq!(ntt_sizes(end, terms), Some(got));
+            assert_eq!(ntt_sizes32(end, terms), Ok(got));
         }
-        six += (ntt_sizes(n, (end + 1) / 2).unwrap().cnt == 6) as usize;
+        six += (ntt_sizes32(n, (end + 1) / 2).unwrap().cnt == 6) as usize;
     }
     // As the search printed for this pool (the figures are beside the cost table).
     assert_eq!(six, POOL_SIX_PRIME_LENGTHS);
@@ -1144,8 +1450,9 @@ struct SizeOf(usize);
 
 impl NTTPrimeFn for SizeOf {
     type Out = Option<usize>;
-    fn call<P: NTTPrime>(self) -> Option<usize> {
-        (P::MAX_SIZE >= self.0 as u64).then(|| find_ntt_size::<P>(self.0))
+    fn call<P: NTTPrime32>(self) -> Option<usize> {
+        // Where the prime has a size that long, asking for it does not fail.
+        (P::MAX_SIZE >= self.0 as u64).then(|| find_ntt_size::<P>(self.0).unwrap())
     }
 }
 
@@ -1154,21 +1461,21 @@ struct Residues<'a> {
     a: &'a [u64],
     b: Option<&'a [u64]>,
     n: usize,
-    gates: Gates,
+    gates: &'a Tuning,
 }
 
 impl NTTPrimeFn for Residues<'_> {
     type Out = Vec<u32>;
-    fn call<P: NTTPrime>(self) -> Vec<u32> {
+    fn call<P: NTTPrime32>(self) -> Vec<u32> {
         let mut table = vec![0u64; self.n];
         let tw = SliceNTTTwidles::<P>::build(&mut table);
         let mut res = vec![0u32; self.n];
         match self.b {
             Some(b) => {
                 let mut second = vec![0u32; self.n];
-                ntt_convolution::<P>(self.a, b, &mut res, &tw, &mut second, self.gates);
+                ntt_convolution32::<P>(self.a, b, &mut res, &tw, &mut second, self.gates);
             }
-            None => ntt_sqr_convolution::<P>(self.a, &mut res, &tw, self.gates),
+            None => ntt_sqr_convolution32::<P>(self.a, &mut res, &tw, self.gates),
         }
         res
     }
@@ -1176,10 +1483,10 @@ impl NTTPrimeFn for Residues<'_> {
 
 // a b (a squared with no b) as limbs, by the whole path a caller takes: sizes, a convolution a
 // prime, the CRT, and the coefficients' limbs summed a limb apart.
-fn ntt_product(a: &[u64], b: Option<&[u64]>, gates: Gates) -> Vec<u64> {
+fn ntt_product32(a: &[u64], b: Option<&[u64]>, gates: &Tuning) -> Vec<u64> {
     let other = b.unwrap_or(a);
     let len = a.len() + other.len() - 1;
-    let sizes = ntt_sizes(len, a.len().min(other.len())).unwrap();
+    let sizes = ntt_sizes32(len, a.len().min(other.len())).unwrap();
     let res: Vec<Vec<u32>> = sizes
         .primes()
         .iter()
@@ -1188,15 +1495,20 @@ fn ntt_product(a: &[u64], b: Option<&[u64]>, gates: Gates) -> Vec<u64> {
         .collect();
     let res: Vec<&[u32]> = res.iter().map(|r| &r[..]).collect();
     let (mut lo, mut mid, mut hi) = (vec![0; len], vec![0; len], vec![0; len]);
-    CRT.scaled(&sizes).crt(&res, &mut lo, &mut mid, &mut hi);
+    CRT32.scaled(&sizes).crt(&res, &mut lo, &mut mid, &mut hi, &SERIAL);
+    carried(&lo, &mid, &hi)
+}
 
+// A product's limbs from its coefficients' three limbs each, summed a limb apart.
+fn carried(lo: &[u64], mid: &[u64], hi: &[u64]) -> Vec<u64> {
+    let len = lo.len();
     let mut out = vec![0u64; len + 2];
     let mut carry = 0u128;
     for k in 0..len + 2 {
         let at = |limbs: &[u64], back: usize| k.checked_sub(back).and_then(|i| limbs.get(i)).copied();
-        carry += at(&lo, 0).unwrap_or(0) as u128;
-        carry += at(&mid, 1).unwrap_or(0) as u128;
-        carry += at(&hi, 2).unwrap_or(0) as u128;
+        carry += at(lo, 0).unwrap_or(0) as u128;
+        carry += at(mid, 1).unwrap_or(0) as u128;
+        carry += at(hi, 2).unwrap_or(0) as u128;
         out[k] = carry as u64;
         carry >>= 64;
     }
@@ -1220,15 +1532,16 @@ fn schoolbook(a: &[u64], b: &[u64]) -> Vec<u64> {
 
 // Whole products and squares against schoolbook: balanced and lopsided shapes whose lengths
 // land on every odd part, limbs at their ends (all ones makes the largest coefficients).
+const PRODUCT_SHAPES: [(usize, usize); 22] = [
+    (1, 1), (1, 2), (2, 2), (3, 2), (4, 4), (5, 5), (7, 3), (8, 8), (13, 12), (23, 23),
+    (33, 32), (40, 9), (64, 64), (65, 64), (100, 28), (129, 127), (150, 91), (300, 1), (333, 300),
+    (500, 461), (513, 512), (600, 40),
+];
+
 #[test]
 fn test_products_match_schoolbook() {
     let mut rng = StdRng::seed_from_u64(0x9c0d);
-    let shapes = [
-        (1, 1), (1, 2), (2, 2), (3, 2), (4, 4), (5, 5), (7, 3), (8, 8), (13, 12), (23, 23),
-        (33, 32), (40, 9), (64, 64), (65, 64), (100, 28), (129, 127), (150, 91), (300, 1), (333, 300),
-        (500, 461), (513, 512), (600, 40),
-    ];
-    for (round, &(la, lb)) in shapes.iter().enumerate() {
+    for (round, &(la, lb)) in PRODUCT_SHAPES.iter().enumerate() {
         let limb = |rng: &mut StdRng| match rng.gen_range(0..6) {
             0 => 0,
             1 => u64::MAX,
@@ -1237,9 +1550,9 @@ fn test_products_match_schoolbook() {
         let ones = round % 4 == 3;
         let a: Vec<u64> = (0..la).map(|_| if ones { u64::MAX } else { limb(&mut rng) }).collect();
         let b: Vec<u64> = (0..lb).map(|_| if ones { u64::MAX } else { limb(&mut rng) }).collect();
-        let gates = if round % 2 == 0 { Gates::SERIAL } else { SPLIT };
-        assert_eq!(ntt_product(&a, Some(&b), gates), schoolbook(&a, &b), "{la} by {lb} limbs");
-        assert_eq!(ntt_product(&a, None, gates), schoolbook(&a, &a), "{la} limbs squared");
+        let gates = if round % 2 == 0 { &SERIAL } else { &SPLIT };
+        assert_eq!(ntt_product32(&a, Some(&b), gates), schoolbook(&a, &b), "{la} by {lb} limbs");
+        assert_eq!(ntt_product32(&a, None, gates), schoolbook(&a, &a), "{la} limbs squared");
     }
 }
 
@@ -1255,11 +1568,9 @@ fn ones_product(l: usize, m: usize) -> Vec<u64> {
     want
 }
 
-// Products of all-ones operands, which have the largest coefficients there are, at the edge of
-// what five primes carry (a few million points, every kind of stage). Between two sizes a
-// product's primes change only as its shorter operand passes what five hold, the top limb of
-// their product. Two edges: the longest square on five primes and the one a limb longer, and
-// a product whose shorter operand is exactly what the cheapest five hold, and a limb more.
+// Products of all-ones operands (the largest coefficients there are) at the edge of what five
+// primes carry: the longest square on five primes and a limb longer, and a product whose shorter
+// operand is exactly what the cheapest five hold, and a limb more.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "takes minutes unoptimised: run with --release")]
 fn test_all_ones_products_at_the_six_prime_switch() {
@@ -1267,12 +1578,20 @@ fn test_all_ones_products_at_the_six_prime_switch() {
     sizes.retain(|&n| n <= NTT_MAX_LEN);
 
     // l limbs squared are 2 l - 1 coefficients of up to l terms. Within a stretch between two
-    // sizes more terms never take fewer primes, so the last l on five is found by halving.
-    let cnt = |l: usize| ntt_sizes(2 * l - 1, l).unwrap().cnt;
+    // sizes more terms never take fewer primes, so the last l on five is found by halving. It
+    // can also be a stretch's last, the next stretch starting on six: the pool's is, since its
+    // largest prime's last size ends the stretch the five that hold the most are for.
+    let cnt = |l: usize| ntt_sizes32(2 * l - 1, l).unwrap().cnt;
     let mut edge = None;
     for pair in sizes.windows(2) {
         let (mut five, mut six) = (pair[0] / 2 + 1, pair[1].div_ceil(2));
-        if five >= six || cnt(five) != 5 || cnt(six) != 6 {
+        if five >= six || cnt(five) != 5 {
+            continue;
+        }
+        if cnt(six) != 6 {
+            if cnt(six + 1) == 6 {
+                edge = Some(six);
+            }
             continue;
         }
         while six - five > 1 {
@@ -1285,8 +1604,8 @@ fn test_all_ones_products_at_the_six_prime_switch() {
     for l in [l, l + 1] {
         let ones = vec![u64::MAX; l];
         let want = ones_product(l, l);
-        assert!(ntt_product(&ones, None, Gates::SERIAL) == want, "{l} limbs of ones, squared");
-        assert!(ntt_product(&ones, Some(&ones), Gates::SERIAL) == want, "{l} limbs of ones, twice");
+        assert!(ntt_product32(&ones, None, &SERIAL) == want, "{l} limbs of ones, squared");
+        assert!(ntt_product32(&ones, Some(&ones), &SERIAL) == want, "{l} limbs of ones, twice");
     }
 
     // The first stretch (from, to] whose cheapest five hold fewer terms than a product that
@@ -1294,15 +1613,810 @@ fn test_all_ones_products_at_the_six_prime_switch() {
     // past it the primes are others.
     let (to, five) = sizes
         .windows(2)
-        .map(|pair| (pair[1], ntt_sizes(pair[0] + 1, 1).unwrap()))
+        .map(|pair| (pair[1], ntt_sizes32(pair[0] + 1, 1).unwrap()))
         .find(|&(to, five)| 2 * five.modulus()[2] as usize + 1 <= to)
         .expect("five primes hold every product");
     let hold = five.modulus()[2] as usize;
-    assert_eq!(ntt_sizes(to, hold), Some(five));
-    assert_ne!(ntt_sizes(to, hold + 1), Some(five));
+    assert_eq!(ntt_sizes32(to, hold), Ok(five));
+    assert_ne!(ntt_sizes32(to, hold + 1), Ok(five));
     for short in [hold, hold + 1] {
         let long = to + 1 - short;
         let (a, b) = (vec![u64::MAX; long], vec![u64::MAX; short]);
-        assert!(ntt_product(&a, Some(&b), Gates::SERIAL) == ones_product(long, short), "{long} by {short} limbs of ones");
+        assert!(ntt_product32(&a, Some(&b), &SERIAL) == ones_product(long, short), "{long} by {short} limbs of ones");
+    }
+}
+
+// The 60-bit tier: its primes and Montgomery's multiply, the transforms against the sums they
+// stand for, convolutions against the cyclic sum, the CRT on its own, and whole products
+// against schoolbook and against the tier below, which shares no kernel with it.
+
+// `$f::<Q>(args)` for each of the 60-bit tier's primes.
+macro_rules! each_prime64 {
+    ($f:ident, $args:expr) => {{
+        $f::<Q1>($args);
+        $f::<Q2>($args);
+        $f::<Q3>($args);
+    }};
+}
+
+// Miller-Rabin on the first twelve primes, which decides every 64-bit number.
+fn is_prime64(n: u64) -> bool {
+    let bases = [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
+    if n < 2 || bases.iter().any(|&b| n % b == 0) {
+        return bases.contains(&n);
+    }
+    let twos = (n - 1).trailing_zeros();
+    bases.iter().all(|&b| {
+        let mut x = mod_pow64(b, (n - 1) >> twos, n);
+        (x == 1 || x == n - 1) || (1..twos).any(|_| {
+            x = mod_mul64(x, x, n);
+            x == n - 1
+        })
+    })
+}
+
+// Every size of the 60-bit tier to `max` points: its primes have them all.
+fn sizes64(max: usize) -> Vec<usize> {
+    all_sizes().into_iter().filter(|&n| n <= max).collect()
+}
+
+// A value at one of a range's ends, or anywhere in it.
+fn word(rng: &mut StdRng, bound: u64) -> u64 {
+    match rng.gen_range(0..6) {
+        0 => 0,
+        1 => bound - 1,
+        _ => rng.gen_range(0..bound),
+    }
+}
+
+fn prime64_is_sound<Q: NTTPrime64>(seed: u64) {
+    let mut rng = StdRng::seed_from_u64(seed ^ Q::P);
+    let p = Q::P;
+    assert!(is_prime64(p) && p < 1 << 60 && (p - 1) % (45 << 48) == 0 && p % (1 << 32) == 1);
+    assert_eq!(NTT_PRIMES64[Q::IDX], p);
+    assert_eq!(p.wrapping_mul(Q::P_INV), 1);
+    assert_eq!(Q::R as u128, (1u128 << 64) % p as u128);
+
+    // A root asked for has the order asked for: one to it, and not one to it over a prime.
+    for den in [1u64, 2, 3, 5, 9, 15, 1 << 20, 9 << 30, 15 << 48] {
+        let w = root64::<Q>(1, den);
+        assert_eq!(mod_pow64(w, den, p), 1);
+        for q in [2, 3, 5] {
+            assert!(den % q != 0 || mod_pow64(w, den / q, p) != 1, "a {den}th root of order under {den}");
+        }
+    }
+    // A root goes with its second word, floor(w 2^64 / p).
+    let pair = |w: u64| [w, (((w as u128) << 64) / p as u128) as u64];
+    for i in 0..15 {
+        assert_eq!(Q::W15[i], pair(root64::<Q>(i as u64, 15)));
+        assert_eq!(unit_root64::<Q>(i, 15), Q::W15[i]);
+        assert_eq!(unit_root64::<Q>(i % 9, 9), pair(root64::<Q>(i as u64 % 9, 9)));
+        assert_eq!(unit_root64::<Q>(i % 3, 3), Q::W15[5 * (i % 3)]);
+        assert_eq!(unit_root64::<Q>(i % 5, 5), Q::W15[3 * (i % 5)]);
+    }
+
+    // The step on a word's quotient leaves its residue, under 65/64 p: of any word, at each
+    // multiple of p a word holds and to either side of it, and at random. A word brought
+    // under 2p as the target has it (`settled`) is the same residue.
+    assert_eq!(Q::M52, ((1u128 << 72) / p as u128) as u64);
+    let edges = (0..=u64::MAX / p).flat_map(|k| [k * p, k * p + 1, (k * p).saturating_sub(1), (k * p).saturating_add(p / 2)]);
+    let random: Vec<u64> = (0..20_000).map(|_| rng.gen()).collect();
+    for x in edges.chain([u64::MAX, u64::MAX - 1, (1 << 52) - 1, 1 << 52]).chain(random) {
+        let r = quotient_step64(x, Q::M52, p);
+        assert!(r % p == x % p && r < p + p / 64, "quotient_step64({x}) leaves {r}");
+        let (under, settled) = (x % (16 * p), Lanes64::settled::<Q>(x % (16 * p)));
+        assert!(settled < 2 * p && settled % p == under % p, "{under} settled leaves {settled}");
+    }
+
+    // Montgomery's multiply takes any word by a residue: its value, and its range lazy and not.
+    for _ in 0..20_000 {
+        let a = match rng.gen_range(0..4) {
+            0 => u64::MAX,
+            1 => word(&mut rng, 16 * p),
+            _ => rng.gen(),
+        };
+        let b = word(&mut rng, p);
+        let lazy = mont_mul_lazy64(a, b, p, Q::P_INV);
+        assert!(lazy > 0 && lazy < 2 * p, "mont_mul_lazy64({a}, {b}) leaves {lazy}");
+        assert_eq!(mod_mul64(lazy % p, Q::R, p), mod_mul64(a % p, b, p), "mont_mul_lazy64({a}, {b})");
+        assert_eq!(mont_mul64(a, b, p, Q::P_INV), lazy % p);
+
+        // Shoup's multiply takes any word by a root: the second word made with no division is
+        // the one the division gives, and the product is in [0, 2p).
+        assert_eq!(shoup_of64::<Q>(b), pair(b), "the second word of {b}");
+        let got = mul_shoup64(a, pair(b), p);
+        assert!(got < 2 * p, "mul_shoup64({a}, {b}) leaves {got}");
+        assert_eq!(got % p, mod_mul64(a % p, b, p), "mul_shoup64({a}, {b})");
+    }
+}
+
+#[test]
+fn test_primes64_are_sound() {
+    each_prime64!(prime64_is_sound, 0x64a);
+    // The terms the three hold: their product over 2^128, by the 192-bit reference.
+    let product = NTT_PRIMES64.iter().fold([1, 0, 0], |m, &p| mul_add_192(m, p, 0));
+    assert_eq!(NTT_MAX_TERMS64, product[2]);
+    assert!(NTT_MAX_TERMS64 > 1 << 50);
+}
+
+// Both transforms against the sum they stand for, sum of x[j] w^(j k), at every size to 320
+// points: forward from order into the order the stages leave, which is the tier below's
+// (`spectrum_order`), and backward from that order back. The plain form, and the transforms
+// as a caller has them.
+fn transforms64_match<Q: NTTPrime64>(seed: u64) {
+    let mut rng = StdRng::seed_from_u64(seed ^ Q::P);
+    let p = Q::P;
+    for n in sizes64(320) {
+        let w = root64::<Q>(1, n as u64);
+        assert!(w == ntt_root64::<Q>(n));
+        let (w_inv, n_inv) = (mod_pow64(w, n as u64 - 1, p), mod_pow64(n as u64, p - 2, p));
+        let order = spectrum_order(n);
+        let tw = dyn_ntt_table64::<Q>(n);
+        for case in 0..2 {
+            let x: Vec<u64> = (0..n).map(|_| if case == 0 { p - 1 } else { word(&mut rng, p) }).collect();
+            let want = sums64::<Q>(&x, w);
+
+            let mut got = x.clone();
+            ntt64_reduced::<Q, NTTForward>(&mut got, &tw);
+            let in_order: Vec<u64> = order.iter().map(|&k| want[k]).collect();
+            assert!(got == in_order, "forward at {n} points");
+
+            let mut got: Vec<u64> = order.iter().map(|&k| x[k]).collect();
+            ntt64_reduced::<Q, NTTBackward>(&mut got, &tw);
+            assert!(got == want, "backward at {n} points");
+
+            // As a caller has them (`ntt64`): forward leaves the same residues, in the
+            // frequencies' order once put there; backward after it is the input; and
+            // backward of any spectrum, brought from the frequencies' order, is the
+            // inverse's sum, on w's inverse and over n.
+            let mut got = x.clone();
+            ntt64::<Q, NTTForward>(&mut got, &tw, &SERIAL);
+            assert!(got == in_order, "a caller's forward at {n} points");
+            let read = NttSpectrum::new(&got);
+            assert!((0..n).all(|k| read[k] == want[k]), "a caller's forward at {n} points, read by frequency");
+            let mut natural = got.clone();
+            ntt_natural_order(&mut natural, &SERIAL);
+            assert!(natural == want, "a caller's forward at {n} points, in the frequencies' order");
+            ntt64::<Q, NTTBackward>(&mut got, &tw, &SERIAL);
+            assert!(got == x, "a caller's backward after forward at {n} points");
+            let want: Vec<u64> = sums64::<Q>(&x, w_inv).iter().map(|&sum| mod_mul64(sum, n_inv, p)).collect();
+            let mut got = x.clone();
+            ntt_transform_order(&mut got, &SERIAL);
+            ntt64::<Q, NTTBackward>(&mut got, &tw, &SERIAL);
+            assert!(got == want, "a caller's backward at {n} points");
+        }
+    }
+}
+
+// The sum of x[j] w^(j k) mod Q at each k, for w an n-th root of one.
+fn sums64<Q: NTTPrime64>(x: &[u64], w: u64) -> Vec<u64> {
+    let (n, p) = (x.len(), Q::P);
+    let mut pw = vec![1u64; n];
+    for i in 1..n {
+        pw[i] = mod_mul64(pw[i - 1], w, p);
+    }
+    (0..n).map(|k| x.iter().enumerate().fold(0, |acc, (j, &x)| (acc + mod_mul64(x, pw[j * k % n], p)) % p)).collect()
+}
+
+// The lazy transforms against the plain ones: the same residues, inside the range each
+// promises, from values at the top of the range each takes (where a correction left out
+// would wrap, and a debug build asserts every step's bound). Sizes to 600 points, then one of
+// each odd part past a leaf, with an odd count of layers and an even one.
+fn lazy64_matches_reduced<Q: NTTPrime64>(seed: u64) {
+    let mut rng = StdRng::seed_from_u64(seed ^ Q::P);
+    let p = Q::P;
+    let large = [1usize << 13, 1 << 14, 3 << 13, 3 << 14, 5 << 12, 5 << 13, 9 << 12, 9 << 13, 15 << 12, 15 << 13];
+    for n in sizes64(600).into_iter().chain(large) {
+        let tw = dyn_ntt_table64::<Q>(n);
+        for case in 0..2 {
+            // Forward as a caller runs it, forward from a loaded operand's range (under 4p for
+            // a power of two, 2p otherwise: the top step then brings nothing into range), and
+            // backward.
+            let loaded = loaded_under(n);
+            for (inverse, takes, leaves) in [(false, 16, 16), (false, loaded, 16), (true, 4, 16)] {
+                let x: Vec<u64> = (0..n).map(|_| if case == 0 { takes * p - 1 } else { word(&mut rng, takes * p) }).collect();
+                let (mut got, mut want): (Vec<u64>, Vec<u64>) = (x.clone(), x.iter().map(|&x| x % p).collect());
+                if inverse {
+                    transform64::<Q, NTTBackward>(&mut got, &tw, &SERIAL, 16);
+                    ntt64_reduced::<Q, NTTBackward>(&mut want, &tw);
+                } else {
+                    transform64::<Q, NTTForward>(&mut got, &tw, &SERIAL, takes);
+                    ntt64_reduced::<Q, NTTForward>(&mut want, &tw);
+                }
+                assert!(got.iter().all(|&g| g < leaves * p), "at {n} points, backward {inverse}: past {leaves}p");
+                assert!(got.iter().zip(&want).all(|(&g, &w)| g % p == w), "at {n} points, backward {inverse}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_transforms64_match_the_sums() {
+    each_prime64!(transforms64_match, 0x64b);
+    each_prime64!(lazy64_matches_reduced, 0x64f);
+}
+
+// The lazy transforms with every gate open against the plain ones, at sizes that reach each thing
+// the pool does, each held to the rule that makes it reach: a core's quarters side by side and its
+// passes in stretches (2^16; 2^17 for the eighths of an odd count of layers; 2^15 has the eighths
+// side by side and their pass whole), a stage's blocks and its butterflies in stretches (radix 3,
+// radix 5, and both), and 2^18. Then the same with a block's pass and its quarters' in one trip
+// (`trip`), its sixteen legs in stretches at 2^18.
+#[test]
+fn test_split_transforms64_match() {
+    const TRIP: Tuning = SPLIT.with_trip(1 << 12);
+    assert!([1usize << 16, (1 << 17) / 8, (3 << 14) / 3, (15 << 14) / 15].iter().all(|&block| block >= TRIP.trip() && core_splits(block, &TRIP)));
+    assert!(TRIP.cut_core.grain((1 << 18) / 16, true) < (1 << 18) / 16);
+    assert!(SPLIT.cut_core.grain((1 << 17) / 8, true) < (1 << 17) / 8 && SPLIT.cut_core.grain((1 << 16) / 4, true) < (1 << 16) / 4);
+    assert!(SPLIT.cut_core.grain((3 << 15) / 6, true) < (3 << 15) / 6);
+    assert!(SPLIT.cut_stage.grain((3 << 14) / 3, true) != usize::MAX && SPLIT.cut_stage.grain((15 << 14) / 15, true) != usize::MAX);
+    let mut rng = StdRng::seed_from_u64(0x650);
+    let p = Q1::P;
+    for n in [1usize << 15, 1 << 16, 1 << 17, 3 << 14, 3 << 15, 5 << 14, 15 << 14, 1 << 18] {
+        let tw = dyn_ntt_table64::<Q1>(n);
+        let x: Vec<u64> = (0..n).map(|_| word(&mut rng, 16 * p)).collect();
+        let (mut got, mut want): (Vec<u64>, Vec<u64>) = (x.clone(), x.iter().map(|&x| x % p).collect());
+        transform64::<Q1, NTTForward>(&mut got, &tw, &SPLIT, 16);
+        ntt64_reduced::<Q1, NTTForward>(&mut want, &tw);
+        assert!(got.iter().zip(&want).all(|(&g, &w)| g < 16 * p && g % p == w), "forward at {n} points, every gate open");
+        // The trip makes the passes a trip each would: the words are the same.
+        let mut tripped = x.clone();
+        transform64::<Q1, NTTForward>(&mut tripped, &tw, &TRIP, 16);
+        assert!(tripped == got, "forward at {n} points, two passes a trip");
+
+        let x: Vec<u64> = (0..n).map(|_| word(&mut rng, 4 * p)).collect();
+        let (mut got, mut want): (Vec<u64>, Vec<u64>) = (x.clone(), x.iter().map(|&x| x % p).collect());
+        transform64::<Q1, NTTBackward>(&mut got, &tw, &SPLIT, 16);
+        ntt64_reduced::<Q1, NTTBackward>(&mut want, &tw);
+        assert!(got.iter().zip(&want).all(|(&g, &w)| g < 16 * p && g % p == w), "backward at {n} points, every gate open");
+        let mut tripped = x.clone();
+        transform64::<Q1, NTTBackward>(&mut tripped, &tw, &TRIP, 16);
+        assert!(tripped == got, "backward at {n} points, two passes a trip");
+    }
+}
+
+// The cyclic convolution of a and b at n points mod Q, each coefficient times n: what a
+// convolution of the 60-bit tier leaves, as `read64` gives it.
+fn cyclic64<Q: NTTPrime64>(a: &[u64], b: &[u64], n: usize) -> Vec<u64> {
+    let p = Q::P;
+    let mut want = vec![0u64; n];
+    for (j, &y) in b.iter().enumerate().filter(|(_, &y)| y != 0) {
+        for (i, &x) in a.iter().enumerate() {
+            let at = &mut want[(i + j) % n];
+            *at = (*at + mod_mul64(x % p, y % p, p)) % p;
+        }
+    }
+    want.iter().map(|&c| mod_mul64(c, n as u64 % p, p)).collect()
+}
+
+// A convolution's coefficients times its size, mod Q, from what it leaves: a point times 2^64,
+// and the points are anywhere in [0, 16p).
+fn read64<Q: NTTPrime64>(res: &[u64]) -> Vec<u64> {
+    assert!(res.iter().all(|&r| r < 16 * Q::P));
+    res.iter().map(|&r| mod_mul64(r % Q::P, Q::R, Q::P)).collect()
+}
+
+// Both convolutions mod Q against the cyclic sum, at every size to 2,000 points: short
+// operands whose limbs run past Q (they wrap to 96 points), then one that fills the transform
+// against a few limbs far apart, so every point of the result is in play.
+fn convolutions64_match<Q: NTTPrime64>((gates, seed): (&'static Tuning, u64)) {
+    let mut rng = StdRng::seed_from_u64(seed ^ Q::P);
+    for n in sizes64(2000) {
+        let len = n.min(48);
+        let limb = |rng: &mut StdRng| match rng.gen_range(0..8) {
+            0 => 0,
+            1 => u64::MAX,
+            2 => Q::P - 1,
+            _ => rng.gen(),
+        };
+        let a: Vec<u64> = (0..rng.gen_range(1..=len)).map(|_| limb(&mut rng)).collect();
+        let b: Vec<u64> = (0..len).map(|_| limb(&mut rng)).collect();
+        let tw = dyn_ntt_table64::<Q>(n);
+        // Scratch comes filled.
+        let (mut res, mut second) = (vec![0x5ca7_c4ed_5ca7_c4edu64; n], vec![0x5ca7_c4ed_5ca7_c4edu64; n]);
+
+        ntt_convolution64::<Q>(&a, &b, &mut res, &tw, &mut second, gates);
+        assert!(read64::<Q>(&res) == cyclic64::<Q>(&a, &b, n), "product at {n} points, {gates:?}");
+        ntt_sqr_convolution64::<Q>(&b, &mut res, &tw, gates);
+        assert!(read64::<Q>(&res) == cyclic64::<Q>(&b, &b, n), "square at {n} points, {gates:?}");
+
+        let a: Vec<u64> = (0..n).map(|_| rng.gen()).collect();
+        let mut b = vec![0u64; n];
+        for at in [0, n / 3, n / 2 + 1, n - 1] {
+            b[at % n] = rng.gen();
+        }
+        ntt_convolution64::<Q>(&a, &b, &mut res, &tw, &mut second, gates);
+        assert!(read64::<Q>(&res) == cyclic64::<Q>(&a, &b, n), "dense product at {n} points, {gates:?}");
+    }
+}
+
+#[test]
+fn test_convolutions64_match_the_cyclic_sum() {
+    for gates in [&SERIAL, &SPLIT] {
+        each_prime64!(convolutions64_match, (gates, 0x64c));
+    }
+    // Past a leaf, and with every gate open where the load and the pointwise product are cut
+    // into stretches too (from 2^18 points): one operand that fills the transform against a
+    // few limbs far apart, and its square's reference too dear, so the product alone.
+    assert!(pool_grain(1 << 18, &SPLIT) != usize::MAX, "2^18 points no longer cut a load");
+    let mut rng = StdRng::seed_from_u64(0x651);
+    // With every gate open and a load long enough to cut, the first pass takes the limbs
+    // itself a tile at a time: each kind of first pass is here (the top pass of an even and
+    // of an odd count of layers, a radix-3 and a radix-5 stage), with operands that fill the
+    // transform, that end in its upper half, and that end in its lower.
+    let filled = [1usize << 18, 1 << 19, 3 << 17, 5 << 16];
+    for n in filled {
+        assert!(fills64(n, &SPLIT) && !fills64(n, &SERIAL) && !fills64(n / 8, &SPLIT), "{n} points no longer fill as they go");
+    }
+    let sizes = [(1usize << 14, &SERIAL), (15 << 12, &SERIAL), (15 << 13, &SPLIT)].into_iter().chain(filled.map(|n| (n, &SPLIT)));
+    for (round, (n, gates)) in sizes.enumerate() {
+        let (la, lb) = [(n, n), (n / 2 + 5, n / 2), (n / 3, n), (n - 7, 3 * n / 4)][round % 4];
+        let a: Vec<u64> = (0..la).map(|_| rng.gen()).collect();
+        let mut b = vec![0u64; lb];
+        for at in [0, lb / 3, lb / 2 + 1, lb - 1] {
+            b[at] = rng.gen();
+        }
+        // The buffers come with what was in them, which a load must leave nothing of.
+        let (mut res, mut second): (Vec<u64>, Vec<u64>) = ((0..n).map(|_| rng.gen()).collect(), (0..n).map(|_| rng.gen()).collect());
+        ntt_convolution64::<Q2>(&a, &b, &mut res, &dyn_ntt_table64::<Q2>(n), &mut second, gates);
+        assert!(read64::<Q2>(&res) == cyclic64::<Q2>(&a, &b, n), "dense product at {n} points, {gates:?}");
+    }
+}
+
+// The CRT's three limbs against the number they stand for: a coefficient by its Garner digits,
+// each at an end of its range or anywhere in it, its residues as a convolution of each size
+// leaves them (times the size, over 2^64) and anywhere in a word.
+#[test]
+fn test_crt64_returns_the_coefficient() {
+    let mut rng = StdRng::seed_from_u64(0x64d);
+    let p = NTT_PRIMES64;
+    for round in 0..20_000 {
+        let n = [1usize, 15, 9 << 7, 1 << 20, 5 << 18, 3 << 12][round % 6];
+        let crt = CRT64.scaled(n);
+        let x: Vec<u64> = p.iter().map(|&p| word(&mut rng, p)).collect();
+        let want = (0..3).rev().fold([0u64; 3], |c, j| mul_add_192(c, p[j], x[j]));
+        let r: Vec<u64> = (0..3)
+            .map(|j| {
+                let rem = want.iter().rev().fold(0u128, |r, &l| ((r << 64) | l as u128) % p[j] as u128) as u64;
+                let r_inv = mod_pow64(((1u128 << 64) % p[j] as u128) as u64, p[j] - 2, p[j]);
+                let carried = mod_mul64(mod_mul64(rem, n as u64 % p[j], p[j]), r_inv, p[j]);
+                // Any word that is that residue.
+                carried + p[j] * rng.gen_range(0..(u64::MAX - carried) / p[j] + 1)
+            })
+            .collect();
+        assert_eq!(crt.limbs([r[0], r[1], r[2]]), want, "digits {x:?} at {n} points");
+    }
+    // The bulk form, which makes its digits a vector at a time where the machine has vectors,
+    // against a coefficient at a time: any words as residues, at lengths that leave a vector
+    // part filled.
+    let crt = CRT64.scaled(3 << 12);
+    for len in [0usize, 1, 7, 8, 37, 64, 259] {
+        let res: Vec<Vec<u64>> = (0..3).map(|_| (0..len).map(|_| word(&mut rng, u64::MAX)).collect()).collect();
+        let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
+        crt.crt([&res[0], &res[1], &res[2]], &mut lo, &mut mid, &mut hi, &SERIAL);
+        for t in 0..len {
+            assert_eq!([lo[t], mid[t], hi[t]], crt.limbs([res[0][t], res[1][t], res[2][t]]), "coefficient {t} of {len}");
+        }
+    }
+}
+
+// One prime's convolution of a whole product, on the 60-bit tier.
+fn residues64<Q: NTTPrime64>(a: &[u64], b: Option<&[u64]>, n: usize, gates: &Tuning) -> Vec<u64> {
+    let tw = dyn_ntt_table64::<Q>(n);
+    let mut res = vec![0u64; n];
+    match b {
+        Some(b) => ntt_convolution64::<Q>(a, b, &mut res, &tw, &mut vec![0u64; n], gates),
+        None => ntt_sqr_convolution64::<Q>(a, &mut res, &tw, gates),
+    }
+    res
+}
+
+// a b (a squared with no b) as limbs by the 60-bit tier's whole path: the size, a convolution
+// a prime, the CRT, and the coefficients' limbs summed a limb apart.
+fn ntt_product64(a: &[u64], b: Option<&[u64]>, gates: &Tuning) -> Vec<u64> {
+    let other = b.unwrap_or(a);
+    let len = a.len() + other.len() - 1;
+    let n = ntt_size64(len, a.len().min(other.len())).unwrap();
+    let res = [residues64::<Q1>(a, b, n, gates), residues64::<Q2>(a, b, n, gates), residues64::<Q3>(a, b, n, gates)];
+    let (mut lo, mut mid, mut hi) = (vec![0; len], vec![0; len], vec![0; len]);
+    CRT64.scaled(n).crt([&res[0], &res[1], &res[2]], &mut lo, &mut mid, &mut hi, &SERIAL);
+    carried(&lo, &mid, &hi)
+}
+
+// Whole products and squares of the 60-bit tier against schoolbook and against the tier below,
+// in the shapes that tier is tested at; then against the tier below alone at sizes schoolbook
+// is too slow for, one at each odd part and all-ones operands among them.
+#[test]
+fn test_products64_match_schoolbook_and_the_tier_below() {
+    let mut rng = StdRng::seed_from_u64(0x64e);
+    let limbs = |rng: &mut StdRng, len: usize, ones: bool| -> Vec<u64> {
+        (0..len).map(|_| if ones || rng.gen_range(0..6) == 0 { u64::MAX } else { rng.gen() }).collect()
+    };
+    for (round, &(la, lb)) in PRODUCT_SHAPES.iter().enumerate() {
+        let (a, b) = (limbs(&mut rng, la, round % 4 == 3), limbs(&mut rng, lb, round % 4 == 3));
+        let gates = if round % 2 == 0 { &SERIAL } else { &SPLIT };
+        let got = ntt_product64(&a, Some(&b), gates);
+        assert_eq!(got, schoolbook(&a, &b), "{la} by {lb} limbs");
+        assert_eq!(got, ntt_product32(&a, Some(&b), gates), "{la} by {lb} limbs, against the tier below");
+        assert_eq!(ntt_product64(&a, None, gates), schoolbook(&a, &a), "{la} limbs squared");
+    }
+    // 2^12, 3 2^11, 5 2^10, 9 2^9 and 15 2^8 points, past a leaf at 2^14, and at 2^13 an odd
+    // count of layers, whose top three are one trip, on one thread and with every gate open.
+    for (round, len) in [4096usize, 6144, 5120, 4608, 3840, 16384, 8192, 8192].into_iter().enumerate() {
+        let la = len / 2 + round;
+        let (a, b) = (limbs(&mut rng, la, round == 3), limbs(&mut rng, len + 1 - la, round == 3));
+        assert_eq!(ntt_size64(a.len() + b.len() - 1, b.len()), Ok(len));
+        let gates = if round % 2 == 0 { &SERIAL } else { &SPLIT };
+        assert!(ntt_product64(&a, Some(&b), gates) == ntt_product32(&a, Some(&b), gates), "{} by {} limbs", a.len(), b.len());
+    }
+}
+
+#[test]
+fn test_ntt_size64() {
+    for n in (1usize..200).chain([255, 256, 257, 1000, 4097, 15000, 70_000, 1 << 20, (1 << 20) + 1]) {
+        let size = ntt_size64(n, n.div_ceil(2)).unwrap();
+        // A size, at or above n, and the least there is.
+        assert!(size >= n && all_sizes().contains(&size), "{n} coefficients get {size} points");
+        assert!(all_sizes().into_iter().all(|other| other < n || other >= size));
+    }
+    assert_eq!(ntt_size64(1, 1), Ok(1));
+    // No size that long, and (where a length can say so) more terms than the primes hold.
+    assert_eq!(ntt_size64(usize::MAX, 1), Err(NttTooLarge { coefficients: usize::MAX, terms: 1 }));
+    #[cfg(target_pointer_width = "64")]
+    assert!(ntt_size64(64, NTT_MAX_TERMS64 as usize).is_ok() && ntt_size64(64, NTT_MAX_TERMS64 as usize + 1).is_err());
+}
+
+// The crate's own whole product against schoolbook: on the tier it chooses, and, by a plan
+// given to it, on the 60-bit tier at the same shapes, which a product only reaches by itself
+// past eighteen million coefficients. Squares too, and the primes in turn and side by side.
+#[test]
+fn test_ntt_product_matches_schoolbook_on_either_tier() {
+    use super::convolution::{plan, Plan};
+    let mut rng = StdRng::seed_from_u64(0x9c0e);
+    let shapes = [(1, 1), (2, 1), (3, 4), (8, 8), (13, 12), (40, 9), (65, 64), (150, 91), (300, 1), (333, 300), (513, 512)];
+    for (round, &(la, lb)) in shapes.iter().enumerate() {
+        let ones = round % 4 == 3;
+        let a: Vec<u64> = (0..la).map(|_| if ones { u64::MAX } else { rng.gen() }).collect();
+        let b: Vec<u64> = (0..lb).map(|_| if ones { u64::MAX } else { rng.gen() }).collect();
+        let gates = if round % 2 == 0 { &SERIAL } else { &SPLIT };
+        for other in [Some(&b[..]), None] {
+            let len = la + other.map_or(la, |b| b.len()) - 1;
+            let want = schoolbook(&a, other.unwrap_or(&a));
+            let wide = Plan::Wide(ntt_size64(len, la).unwrap());
+            for on in [None, Some(&wide)] {
+                assert_eq!(product_limbs(&a, other, on, gates), want, "{la} by {} limbs, 60-bit tier {}", len + 1 - la, on.is_some());
+            }
+        }
+    }
+    // Long enough that the CRT is cut into stretches, on both tiers, against the per-prime
+    // path of each, whose CRT is whole.
+    let (a, b): (Vec<u64>, Vec<u64>) = ((0..9000).map(|_| rng.gen()).collect(), (0..8000).map(|_| rng.gen()).collect());
+    let len = a.len() + b.len() - 1;
+    assert!(SPLIT.cut_crt.grain(len, true) != usize::MAX, "{len} coefficients no longer cut a CRT");
+    let want = ntt_product32(&a, Some(&b), &SERIAL);
+    assert!(want == ntt_product64(&a, Some(&b), &SERIAL));
+    let wide = Plan::Wide(ntt_size64(len, b.len()).unwrap());
+    for on in [None, Some(&wide)] {
+        assert!(product_limbs(&a, Some(&b), on, &SPLIT) == want, "a product of {len} coefficients on the pool, 60-bit tier {}", on.is_some());
+    }
+
+    // The choice: the pool to the end of its reach (9 2^21 coefficients), the 60-bit tier past
+    // it at its least size, and the error where a product is too large for that too.
+    let reach = 9usize << 20;
+    assert!(matches!(plan(reach, reach + 1, &SERIAL), Ok(Plan::Pool(..))));
+    assert!(matches!(plan(reach + 1, reach + 1, &SERIAL), Ok(Plan::Wide(n)) if n == 5 << 22));
+    assert_eq!(ntt_product_scratch_len(reach + 1, reach + 1, &SERIAL), Ok(6 * (5 << 22)));
+    assert_eq!(ntt_product_scratch_len(3, 4, &SERIAL), Ok(ntt_sizes32(6, 3).unwrap().sizes().iter().sum()));
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(ntt_product_scratch_len(1 << 60, 1 << 60, &SERIAL), Err(NttTooLarge { coefficients: (1 << 61) - 1, terms: 1 << 60 }));
+}
+
+
+// A product's limbs by the crate's own call, on whichever tier the tuning sends it to or on
+// a plan, in scratch as long as either says and no longer. Scratch and outputs come filled.
+fn product_limbs(a: &[u64], b: Option<&[u64]>, on: Option<&Plan>, t: &Tuning) -> Vec<u64> {
+    let lb = b.unwrap_or(a).len();
+    let len = a.len() + lb - 1;
+    let need = on.map_or_else(|| ntt_product_scratch_len(a.len(), lb, t).unwrap(), Plan::scratch_len);
+    let mut scratch = vec![0x5ca7_c4ed_5ca7_c4edu64; need];
+    let (mut lo, mut mid, mut hi) = (vec![7u64; len], vec![7u64; len], vec![7u64; len]);
+    match on {
+        Some(plan) => product_on(plan, a, b, [&mut lo, &mut mid, &mut hi], &mut scratch, t),
+        None => ntt_product(a, b, &mut lo, &mut mid, &mut hi, &mut scratch, t).unwrap(),
+    }
+    carried(&lo, &mid, &hi)
+}
+
+// Everything a caller can ask of the crate, at sizes that reach each path, as residues and
+// limbs: what no tuning may change. A lazy word may differ between tunings (where a pass
+// folds, how a top is taken); a residue may not.
+fn works(t: &Tuning, seed: u64) -> Vec<Vec<u64>> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut out = Vec::new();
+    // The pool's tier on one of its primes: a caller's transforms each way, a spectrum in the
+    // frequencies' order and back, a convolution and a square.
+    for n in [2usize, 4, 8, 16, 64, 96, 80, 2048, 3 << 10, 5 << 9, 15 << 8, 4096] {
+        let tw = dyn_ntt_table32::<P2>(n);
+        let x: Vec<u32> = (0..n).map(|_| rng.gen_range(0..P2::P)).collect();
+        let mut y = x.clone();
+        ntt32::<P2, NTTForward>(&mut y, &tw, t);
+        let mut natural = y.clone();
+        ntt_natural_order(&mut natural, t);
+        out.push(natural.iter().map(|&v| v as u64).collect());
+        ntt_transform_order(&mut natural, t);
+        assert!(natural == y, "a spectrum of {n} points there and back, {t:?}");
+        ntt32::<P2, NTTBackward>(&mut y, &tw, t);
+        assert!(y == x, "backward after forward at {n} points, {t:?}");
+        let (a, b): (Vec<u64>, Vec<u64>) = ((0..(n / 2 + 3).min(n)).map(|_| rng.gen()).collect(), (0..(n / 3).max(1)).map(|_| rng.gen()).collect());
+        let (mut res, mut second) = (vec![7u32; n], vec![7u32; n]);
+        ntt_convolution32::<P2>(&a, &b, &mut res, &tw, &mut second, t);
+        out.push(read32::<P2>(&res));
+        ntt_sqr_convolution32::<P2>(&a, &mut res, &tw, t);
+        out.push(read32::<P2>(&res));
+    }
+    // The 60-bit tier the same.
+    for n in [2usize, 4, 8, 16, 32, 64, 2048, 4096, 8192, 3 << 10, 5 << 9, 9 << 8, 15 << 8] {
+        let tw = dyn_ntt_table64::<Q2>(n);
+        let x: Vec<u64> = (0..n).map(|_| word(&mut rng, Q2::P)).collect();
+        let mut y = x.clone();
+        ntt64::<Q2, NTTForward>(&mut y, &tw, t);
+        out.push(y.clone());
+        ntt64::<Q2, NTTBackward>(&mut y, &tw, t);
+        assert!(y == x, "backward after forward at {n} words, {t:?}");
+        let (a, b): (Vec<u64>, Vec<u64>) = ((0..(n / 2 + 3).min(n)).map(|_| rng.gen()).collect(), (0..(n / 3).max(1)).map(|_| rng.gen()).collect());
+        let (mut res, mut second) = (vec![7u64; n], vec![7u64; n]);
+        ntt_convolution64::<Q2>(&a, &b, &mut res, &tw, &mut second, t);
+        out.push(read64::<Q2>(&res));
+        ntt_sqr_convolution64::<Q2>(&a, &mut res, &tw, t);
+        out.push(read64::<Q2>(&res));
+    }
+    // Whole products and a square, on whichever tier the tuning sends them to.
+    for (la, lb) in [(1usize, 1usize), (40, 9), (513, 512), (700, 300)] {
+        let (a, b): (Vec<u64>, Vec<u64>) = ((0..la).map(|_| rng.gen()).collect(), (0..lb).map(|_| rng.gen()).collect());
+        for other in [Some(&b[..]), None] {
+            out.push(product_limbs(&a, other, None, t));
+        }
+    }
+    out
+}
+
+// A field's names as `with_named` takes them: its own, or a cut's two parts.
+fn field_parts(name: &str) -> Vec<String> {
+    if SERIAL.named(name).is_some() { vec![name.to_string()] } else { vec![format!("{name}.least"), format!("{name}.count")] }
+}
+
+// Every value a setter leaves gives the same results: each field at the ends of its range and
+// outside it, off the pool and on it, and tunings with every field at random. A low `wide` sends
+// the products to the 60-bit tier, a low `trip` runs its passes two a trip, and a low cut fills the
+// first pass as it goes.
+#[test]
+fn test_any_tuning_gives_the_same_results() {
+    const M: usize = usize::MAX;
+    let ends: &[(&str, &[usize])] = &[
+        ("pool_from", &[0, 100, 5000, M]),
+        ("pool_from64", &[0, 100, 5000, M]),
+        ("split_from", &[0, 100, 1000, M]),
+        ("wide", &[0, 1, 600, 1500]),
+        ("trip", &[0, 16, 256, 4096]),
+        ("cut_light.least", &[0, 16, 1 << 20]),
+        ("cut_light.count", &[0, 1, 64]),
+        ("cut_stage.least", &[0, 16, 1 << 20]),
+        ("cut_stage.count", &[0, 1, 64]),
+        ("cut_core.least", &[0, 16, 1 << 20]),
+        ("cut_core.count", &[0, 1, 64]),
+        ("cut_crt.least", &[0, 16, 1 << 20]),
+        ("cut_crt.count", &[0, 1, 64]),
+        ("cut_last.least", &[0, 16, 1 << 20]),
+        ("cut_last.count", &[0, 1, 64]),
+        ("leaf_log", &[0, 6, 9, 30, M]),
+        ("load_top_from", &[0, 2, 64, M]),
+        ("prefetch_from", &[0, 5, M]),
+        ("prefetch_ahead", &[0, 1 << 20, M]),
+        ("crt_block", &[0, 64, 128, 512, 1024, M]),
+        ("tile_ahead", &[0, 64, M]),
+        ("tile_ask_from", &[0, M]),
+        ("line", &[0, 8, 4096, M]),
+        ("leaf64", &[0, 4, 16, 64, 1 << 20, M]),
+        ("tile64", &[0, 1, 3, 1 << 20]),
+        ("top8_min", &[0, 8, 1 << 13, M]),
+        ("lanes64", &[0, 1, 2, 4, 8]),
+    ];
+    // Values that only matter together with others: asking ahead from the first point, the
+    // fill and the trip with the cuts that reach them at these sizes, the 60-bit tier with
+    // its lanes capped.
+    let pairs: &[(&str, &[usize])] = &[
+        ("prefetch_from", &[0]),
+        ("tile_ask_from", &[0]),
+        ("cut_light.least", &[16]),
+        ("cut_core.least", &[1]),
+        ("trip", &[16]),
+        ("wide", &[0]),
+    ];
+    let want = works(&SERIAL, 0x7a11);
+    let check = |t: Tuning| assert!(works(&t, 0x7a11) == want, "a tuning changed a result: {t:?}");
+    check(ON_POOL);
+    check(SPLIT);
+    // And called from one of the pool's own threads, where a call over its floor runs where
+    // it is: everything split, blocks from a size, whole transforms alone, and a floor that
+    // some of the work is over and some under.
+    rayon::scope(|_| {
+        check(ON_POOL);
+        for from in [300, 5000, M] {
+            check(ON_POOL.with_split_from(from));
+        }
+        check(ON_POOL.with_pool_from(6000).with_pool_from64(6000));
+    });
+    // A debug build takes each end on one of the two; a release build on both.
+    let mut round = 0;
+    for ((name, values), paired) in ends.iter().map(|end| (end, false)).chain(pairs.iter().map(|pair| (pair, true))) {
+        for &value in *values {
+            for (which, base) in [SERIAL, ON_POOL].into_iter().enumerate() {
+                round += 1;
+                if cfg!(debug_assertions) && round % 2 != which {
+                    continue;
+                }
+                let mut t = base.with_named(name, value).unwrap();
+                if paired {
+                    t = t.with_prefetch_ahead(1 << 20).with_tile_ahead(64).with_cut_light(Cut { least: 16, count: 1 }).with_cut_core(Cut { least: 16, count: 1 });
+                    t = t.with_cut_stage(Cut { least: 16, count: 1 }).with_cut_last(Cut { least: 16, count: 1 }).with_trip(16).with_lanes64(4);
+                }
+                check(t);
+            }
+        }
+    }
+    // NTT_FUZZ asks for more of the random ones than a run of the suite takes, from a seed
+    // of its own (NTT_SEED).
+    let mut rng = StdRng::seed_from_u64(super::profile::env_or("NTT_SEED", 0x7a12));
+    for _ in 0..super::profile::env_or("NTT_FUZZ", if cfg!(debug_assertions) { 16 } else { 96 }) {
+        let mut t = if rng.gen() { SERIAL } else { ON_POOL };
+        for name in Tuning::NAMES {
+            for name in field_parts(name) {
+                let value = match rng.gen_range(0..6) {
+                    0 => 0,
+                    1 => M,
+                    2 => rng.gen_range(0..64),
+                    3 => 1usize << rng.gen_range(0..24),
+                    _ => continue,
+                };
+                t = t.with_named(&name, value).unwrap();
+            }
+        }
+        // From a thread outside the pool, or from one of the pool's.
+        if rng.gen() {
+            check(t);
+        } else {
+            rayon::scope(|_| check(t));
+        }
+    }
+}
+
+// A call runs where its work puts it. Under the tuning's `pool_from` it stays where it is, on
+// the tuning as it was passed, under which nothing splits. Over it, from a thread outside the
+// pool it is taken to the pool and from one of the pool's it stays, and either way it is
+// handed the tuning with its pieces split from `split_from`.
+#[test]
+fn test_a_call_is_placed_by_its_work() {
+    let t = SERIAL.with_pool_from(100).with_split_from(7);
+    let pooled = t.pooled();
+    assert!(!t.on_pool && !t.splits(usize::MAX - 1) && pooled.on_pool && pooled.splits(7) && !pooled.splits(6));
+    assert!(pooled.pooled() == pooled && pooled != t && [pooled.pool_from(), pooled.split_from()] == [100, 7]);
+    // A tuning a caller holds splits nothing until a call is put on the pool, whatever its
+    // fields, and on the pool no transform splits under a `split_from` that says never,
+    // though whole ones still run side by side.
+    let whole = SERIAL.with_pool_from(0).pooled();
+    assert!(!ON_POOL.on_pool && !ON_POOL.splits(usize::MAX - 1) && SPLIT.on_pool && SPLIT.splits(0) && whole.on_pool && !whole.splits(usize::MAX - 1));
+    let here = std::thread::current().id();
+    let stayed = |got: &Tuning| *got == t && std::thread::current().id() == here;
+    assert!(placed(t.pool_from, 99, &t, stayed));
+    // With one thread a pool has nothing to take a call for, and rayon may have made this
+    // thread its only worker (WebAssembly).
+    if rayon::current_num_threads() > 1 {
+        assert!(placed(t.pool_from, 100, &t, |got| *got == pooled && rayon::current_thread_index().is_some()));
+        rayon::scope(|_| {
+            let here = std::thread::current().id();
+            assert!(placed(t.pool_from, 99, &t, |got| *got == t));
+            assert!(placed(t.pool_from, 100, &t, |got| *got == pooled && std::thread::current().id() == here));
+        });
+    }
+    // A convolution through each: the same points.
+    let mut rng = StdRng::seed_from_u64(0x91ace);
+    let (a, b): (Vec<u64>, Vec<u64>) = ((0..1 << 9).map(|_| rng.gen()).collect(), (0..1 << 9).map(|_| rng.gen()).collect());
+    let tw = dyn_ntt_table32::<P1>(1 << 10);
+    let run = |t: &Tuning| {
+        let (mut res, mut second) = (vec![0u32; 1 << 10], vec![0u32; 1 << 10]);
+        ntt_convolution32::<P1>(&a, &b, &mut res, &tw, &mut second, t);
+        read32::<P1>(&res)
+    };
+    let want = run(&SERIAL);
+    // 3,072 points of work: under the floor, over it, and over it from a pool's thread.
+    let (under, over) = (ON_POOL.with_pool_from(3073), ON_POOL.with_pool_from(3072));
+    assert!(run(&under) == want && run(&over) == want && run(&SPLIT) == want && rayon::scope(|_| run(&over)) == want);
+
+    // The 60-bit tier's calls go by a floor of their own, and the pool's tier's by theirs.
+    let t = SERIAL.with_pool_from(100).with_pool_from64(50).with_split_from(7);
+    let pooled = t.pooled();
+    assert!(placed(t.pool_from64, 49, &t, |got| *got == t) && placed(t.pool_from, 99, &t, |got| *got == t));
+    if rayon::current_num_threads() > 1 {
+        assert!(placed(t.pool_from64, 50, &t, |got| *got == pooled && rayon::current_thread_index().is_some()));
+        assert!(placed(t.pool_from, 50, &t, |got| *got == t && rayon::current_thread_index().is_none()));
+    }
+    let tw = dyn_ntt_table64::<Q1>(1 << 10);
+    let run = |t: &Tuning| {
+        let (mut res, mut second) = (vec![0u64; 1 << 10], vec![0u64; 1 << 10]);
+        ntt_convolution64::<Q1>(&a, &b, &mut res, &tw, &mut second, t);
+        read64::<Q1>(&res)
+    };
+    let want = run(&SERIAL);
+    let (under, over) = (ON_POOL.with_pool_from64(3073), ON_POOL.with_pool_from64(3072));
+    assert!(run(&under) == want && run(&over) == want && rayon::scope(|_| run(&over)) == want);
+    // With the pool's tier never on the pool and this one always, and the other way about.
+    assert!(run(&ON_POOL.with_pool_from(usize::MAX)) == want && run(&ON_POOL.with_pool_from64(usize::MAX)) == want);
+}
+
+// A preset is the row of the greatest thread count at or under the pool's; a field has a
+// name, a range its setter keeps, and a place in what a tuning prints.
+#[test]
+fn test_presets_names_and_ranges() {
+    let rows = super::preset::PRESETS;
+    for threads in [0usize, 1, 2, 3, 4, 7, 8, 64, usize::MAX] {
+        let want = rows.iter().rev().find(|(least, _)| *least <= threads.max(1)).unwrap().1;
+        assert!(Tuning::preset(threads) == want, "the preset for {threads} threads");
+    }
+    let one = Tuning::preset(1);
+    // One thread's never uses the pool, and no row is a tuning as the code under a call has it.
+    assert!(one.pool_from() == usize::MAX && one.pool_from64() == usize::MAX && rows.iter().all(|(_, row)| !row.on_pool));
+
+    for name in Tuning::NAMES {
+        for part in field_parts(name) {
+            let had = one.named(&part).unwrap_or_else(|| panic!("{part} names no field"));
+            // A value the field holds is kept, and the others are left as they were.
+            let set = one.with_named(&part, had).unwrap();
+            assert!(set == one, "{part} set to what it held");
+            let moved = one.with_named(&part, 1 << 10).unwrap();
+            assert!(Tuning::NAMES.iter().all(|other| part.starts_with(other) || moved.named(other) == one.named(other)), "{part} moved another field");
+        }
+    }
+    assert!(one.with_named("leaf", 1).is_none() && one.with_named("pool_from.least", 1).is_none() && one.named("cut_core").is_none());
+
+    // What a setter makes of a number outside its field's range.
+    assert_eq!([one.with_leaf64(0).leaf64(), one.with_leaf64(5000).leaf64(), one.with_leaf64(usize::MAX).leaf64()], [4, 4096, 1 << (usize::BITS - 2)]);
+    assert_eq!([one.with_crt_block(0).crt_block(), one.with_crt_block(300).crt_block(), one.with_crt_block(usize::MAX).crt_block()], [64, 256, 1024]);
+    assert_eq!([one.with_leaf_log(0).leaf_log(), one.with_leaf_log(99).leaf_log()], [6, 30]);
+    assert_eq!([one.with_trip(0).trip(), one.with_top8_min(0).top8_min(), one.with_lanes64(0).lanes64()], [16, 8, 1]);
+    assert_eq!([one.with_line(0).line(), one.with_tile_ahead(1000).tile_ahead(), one.with_prefetch_ahead(usize::MAX).prefetch_ahead(), one.with_tile64(0).tile64()], [8, 64, 1 << 20, 1]);
+    assert_eq!(one.with_cut_core(Cut { least: 0, count: 0 }).cut_core(), Cut { least: 1, count: 1 });
+
+    // A tuning prints as the calls that make it.
+    assert_eq!(format!("{one:?}"), "Tuning::preset(1)");
+    let made = one.with_pool_from(7).with_cut_core(Cut { least: 99, count: 2 }).with_leaf64(64);
+    assert_eq!(format!("{made:?}"), "Tuning::preset(1).with_pool_from(7).with_cut_core(Cut { least: 99, count: 2 }).with_leaf64(64)");
+}
+
+// Where a product changes tier is the tuning's `wide`: the plan either side of it, the scratch
+// that goes with the plan, and the products themselves against schoolbook on one thread and
+// with every gate open.
+#[test]
+fn test_the_tier_boundary_is_the_tunings() {
+    let (la, lb) = (300usize, 200usize);
+    let (len, size) = (la + lb - 1, ntt_size64(la + lb - 1, lb).unwrap());
+    assert!(matches!(plan(la, lb, &SERIAL), Ok(Plan::Pool(..))));
+    assert!(matches!(plan(la, lb, &SERIAL.with_wide(len + 1)), Ok(Plan::Pool(..))));
+    assert!(matches!(plan(la, lb, &SERIAL.with_wide(len)), Ok(Plan::Wide(n)) if n == size));
+    assert_eq!(ntt_product_scratch_len(la, lb, &SERIAL.with_wide(0)), Ok(6 * size));
+    assert_eq!(ntt_product_scratch_len(la, lb, &SERIAL), Ok(ntt_sizes32(len, lb).unwrap().sizes().iter().sum()));
+
+    let mut rng = StdRng::seed_from_u64(0x71e2);
+    for (la, lb) in [(1usize, 1usize), (13, 12), (150, 91), (513, 512)] {
+        let (a, b): (Vec<u64>, Vec<u64>) = ((0..la).map(|_| rng.gen()).collect(), (0..lb).map(|_| rng.gen()).collect());
+        for other in [Some(&b[..]), None] {
+            let want = schoolbook(&a, other.unwrap_or(&a));
+            let len = la + other.map_or(la, |b| b.len()) - 1;
+            for wide in [0, len, len + 1, usize::MAX] {
+                for base in [SERIAL, SPLIT] {
+                    let t = base.with_wide(wide);
+                    assert!(product_limbs(&a, other, None, &t) == want, "{la} by {} limbs with the boundary at {wide}", len + 1 - la);
+                }
+            }
+        }
     }
 }

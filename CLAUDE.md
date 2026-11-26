@@ -8,8 +8,29 @@ crate: number-theoretic transforms mod a pool of eight primes under 2^30, in SIM
 sizes for a product, and the CRT that turns five or six residues into three limbs. It carries
 nothing of a big integer (no carries between coefficients, no thresholds, no scratch of its own).
 The README states the calling contract and has a worked example. The design is
-`docs/ntt-30bit-simd.md`. `docs/ntt-60bit.md` is the tier above it, and `docs/ntt-gpu.md` the
-plan for running either tier on a GPU; neither is built.
+`docs/ntt-30bit-simd.md`.
+
+Above the pool's reach there is a second tier in the same modules, every item of it suffixed
+`64`: three primes under 2^60 on whole 64-bit limbs, a word at a time on AArch64 and in
+vectors of 64-bit lanes on x86-64 and WebAssembly (`docs/ntt-60bit.md`, built on the CPU; see
+"The 60-bit tier" below). `docs/ntt-gpu.md` is the plan for running either tier on a
+GPU, and is not built.
+
+## What it is optimized for
+
+**Large inputs: operands of about 2^14 limbs and up** (the user's number, 2026-11-25). That is
+around where FFT methods begin to fail, so it is where this crate is the one in use. Some
+inefficiency under that is fine.
+
+- Do not add a cache, a table or a fast path whose gain is only at small sizes, and do not
+  chase a slowdown of a 16- or 64-point call. Judge and report speed from 2^14 limbs up.
+- Two such things were taken out on those grounds: a table of every product's primes (they
+  are chosen at each call, about 150 ns) and each prime's core twiddles to 2^10 points as a
+  constant (they are built when a table is). Together they were 130 KB. A 16-limb product
+  is 18% slower for it and one on lent tables 41%; from 4,096 limbs the cost is 1% or
+  less, and at 16,384 nothing that can be measured.
+- The twiddle caches are built on demand and kept for the process: 80 bytes a limb of the
+  largest operand on the pool's tier, 96 on the 60-bit tier. Nothing frees them.
 
 ## Commands
 
@@ -22,7 +43,12 @@ ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin   # the AVX2 ker
 cargo test --target x86_64-apple-darwin            # x86-64 with no AVX2: one lane at a time
 cargo bench --bench ntt                            # against the 63-bit crate this replaced
 cargo run --release --example pool_search          # how the pool was chosen (`-- crate`: ours alone)
+cargo run --release --example tune                 # a `Tuning` for this machine (`-- --all`: every field)
+cargo run --release --example tune -- --compare "split_from=8192" "" --threads 8   # two tunings, typical time
+scripts/snap.sh rows && scripts/preset-check.sh rows    # what a preset's rows must show
 cargo test --release profile_ -- --ignored --nocapture --test-threads=1   # where the time goes
+scripts/snap.sh base && scripts/ab.py base base @one    # two builds (or settings) timed in turn
+NTT_FUZZ=3000 cargo test --release test_any_tuning      # every field of a tuning at random
 
 # WebAssembly, with its SIMD kernels, under Node's WASI (drop RUSTFLAGS for the one-lane build)
 CARGO_TARGET_WASM32_WASIP1_RUNNER="node --no-warnings scripts/wasi-run.mjs" \
@@ -33,10 +59,11 @@ RUSTFLAGS="-C target-feature=+simd128" cargo test --release --target wasm32-wasi
   run takes the one-lane fallback, and `test_vector_lanes_agree_with_one` prints that the AVX2
   lanes were not checked. Rosetta is for correctness only: its timings mean nothing.
 - **AVX-512 cannot be run on this machine** (Rosetta stops at AVX2), and has not been run
-  anywhere yet. Its kernels are the same generic ones, the x86-64 build compiles and inlines
-  them, and `test_shuffle_tables` checks the tables its shuffles go by. Everything else about
-  it is first exercised when the suite runs on a CPU with AVX-512F, where `by_arch!` picks it
-  and `test_vector_lanes_agree_with_one` checks its lanes (it prints "NOT checked" elsewhere).
+  anywhere yet, in either tier. Its kernels are the same generic ones, the x86-64 build
+  compiles and inlines them, and `test_shuffle_tables` checks the tables its shuffles go by.
+  Everything else about it is first exercised when the suite runs on a CPU with AVX-512F
+  (and DQ, for the 60-bit tier's lanes), where `by_arch!` and `on_lanes64` pick it and
+  `test_vector_lanes_agree_with_one` checks its lanes (it prints "NOT checked" elsewhere).
 - The WebAssembly target needs `rustup target add wasm32-wasip1`. Bun's WASI crashes partway
   through the suite; Node's and wasmtime's run it. `usize` is 32 bits there: every size fits,
   but a shift count on a `usize` must stay under 32.
@@ -57,8 +84,8 @@ user.
 
 - **It does not build against this branch.** It is pinned to `fe508c3`, the 63-bit crate, and
   its glue in `src/utils/mul.rs` and `verify.rs` is written for that: three primes typed
-  `P1..P3` over `u64`, `Montgomery<P>` buffers, transform scratch, `CRT::scaled(n1, n2, n3)`,
-  `reduce_mont` and `mod_mul` on `u64`, `twidles_iter`. All of those changed or went here.
+  `P1..P3` over `u64`, `Montgomery<P>` buffers, transform scratch, `CRT32::scaled(n1, n2, n3)`,
+  `reduce_mont` and `mod_mul32` on `u64`, `twidles_iter`. All of those changed or went here.
   Moving BigBits over is its own piece of work.
 - It depends on this crate by `git` + `rev`, so cargo there builds its own fetched copy, never
   this checkout. To build it against this checkout, from there:
@@ -68,23 +95,34 @@ user.
   ```
 
   That override rewrites BigBits' `Cargo.lock`; it is never committed.
-- `mul.rs` there does `use bigbits_ntt::*`, and `lib.rs` here re-exports every module flat, so
-  **every `pub` item is in BigBits' namespace**. Kernel internals are `pub(crate)` for that
-  reason (`Lanes`, `Reduce`, `Lazy`, `Rounded`, `Modulus`, the `*_on` kernels). The spelling
-  `Twidles` in `NTTTwidles`, `SliceNTTTwidles` and `DynNTTTwidles` is the API, not a typo to
+- **`lib.rs` lists the public API by name**, and that list is all of it (53 names: a whole
+  product, then each tier's primes, sizes, tables, transform, convolutions and CRT, and the
+  `Tuning` every call takes with its `Cut`). The
+  modules are private, so a `pub` item inside one is the crate's own unless `lib.rs` names
+  it. Adding to the API is adding to that list, on purpose. The prime traits
+  (`NTTPrime32`, `NTTPrime64`) and the table traits (`NTTTwidles32`, `NTTTwidles64`) are
+  sealed: each is a name over a supertrait that is not exported (`Prime32`, `Prime64`,
+  `Tables32`, `Tables64`), which holds the constants, the cache and the tables' accessors.
+  The arithmetic (`Montgomery`, `Shoup`, `mod_mul32`, `mul_shoup64` and the rest) is not
+  public. `dev` and five functions are exported but hidden from the docs, for the benchmark,
+  the pool search and the timings; they are not API (`dev` carries the lazy `transform32`,
+  which the benchmark times). BigBits' `mul.rs` does
+  `use bigbits_ntt::*` and reached into much of what is now private, so it needs repair
+  when it is moved over. The spelling `Twidles` in the table names is the API, not a typo to
   fix in passing.
 - `rayon` is kept at the version BigBits uses so both run on one global pool.
 
 ## Architecture
 
 Six modules, one flow: `field` (primes, arithmetic, lanes) → `twiddles` (tables) → `transform`
-(`ntt`) → `convolution` (load, forward, pointwise product, backward) → `crt`, with `size`
-choosing the primes and each one's length.
+(`transform32`, and `ntt32` over it) → `convolution` (load, forward, pointwise product, backward) → `crt`, with `size`
+choosing the primes and each one's length. Beside them, `lib.rs` holds the `Tuning` every call
+takes and `preset` what each target has measured ("Tuning" below).
 
 **The pool and its types (`field.rs`).** The primes are one list, in `ntt_pool!`, which hands it
-to whatever macro asks: `pool_primes!` makes each a unit struct implementing `NTTPrime` (`P1` to
+to whatever macro asks: `pool_primes!` makes each a unit struct implementing `NTTPrime32` (`P1` to
 `P8`), with `NTT_POOL`, `NTT_POOL_EXP` and `with_ntt_prime`; `pool_caches!` in `twiddles.rs`
-makes each one's table cache, a static. `NTTPrime` is `P`, `IDX` and `cache()` alone; the rest
+makes each one's table cache, a static. `NTTPrime32` is `P`, `IDX` and `cache()` alone; the rest
 (`EXP`, `MAX_SIZE`, `R`, `P_INV`, `R_SQR`, `R_CUB`, and `Montgomery::G`, `G3`, `G5`, `W3`, `W5`,
 `ROOTS`) is const-evaluated, which is why `lib.rs` allows `long_running_const_eval`.
 
@@ -168,20 +206,18 @@ for 2^(k+1).
 Every root is a power of the one generator, read from `Montgomery::ROOTS` (const, a root for
 each odd part and power of two), and **there is no inverse table**: see "Direction".
 
-Building a table is a large part of a small product on lent tables, so it does as little as
-it can. `powers` goes by doubling: each stretch is the powers before it times the base to
-their number, so no power waits on the last one and a vector takes several at once. The
-second words are made from the first with no division (`factors_on`). And the core's layers
-to 2^10 points are not built at all: each prime has them as a constant (`CoreFront`, 8 KB a
-prime). A lent table whose core is within it reads the constant where it stands
-(`SliceNTTTwidles::core`; the limbs lent for the core go unused), and the cache's table
-starts as a copy of it (`fill_core`), working out only the layers past it. The table for 2^k
-is the front of the table for 2^(k+1), so the one constant serves every size.
+A table is built when it is needed and nothing is made ahead of time. `powers` goes by
+doubling: each stretch is the powers before it times the base to their number, so no power
+waits on the last one and a vector takes several at once. The second words are made from
+the first with no division (`factors_on`). The table for 2^k is the front of the table for
+2^(k+1), so the cache's core grows by working out only the layers past what it has
+(`fill_core32`). (Each prime once had its layers to 2^10 points as a constant; it went with
+the small-size machinery, "What it is optimized for".)
 
 - `SliceNTTTwidles`: built over a `&mut [u64]` the caller lends. It must be exactly the
   transform's length in limbs (the stages' tables add up to exactly that; a debug build
   asserts it). It keeps where each stage's table sits.
-- `DynNTTTwidles`: handles (`Arc`s) cloned out of the prime's cache by `dyn_ntt_table::<P>(n)`.
+- `DynNTTTwidles32`: handles (`Arc`s) cloned out of the prime's cache by `dyn_ntt_table32::<P>(n)`.
   **The cache is one for the process** (`DYN_NTT_CACHE_P1` to `P8`, an `RwLock` each), not one
   a thread: a product's primes run on whichever of the pool's threads take them. A call finds
   its tables under the read lock, or builds what is missing under the write lock, where a
@@ -189,35 +225,102 @@ is the front of the table for 2^(k+1), so the one constant serves every size.
   hold one across a transform: a thread blocked in a rayon join can run another transform
   that needs the same cache.
 
-**Transforms (`transform.rs`).** `ntt` picks by length: a factor of 5 first, then 3, then the
+**Transforms (`transform.rs`).** `transform32` picks by length: a factor of 5 first, then 3, then the
 core (`ntt_radix`, which the tables' layout follows too). Forward runs a radix stage's
 butterflies and then goes on to its contiguous blocks; backward does the blocks first.
 Everything is in place: no scratch, no shuffle, no bit reversal.
 
-There are two ways through it:
+**The crate is on one thread unless a caller says otherwise, call by call**, and `placed`
+(`lib.rs`) is where that is decided, for every public call that can split: `ntt_product`, the
+convolutions, `ntt32`, `ntt64` and the reorderings. Each hands it its work, counted in the
+points its transforms go over (a transform of n points is n, a convolution 3 n, a square 2 n,
+a product its primes' convolutions together), against its tier's floor: `pool_from` for
+the pool's tier and a product on it, `pool_from64` for the 60-bit tier's calls (each call
+hands `placed` its floor),
+whose point is three times the work. **A reordering is counted as what it costs**, in the
+points of a transform that takes as long (`reorder_work`: three eighths of its points for
+a power of two, three quarters for a mixed size), against `pool_from`: counted as its
+points it reached the pool with a quarter of the work the floor stands for, and 32,768
+words on two threads took 1.4 times their time on one. At those two numbers a reordering
+of the least work on the pool takes what the least convolution there does, on each width.
+A lower count (a quarter, five eighths) was tried first, to keep off the pool every size
+whose worse reading was no gain; it also took off 131,072 words on four threads, which
+gain 12 to 35% in three ways of calling and tie in the fourth, and by the profiles' least
+of samples read 43% slower than before. What the count leaves on the pool that loses
+there, both as before it: 262,144 words on eight threads (1.05 back to back and 1.17 to
+1.25 apart on 32-bit words) and 73,728 64-bit words on four (1.12 apart). **A new kind of
+call needs its count measured**, not assumed: time it on the pool against off it at every size (`tune --compare
+"pool_from=18446744073709551615" "pool_from=1" --work ...`, back to back and `--pause 200`).
 
-- **On one thread** (no gate passed, which `splits` decides), a transform is one kernel call.
+- **Under its floor** the call runs where it is, on the tuning as the caller
+  passed it, **under which nothing splits**. That is one comparison, all a small call pays,
+  and both floors are `usize::MAX` in every one-thread preset: such a caller's calls never
+  touch rayon.
+- **Over it**, the call is handed the tuning as work on the pool reads it (`Tuning::pooled`).
+  From one of the pool's threads (a caller's own task)
+  it runs where it is; a split there is a push on a queue, which an idle thread takes and a
+  busy pool leaves. From any other thread, where a split would hand its work to the pool and
+  wait for it (3 to 15 microseconds each time), the whole call is taken to the pool once
+  (`rayon::scope`).
+- **What the code under a public call reads is one private thing `pooled` sets**, and no
+  field: whether the call is on the pool (`Tuning::on_pool`). From it and `split_from` comes
+  whether a block of a transform splits (`Tuning::splits(n)`: from `split_from` points on
+  the pool, never off it, as in every tuning a caller holds).
+  - **Whole transforms need no number.** On the pool a product's primes always run side by
+    side, and so do a convolution's two forward transforms: the least convolution that can
+    be on the pool is a prime's of a product at the floor, some thousands of points, and
+    the gate the forward pair had when it had one sat under that at every width (320,
+    3,840 and 9,216 points). Held to `split_from` instead, a product of 8,192 limbs on
+    eight threads took 1.11 times as long.
+  - **`split_from` is for the blocks of one transform**: a radix stage's sub-transforms, the
+    core's quarters (`core_splits`, which also keeps a core of under 256 points whole, for
+    the kernels' sake).
+
+  So `transform32`, `transform64` and everything else inside are handed a tuning and split
+  by it or not, and **a test or a profile that calls one of those directly passes the
+  pooled form** (`SPLIT` in the tests), and splits from its own thread, a hand-off a split.
+- A product hands its primes' convolutions the tuning it was handed: none of them has more
+  work than all of it.
+- The crate asks rayon four things, all in `lib.rs`: `join` (every split is two-way and goes
+  through the one function, which runs in turn on a pool of one thread), `scope`, whether
+  the calling thread is a pool's, and whether the pool is one thread. A caller-supplied
+  pool (a trait with those) would replace exactly these.
+
+**Why there is one threshold and it is high.** A split near break-even is a gain when the
+pool's other threads are awake and a loss when they are asleep, and which it is depends on
+what the caller did in the last hundred microseconds ("Tuning" has the figures: a
+4,096-point convolution on two threads level back to back and 1.39 times its time on one
+thread after 200 microseconds of the caller's own work). The crate cannot know, so it does
+not guess: it stays off the pool until a call has about a hundred microseconds of work,
+where both gain, and a caller with smaller work to spread runs its own calls side by side.
+The ten gates this replaced (five for a call from outside the pool, five for work on it)
+were each settled to where a tight loop broke even.
+
+There are two ways through a transform:
+
+- **On one thread** (nothing in it splits, which `splits` decides), a transform is one kernel call.
   `ntt_serial` finds the tables once (`Tables`), chooses the lanes once, and runs every stage
   over every block (`ntt_on`). A power of two goes to `core_2` instead: the smaller function
   to enter, which is most of what a transform of a few dozen points costs.
-- **Past a gate**, `ntt_outer` runs a radix stage's butterflies and then its blocks, each a
-  transform of its own, side by side past the stage's gate (`each_block`). `core_par` is the
-  core's: a block's two widest layers in one pass cut into stretches across the pool
-  (`stretches`), then its four quarters side by side, down to `gates.par_core`. Nothing
-  smaller than `PAR_CORE_MIN` splits. Each gate's test is written once (`stage_gate`,
-  `core_splits`) and `splits` asks them all.
+- **On the pool**, `ntt_outer` runs a radix stage's butterflies and then its blocks, each a
+  transform of its own, side by side where a piece of the stage's length splits
+  (`each_block`). `core_par` is the core's: a block's two widest layers in one pass cut into
+  stretches across the pool (`stretches`), then its four quarters side by side, down to the
+  tuning's `split_from` and never under 256 points (`core_splits`).
 - **A pass that is not a transform is one function with a grain**: the loads, the pointwise
   product, a stage's own butterflies and the core's two widest layers each run through
   `stretches(len, grain, f)`, which calls `f` once over the whole pass where the grain is as
   long as the pass (`usize::MAX`) and otherwise cuts it into stretches across the pool. How
-  a pass is cut is one rule, `Cut` (a quarter of its gate, no shorter than `least`, and only
-  where that makes `count` stretches), with a constant a kind of pass: `LIGHT` (eight
-  stretches of 2^15 points: a load, a pointwise product), `STAGE` (four of 2^12) and `CORE`.
+  a pass is cut is one rule, `Cut` (stretches of `least` points, and only where that makes
+  `count` of them), with a field of the tuning a kind of pass:
+  `cut_light` (on the M1 eight stretches of 2^15 points: a load, a pointwise product),
+  `cut_stage` (four of 2^12), `cut_core`, `cut_crt` and `cut_last` (the pass a caller's
+  own transform ends in, below).
   A task for a microsecond of work costs more than it saves, and a pass halved between a
   fast core and a slow one takes longer than on the fast one alone. `load`, `load_top` and
   `pointwise` are thin fronts over a `by_arch!` kernel that takes a range (`*_stretch`).
   The first two are inlined into `forward`; `pointwise` is kept out of line so that
-  `ntt_convolution` stays small enough to inline where it is called (it is `#[inline]`;
+  `ntt_convolution32` stays small enough to inline where it is called (it is `#[inline]`;
   without that a small convolution pays one more call).
 
 The core (`core_2_on`) has three kinds of layer:
@@ -230,8 +333,9 @@ The core (`core_2_on`) has three kinds of layer:
 - **Unit** (half-size 1): its twiddle is 1, so a `fold` stands in for the multiply. This is so
   in every form, including one lane.
 
-Past 2^12 points (`LEAF_LOG`) it goes depth first: a block's two widest layers in one pass,
-then each quarter to its end.
+Past the tuning's leaf (`leaf_log`, 2^12 points on the M1) it goes depth first: a block's two
+widest layers in one pass, then each quarter to its end. The kernels take what they read of
+a tuning as arguments (`Knobs32`: the leaf, and when a radix-5 stage asks ahead).
 
 The radix-5 stage reads five streams of points and eight of twiddles, more than the M1's
 prefetcher follows, and out of cache it runs at a third of its speed in it. From legs of 2^18
@@ -254,6 +358,87 @@ negated. `convolution.rs` makes up for that on the way in: it loads limb j at sl
 n. A convolution's result is then in natural order. `NTTForward`/`NTTBackward` pick the network
 and nothing else.
 
+**What a caller is given is not what a convolution runs.** `transform32` and `transform64` are
+the lazy networks above: lazy ranges, and a backward that is the transpose, not the inverse.
+Everything inside the crate calls those. `ntt32` and `ntt64`, the public transforms, are each
+one of them and one more pass, which gives the contract a caller expects: residues under p in
+and out, and backward after forward is the input. **Never call `ntt32` or `ntt64` from a
+convolution or a product**: the pass is 5-16% of a transform, and a convolution makes up for
+the scale and the order for nothing (the negated load, the CRT's constants).
+
+- Forward, the pass brings each point under p (`reduce_stretch`; the 60-bit tier's is
+  `Reduced`, a butterfly of one leg through `pass64`). `ntt64` forward also tells
+  `transform64` its input is residues, as a loaded operand's is.
+- Backward, it turns the points about and scales them: the points j and n - j change places,
+  each times 1/n and brought under p, in one pass. `about_zero` takes the buffer apart (the
+  first point and an even count's middle one stay where they are), `each_facing` cuts the two
+  stretches that face each other across the pool, and the kernel (`mirror`; `Mirror` in the
+  60-bit tier) takes a vector from each, multiplies, and stores each where the other was with
+  its lanes turned (`reverse`). 1/n is p - (p - 1)/n, since n divides p - 1.
+- Both passes are cut by `cut_last`, a cut of their own, which in the tests'
+  tunings is a load's: from 2^18 points on the pool. **They do not share `cut_light`**,
+  though they are as light as a load. A load has the rest of a convolution after it, and
+  stretches that keep the pool's threads at work through it are worth more than their own
+  work; nothing follows this pass, and cut as finely as a load gains by on four threads it
+  made a transform at the floor 12 to 15% slower with the calls apart. Never cut at all
+  it is 5 to 45% slower from 65,536 points.
+- **The forward pass takes four vectors a turn** (`reduce_range`). A vector a turn is a
+  load, two operations, a store and a taken branch, all a core does in a cycle, and
+  where a build put that loop it took two: adding a field to `Tuning` made a caller's
+  forward transform 4 to 7% slower with not an instruction of it changed. So a loop that
+  short is unrolled, and **a one-thread figure that moves with an unrelated change is
+  first held against the code** (the functions' instructions with offsets taken out), then
+  against a program of its own built on each tree (`.prof-opt/2026-11-25-placing/small.rs`):
+  `profile_one`'s 16-point convolution reads 72 or 82 ns by where the test binary lands
+  and 70 ns in such a program either way.
+- `ntt_root32::<P>(n)` and `ntt_root64::<Q>(n)` give the root, so the sums can be named.
+- Measured on the M1, one thread, against the lazy network alone: forward 5-6% slower from
+  4,096 points (13% at 64 points on the pool, 11% in the 60-bit tier), backward 6-16% (24% at
+  64 points in the 60-bit tier), and 3-18% with every gate open.
+
+**The spectrum stays in the stages' order unless a caller asks**, and there are two ways to
+ask, both for either tier's word:
+
+- `NttSpectrum::new(&buf)[k]` reads the sum for frequency k where it lies and moves nothing
+  (`slot(k)` gives the place, for a caller who writes one). It is the block that holds k mod
+  the odd part (`RESIDUE_BLOCKS`) and, in it, k over the odd part with its bits turned: 0.9
+  to 1.0 ns a read to 2^20 points, 6 ns at 2^24 where each read misses the cache.
+- `ntt_natural_order` puts the whole spectrum in the frequencies' own order, slot k holding
+  frequency k, and `ntt_transform_order` puts it back for a backward transform; both are
+  `reorder`, in place and on the stack alone.
+
+A transform did the reordering itself for a while, and it was most of what the public
+transform cost (a fifth to two thirds of a pool transform, a tenth to a quarter of a 60-bit
+one), for an order that pointwise work between two transforms never looks at. So it is the
+caller's to ask for. Do not fold it back into `ntt32`. The view is the cheaper way to under
+a third or so of a spectrum (reading all of one through it is 1.3 to 3.4 times the
+reordering for a power of two in the cache, and 9 times at 2^24), the reordering to all of
+it.
+
+- Of n = a 2^t points, block d of 2^t holds the frequencies that are `BLOCK_RESIDUES[a][d]`
+  mod a, the one that is a q + that at the bit reversal of q. So each block is put in q's
+  order and the a blocks are then laid a frequency apart; back is the same steps the other
+  way about.
+- `bit_reverse` does a block. To 2^13 points the points change places where they lie, pair
+  by pair with no test in the loop (taken in the index's order, half the swaps mispredict:
+  +79% of a transform at 4,096 points where this is +24%). Past that the cache is the cost
+  (+184% at 2^20), so it goes by tiles (`tiles`): the points of one middle part of the index
+  are a square of runs, which changes places with the tile of the middle turned through
+  4,096 points on the stack, so that every read and write of the buffer is along a run. Past
+  8 MB it asks for the runs ahead (`ahead`, AArch64 only, as only that is measured: 13-18%
+  of a transform there). The tiles are shared across the pool.
+- `interleave` lays a mixed size's blocks a frequency apart, which is a transposition and no
+  pairing. A matrix of up to 3,840 points goes through the stack (a transform that short
+  does its bit reversal on the same trip). A longer one has its rows cut into chunks, the
+  chunks moved whole by following the cycles of their permutation, and the matrices that
+  leaves done the same way. The chunk step runs on one thread: sharing its cycles out was
+  2-12% on the pool and not worth the table of chunk counts it needed.
+- Measured on the M1, one thread, as a share of the public forward transform before it: on
+  the pool's words 24% at 4,096 points, 19% at 2^20, 23% at 2^24 and 47% at 64; on the
+  60-bit tier's 8%, 10%, 13% and 14%. A mixed size is dearer: 62% and 21% at 3 2^10 points,
+  50% and 24% at 15 2^16. With every gate open, 17-28% and 15-18% for a power of two, 67%
+  and 42% at 15 2^16.
+
 **The load and the first layer are one pass** where they can be (`forward` and `load_top` in
 `convolution.rs`): a power of two of n >= 512 points and an operand of at most n/2 + 1 limbs,
 which is every operand of a product that does not wrap but a lopsided one's long side. All
@@ -263,13 +448,15 @@ that (`core_halves`), side by side where a core of their size splits.
 
 **Ranges and scale.**
 
+The lazy networks' (a caller's `ntt32` takes and leaves [0, p), with no scale):
+
 | Where | Range | Value |
 |---|---|---|
 | loaded operand, forward in and out | [0, 2p) | the residue; the spectrum, in the stages' order |
 | pointwise product | [0, 4p) under `Rounded`, (0, 2p) under `Lazy` | a·b / 2^32 |
 | backward in and out, convolution result | [0, 4p) | coefficient · n / 2^32 |
 
-`CRT::scaled` folds each prime's n and the 2^32 into its first constant. Anything reading a
+`CRT32::scaled` folds each prime's n and the 2^32 into its first constant. Anything reading a
 convolution's result without the CRT has to undo both (see `read` in `tests.rs`).
 
 **Sizes (`size.rs`).** A size is a·2^k with a in {1, 3, 5, 9, 15}, within the powers dividing
@@ -281,13 +468,19 @@ costs more than 2^(k+4) at every k), and a small mixed size costs more than the 
 above it.
 
 - `find_ntt_size::<P>(n)`: the cheapest of P's sizes at or above n.
-- `ntt_sizes(n, terms)`: each prime at its cheapest size (the primes differ in which sizes
+- `ntt_sizes32(n, terms)`: each prime at its cheapest size (the primes differ in which sizes
   they have, so a product's primes usually run at **different lengths**), then the cheapest
   five if their product holds a coefficient of `terms` limb products. Where it does not, the
   least in all of every five that do hold it and the cheapest six: a sixth transform is often
-  more than a dearer size or two. The sizes change only where n passes a size, so the answer
-  for every product five primes hold is read from a table built once (`CHEAPEST_FIVE`).
-- `NTT_MAX_LEN` (2^23) is how far the pool's guarantee goes.
+  more than a dearer size or two. It is worked out at each call, about 150 ns.
+- `NTT_MAX_LEN` (2^23) is how far the pool's guarantee goes. Its reach ends at 9·2^21
+  coefficients, the longest size six of its primes have. Past that `ntt_sizes32` returns
+  `Err(NttTooLarge)` carrying the request, and so does `find_ntt_size::<P>`: the product is
+  the 60-bit tier's. **The two tiers stay separate
+  calls.** A name the tiers share carries `32` or `64` (`ntt32`/`ntt64`,
+  `ntt_convolution32`/`64`, `NTTPrime32`/`64`, `NTTTwidles32`/`64`, `dyn_ntt_table32`/`64`,
+  `CRT32`/`CRT64`, `ntt_sizes32`/`ntt_size64`, `ntt_root32`/`64`, `mod_mul32`/`64`); what only one tier has
+  keeps its name (`NttSizes`, `SliceNTTTwidles`, `with_ntt_prime`, `P1`..`P8`, `Q1`..`Q3`).
 
 The table is the target's: one measured on NEON, which x86-64 takes too until its own is
 measured (a third `cfg` then), and one for WebAssembly. To measure it again:
@@ -305,10 +498,10 @@ the table, and the tests, which hold for any table but for the search's two figu
 
 **The pool.** Eight primes is the minimum for this guarantee: at every length to 2^23, the five
 primes whose sizes cost the least (six where those five do not hold a balanced product's
-coefficient) each cost within a quarter of the cheapest size there is. `ntt_sizes` never
+coefficient) each cost within a quarter of the cheapest size there is. `ntt_sizes32` never
 chooses anything dearer than those together. `examples/pool_search.rs` proves the minimum by
-exhaustion and ranks the pools of eight by the work `ntt_sizes` would choose from them; the
-crate's is the cheapest (1.3% over five transforms of the least cost, on average over the
+exhaustion and ranks the pools of eight by the work `ntt_sizes32` would choose from them; the
+crate's is the cheapest (1.1% over five transforms of the least cost, on average over the
 lengths). `test_the_pool_covers_every_length` checks the guarantee and the search's count of
 six-prime lengths.
 
@@ -318,12 +511,22 @@ six-prime lengths.
 - To change the pool, edit the list in `ntt_pool!`, rerun the search (`-- crate` prints the
   crate's pool by its measures and stops), and fix the tests that name a prime's properties
   (`test_ntt_sizes`) or the search's figures (`POOL_COST_BOUND`, `POOL_SIX_PRIME_LENGTHS`,
-  which sit beside each cost table in `size.rs`).
+  which sit beside each cost table in `preset.rs`).
 - The search has the selection written a second time, to run it on any pool. It checks that
-  copy against `ntt_sizes` on the crate's pool each time it runs.
+  copy against `ntt_sizes32` on the crate's pool each time it runs.
+- **The search's first test of a pool is a least need, not the bound**: seven primes can meet
+  it and fail the bound, and any eighth then make a pool that keeps it. `fill` brings each
+  choice the search ends early up to eight primes every way. Before it those pools were
+  never tried, and `P6` (1005060097, the pool's largest prime and the one with only 2^19)
+  is from one of them.
+- **The search's measure takes each stretch of lengths at the most terms it can have**, so it
+  overstates what a larger prime gains. By it this pool is 1.1% over the least where the one
+  with 972029953 was 1.3%. On balanced products at their own terms the two are within 0.05%:
+  12% less work for operands of 2,340,328 to 2,359,296 limbs (five primes for six) and 4.8%
+  more past 2^23, from 8,388,609 to 9,437,184 coefficients, where the new prime has no size.
 
-**CRT (`crt.rs`).** `CRT` is a const table of the pool's pairwise inverses and of each odd
-part's inverse mod each prime. `scaled(&sizes)` builds a `ScaledCrt` for the chosen primes:
+**CRT (`crt.rs`).** `CRT32` is a const table of the pool's pairwise inverses and of each odd
+part's inverse mod each prime. `scaled(&sizes)` builds a `ScaledCrt32` for the chosen primes:
 Garner's digits multiplied out, so digit j is one multiply of its residue by a constant and
 one of each earlier digit (fifteen for five primes, twenty-one for six). A size's inverse
 times 2^32 is a shift and the odd part's constant, so the sizes must be real sizes.
@@ -336,8 +539,416 @@ limbs are made from the digits with 128-bit
 products on 64-bit targets (`assemble_wide`) and from 32-bit words on the others
 (`assemble_words`); the tests run both everywhere. `limbs` is one coefficient.
 
-**A product's fixed costs** are `ntt_sizes` (about 15 ns, from its table) and `CRT::scaled`
-(about 65 ns). Keep them there: a product of 16 limbs is under a microsecond.
+**A product's fixed costs** are `ntt_sizes32` (about 150 ns) and `CRT32::scaled` (about
+50 ns), paid at each call: nothing beside a product of the sizes the crate is for.
+
+## A whole product
+
+`ntt_product(a, b, lo, mid, hi, scratch, tuning)` (`convolution.rs`) is the one public call
+that is not a tier's own: it picks the tier (`plan`: the pool where `ntt_sizes32` has an
+answer and the product is under the tuning's `wide`, the 60-bit tier from there and past the
+pool's reach, `Err(NttTooLarge)` past both), runs every prime's convolution on the process's
+tables in the caller's scratch (`ntt_product_scratch_len`, which takes the tuning because
+the tier decides it: a result and a second buffer a prime, two 32-bit points a limb on the
+pool), then the CRT. The primes run in turn, or on the pool side by side (a product is a
+piece of all its convolutions' points, which splits as any piece does), where the CRT is cut
+into stretches across the pool too (`cut_crt`, `crt32_stretches`, `crt64_stretches`: it was
+a quarter of a pooled product while it ran on one thread), and all of it in the one trip to
+the pool. It leaves three limbs a
+coefficient; the carries are still the caller's. **Everything under it stays per tier**, and
+that is on purpose: below a product every buffer is a prime's word (`u32` or `u64`) and
+every call is generic over a `P` or a `Q`. `product_on` takes the plan, which is how the tests
+reach the 60-bit tier at small sizes.
+
+## The 60-bit tier
+
+`Q1`, `Q2`, `Q3` (`NTTPrime64`), all with 45·2^48 dividing p − 1 and all 1 mod 2^32. A product
+runs all three at **one size** (they share their sizes), on whole limbs as coefficients, for a
+shorter operand of up to `NTT_MAX_TERMS64` limbs (about 2^51). It shares no kernel with the
+30-bit tier. What it reuses is the size rule (`size_parts`, `stages`, `ntt_radix`), the
+tests of what splits (`Tuning::splits`, `core_splits`, `Cut`), the cache's shape and the
+tests' references.
+
+- **Arithmetic.** A product by a root is Shoup's: a root is a pair `[w, wq]`, wq =
+  floor(w 2^64 / p), and `mul_shoup64(x, [w, wq])` = x·w − hi(x·wq)·p is in [0, 2p) for *any*
+  x. Three multiplies where Montgomery's product of two unknowns is four, which is 1.28x on
+  a transform here. The roots are plain residues, not Montgomery's. A second word made at run
+  time comes from one wide multiply by `Prime64::F` = floor(2^123 / p), with no division
+  (`shoup_of64`). The pointwise product is the one product of two unknowns: Montgomery's
+  reduction without its last subtraction (`point_on`; `mont_mul_lazy64` is what the tests
+  hold it to), so `P_INV` here is the *positive* inverse of p mod 2^64. Its second operand
+  comes under 2p first (`Lanes64::settled`), and **how is the target's**, one const saying
+  which (`QUOTIENT_STEP`): on AArch64 one step on the word's quotient (`quotient_step64`:
+  its top twelve bits times floor(2^72 / p), four instructions for nine, a fifth off the
+  pointwise product), elsewhere three conditional subtracts, which a vector does in two or
+  three operations each. Every form on a target does the one. The load keeps the
+  subtracts everywhere: its loop runs them in NEON's lanes, and the step there was slower.
+- **A twiddle a block, not a butterfly.** A block of m points is a polynomial mod z^m − c. It
+  starts as the whole buffer with c = 1, and each stage splits a block by c's roots: radix 5,
+  then 3 (twist leg i by rho^i, then a length-r transform on constants), then the core's
+  halvings ((x, y) → (x + s·y, x − s·y) for s = √c). A wide layer reads one root for a whole
+  block. Backward is the transpose on the same roots, so backward after forward is n·x[−j]
+  and a convolution loads limb j at slot (n − j) mod n, as the tier below does. The
+  spectrum's order is the tier below's (`spectrum_order` in the tests).
+- **Roots of one are not multiplied by.** The whole transform's block is mod z^n − 1, so the
+  top pass of a power of two has one product in four points (`Pass4FwdUnit` and its
+  transpose), and the outermost radix stage does not twist its legs (`unit`). With an odd
+  count of layers the top *three* are one trip over the buffer from 2,048 points
+  (`top8_fwd`, `top8_bwd`, the tuning's `top8_min`): the top layer on four pairs of eighths (`Top2Fwd`, no
+  product), then the unit pass on the first half and the general pass on the second, five
+  products in eight points, a tile at a time (see "Passes"). A shorter transform keeps the
+  top layer as a pass of its own (`Pass2FwdUnit`).
+  Forward, a product is also what brings a point under 2p, so those forms need their input
+  in range: `forward64` loads a limb under 4p for a power of two and under 2p for a mixed
+  size, and `transform64` is told what its input is under (`takes`): 16 where nothing is
+  known, and what a loaded operand's would be from `ntt64`, whose input is residues.
+- **Tables.** An outer stage's twiddles are constants (`W15`, `W9`, `K5`, pairs). The core's
+  are `T[m + i]` = the root of block i of the layer with m blocks: the roots in bit-reversed
+  order, one table a prime for every power of two, the table for 2^k being the front of the
+  table for 2^(k+1). Under an outer stage each block has a c of its own, so its table is T
+  times a root of that c a layer (`fill_core64`, whose step roots are worked out once a
+  table). They are cached by kind of block (`core_kind`: 21 kinds, the 15th roots of one and
+  the 9th roots that are no 3rd roots), and `outer_freq` says which kind a block is. Two
+  words a root, so about 2n words a prime. There are no lent tables.
+- **The lazy schedule** (the doc's section 5). A word holds sixteen of a prime. Forward
+  (Cooley-Tukey) takes and leaves [0, 16p): a step adds to the bound of the points it does
+  not multiply (2p a layer, 4p a radix-3 stage, 8p a radix-5 one), and `grows` brings those
+  points back under 8p where the bound would pass 16p, which is every four layers of the
+  core. Backward (the transpose) takes [0, 4p) and keeps to it between passes (a sum of sums
+  reaches 16p in a two-layer pass and is brought back by two steps), but **leaves [0, 16p)**:
+  its last step has nothing after it to keep in range, and the CRT takes any word. Each
+  butterfly asserts its ranges in a debug build. The pointwise product takes two spectra
+  under 16p, brings one under 2p, and leaves under 3p.
+- **Lanes (`Lanes64`, `field.rs`).** The tier's vector trait: `u64` (one), `Wasm64` (two),
+  `Avx2x64` (four), `Avx512x64` (eight; F and DQ, for the one-instruction low multiply).
+  **There is no NEON form**: NEON has no 64-bit multiply, so AArch64 runs a word at a time.
+  None of the three vector sets has the high half of a 64 by 64 product; each makes it of
+  four 32 by 32 products (`mul_hi`), as a word does where a 128-bit product would be a call
+  (`mul_hi_halves`, every target without 64-bit registers). `under` is a conditional subtract
+  defined for kp to 2^63, which is what lets AVX2 and WebAssembly do it by the difference's
+  sign (neither has an unsigned 64-bit compare). `load2`, `load4` and `store4` take words
+  that lie in turn apart by twos and fours; AVX-512's go by plain tables (`PICK64`) that
+  `test_shuffle_tables` follows on any machine. `reverse` turns a vector's lanes about,
+  for `ntt64`'s backward pass. `ntt_lanes64()` is the count the machine has, and a kernel
+  runs in the widest form at or under the tuning's `lanes64` (`lanes64_within`, which
+  `on_lanes64` asks); `set_ntt_lanes_cap` caps the machine's side with the tier below's.
+- **Kernels.** A butterfly is a struct implementing `Butterfly64<N>`: `on` takes a word of
+  each of N legs or a vector of each, and is written once. `sweep_on` runs one over a pass's
+  legs: in vectors, then what a vector leaves in `Lanes64::Narrow` (AVX-512's is AVX2's),
+  then a word at a time. A `Kernel64` is a struct of arguments with a generic `run`, and
+  `on_lanes64(kernel)` runs it in the machine's widest lanes; on x86-64 that is inside a
+  `#[target_feature]` function, so **`run` and everything under it is `#[inline(always)]`
+  with no closures holding vector work**, the same rule as `by_arch!`. The kernels are
+  `Sweep` (a pass or a stage over a stretch, through `pass64`), `LeafFwd` and `LeafBwd` (a
+  block of at most the tuning's `leaf64` points, every pass), `Pointwise`, the CRT's, and `Mirror` (what
+  `ntt64` adds to a backward transform). Every form does
+  the same steps on the same values, so they agree to the bit.
+  - **A flag a loop would test a point is the butterfly's type**: `Pass4Fwd<FOLD>`,
+    `Pass2Fwd<FOLD>`. Read from a field inside the generic loop, `fold` compiled to two
+    selects a point where a scalar loop had a predicted branch, 8% of a forward transform.
+  - **A leaf's pass walks its blocks and their roots together** (`leaf_pass`): they lie in
+    order, so there is no lookup a block. Blocks of four points, a point a leg, run across
+    the lanes instead of along a leg (`quads_on`: `load4` takes the blocks apart, a vector a
+    leg, and the roots a vector a word; `Pass4::each` is the butterfly on roots that differ
+    by lane).
+- **Passes.** Two layers a pass, depth first above `leaf64` points and a pass at a time
+  across a leaf. `pass64` takes a block's legs as an array of slices (`legs64`), so
+  `each_stretch` can cut a pass into stretches across the pool with safe splits, and
+  `each_indexed` runs blocks side by side with the index their roots go by.
+  `ntt64_reduced` is the same network a layer at a time on residues under p: the reference
+  the lazy kernels are tested against, not a path a product takes.
+  - **Several passes in one trip go by tiles** (`tiles64`): the same run of 512 points of
+    every leg, which stays in the cache while each pass is swept over it (`sweep64`, the
+    butterflies there are, in loops of two to five legs). That is how three layers share
+    a trip without a butterfly of eight legs, which was tried: its loop held 27 values in 29
+    registers and took 0.58 ns a point in the cache where the tiled trip takes 0.53, and 0.86
+    over 64 MB where the tiled trip takes 0.61. **A tile asks for nothing ahead**: asking
+    for the next tile's lines at once took a third longer on one thread.
+  - **Where the first pass is cut for the pool it takes the limbs itself** (`fills64`,
+    `transform64_of`, `load_slots` in `convolution.rs`): each tile is loaded and then swept,
+    so the buffer is gone over once for the load and that pass. Only where the load would be
+    a pass cut for the pool (`pool_grain`), which is where it waits on memory: on one thread
+    it cost up to 1%, as the fused load before it did (3-7%).
+- **CRT.** `CRT64.scaled(n)`: Garner's three digits multiplied out, six Shoup products a
+  coefficient with the size and the 2^64 in each prime's first constant, the digits lazy
+  until each is brought under its prime (`digits`, in lanes), then three limbs from them a
+  word at a time (`assemble`: sums with carries).
+- **Sizes.** `ntt_size64(n, terms)` is the least size at or above n, or `Err(NttTooLarge)`
+  where there is none or `terms` passes `NTT_MAX_TERMS64`. A mixed size costs 2-9% more a
+  point than a power of two, so the least is the cheapest (by 8-30% over the next, from
+  4,096 limbs an operand) but for 15·2^k, the one close call. **It stays, unlike in the tier
+  below**: `profile_sizes64` times a product whose operands just fit a size at that size and
+  at each above it, and on the M1, 15·2^k against 2^(k+4):
+  - One thread: 17% longer at 480 limbs an operand, 5% at 30,720, then 1.5-2% at 2^19 and
+    2^21 limbs and under 1% at 2^23.
+  - Every gate open: the faster from 2^19 limbs on four and eight threads (1-5% there, 3-6%
+    from 2^21) and from 2^21 on two (2-3%). A pass is bound by memory there and it has 6%
+    fewer points (and 6% less scratch and tables).
+  - Those are even k. At an odd k it is 2.5% slower on one thread and level to 3% slower
+    on eight (2^17 and 2^19 limbs), with the same 6% less memory. Before the trip of three
+    layers it read 1% faster and 7-16% faster there, which was never 15's gain: **an odd
+    count of layers used to cost a power of two a whole pass over the buffer for one layer**
+    (a convolution 1.5-1.8 ns a point more than the even size below it and 0.5 more again
+    for the next), where 15·2^k pays its lone layer a block at a time (1.3 and 0.8, still).
+  - Under 2^16 limbs padding is the faster on one thread, but the tier below is the one to
+    run there (61 ns a limb against 110 at 65,536), so `ntt_size64` has no threshold for it.
+- **What has run where.** AArch64 (a word at a time) and WebAssembly (both forms) are run
+  and timed here. AVX2 runs under Rosetta, for correctness only. AVX-512 has never run.
+  **Nothing on x86-64 has been timed**: AVX2's four lanes take ten 32-bit multiplies for a
+  product a word does in three 64-bit ones, so whether they beat a word at a time on a given
+  CPU is to be measured there (the tuner sweeps `lanes64` over every form the CPU has,
+  `docs/tuning-x86.md`), and the x86-64 preset's `lanes64` is where to turn them off.
+
+Measured on the M1, one thread: a transform is 3.3x (4,096 points) to 9.7x (2^24) faster than
+the 63-bit crate's, a convolution 2.9x to 8.7x. It costs 0.28-0.29 ns a point a layer at
+every size from 4,096 points to 2^24: bound by its arithmetic, not by memory, which is why
+fusing the load with the top pass (the tier below's gain) made it slower here. A lone
+convolution with every gate open is 3.4-4.1x one thread from 262,144 points. Under Node on
+the same machine WebAssembly's transform takes 4.5 times native's time, and its two lanes are
+1.2-1.3x a word at a time.
+
+**On the pool a pass over a large buffer waits on memory, not on arithmetic**
+(`profile_passes64`). On eight threads every pass of a 64 MB buffer takes 0.25-0.28 ns a
+point whatever it computes, a layer with no product or a radix-5 stage with nine in five
+points: 16 bytes in 0.25 ns is 64 GB/s, the M1's bandwidth. The leaves, in the cache, gain
+4.0-4.6x from the eight (an efficiency core is 4-7x slower than the others), a two-layer
+pass 2.2x, a lone layer nothing. So a pooled transform pays for its trips over the buffer:
+two or three of its dozen passes were 30-37% of it. That is what the trip of three layers
+and the first pass's load are for (a pooled product 1.09-1.13x at an odd count of layers,
+1.03-1.05x at an even one from 2^20 points), and they are worth less or nothing on one
+thread (1.03x and 1.00).
+
+- **A block's pass and its quarters' in one trip** (`double64`: sixteen legs by tiles, the
+  passes a trip each would make, so the words are the same) is the tuning's `trip`, the
+  least block that takes it where the core splits. When it was built (transforms alone,
+  every gate open, the core's at 2^14) it was 5-11% of a pooled transform on eight threads
+  from blocks of 2^22 points, nothing on four, and 3.5-7% slower on two. **No row of the
+  M1's has it**: under the presets' gates the tuner's convolutions read it within 1% of
+  nothing on two, four and eight threads, and paired runs on eight read 4% at 2^24 points
+  from blocks of 2^22 and nothing at 2^22. It stays a field, `usize::MAX` (never) wherever
+  it has not been measured to pay.
+- Reading the tables costs nothing that can be measured (the leaves on their own roots
+  against roots that stay in the cache: 0-1% on one thread, 0-5% on the pool), so a smaller
+  table would be a memory measure and not a speed one.
+
+**The tiers cross inside the pool's reach**, and where is the tuning's `wide`: the
+coefficients from which `plan` takes the 60-bit tier. It moves with the thread count, so it
+is a row's. On the M1, by limbs of one operand, the 60-bit tier's time against the pool's:
+
+- **One thread**: 14% faster at 2^23 limbs and 2% slower at 2^22, in paired runs of two
+  processes. At 3 2^21 one paired run read it 8% faster and the tuner, with both tiers'
+  tables in one process, from 4% faster to 10% slower, so the row's boundary is 2^23.
+- **Two**: 9-12% faster at 3 2^21, level at 2^22, 6-11% slower at 3 2^20.
+- **Four**: 13% faster at 2^22 and 26% at 3 2^21, level at 3 2^20, 11% slower at 2^21.
+- **Eight**: 20-22% faster at 2^22 and 27% at 3 2^21, level at 3 2^20 (the row keeps the
+  pool there: a tie goes to half the tables), 7-15% slower at 2^21.
+
+The 60-bit tier's tables are twice the pool's, which a caller short of memory answers with
+`with_wide(usize::MAX)`. **A product of 2^23 limbs is past what this machine times
+cleanly** (8 GB): one of the tuner's readings there was 35% out, with nothing changed.
+
+## Tuning
+
+**Every number that changes speed and nothing else is a field of `Tuning`** (`lib.rs`), which
+every call takes by reference, 22 of them: whether a call uses the pool and how small a piece
+of it is split there (`pool_from`, `pool_from64`, `split_from`), where a product changes tier
+(`wide`), the two-pass trip (`trip`), how a pass is cut for the pool (`cut_*`, five), and the
+sizes the kernels
+go by (`leaf_log`, `load_top_from`, the prefetch distances, `crt_block`, `leaf64`, `tile64`,
+`top8_min`, `lanes64`, the reordering's three). The user asked for this shape on 2026-11-24,
+in place of a split between knobs a caller owns and constants the crate keeps: **nothing in
+the crate decides speed from a constant of its own**. A new speed-only number is a new
+field, not a `const`. What the crate asks rayon is not a number: whether the calling thread
+is one of a pool's, and whether the pool is one thread (`placed`).
+
+- **The caller decides whether a call uses the pool, not the crate** (the user's decision,
+  2026-11-25, in place of ten gates the crate held: five for a call from outside the pool
+  and five for work on it, a row a thread count). `Tuning::preset(1)` never touches the
+  pool; a wider preset uses it from `pool_from` of work, which is set high. Three
+  measurements are behind that, all on the M1 (`.prof-opt/2026-11-24-presets/results.md`):
+  - **Near break-even a split's worth is the pool's state, which only the caller knows.**
+    The gates were settled in a tight loop, where the pool's other threads are awake. With
+    200 microseconds of the caller's own work before each call they are asleep, and the
+    same rows read, as a call's time over its time on one thread: a 4,096-point convolution
+    on two threads 1.00 back to back and 1.39 apart, 8,192 points on four 0.94 and 1.53, a
+    product of 512 limbs on four 1.08 and 1.81; and from one of the pool's own threads
+    (BigBits' `set_threads` makes its caller one) 1,024 points on two 0.83 and 1.20, a
+    product of 128 limbs on four 1.09 and 1.75. Being a member of the pool saves the
+    hand-off and not the wake.
+  - **Under a caller's own tasks the crate's splits give nothing, and cost little.** K
+    products of 32,768 to 262,144 limbs an operand at once, each a task of the caller's, a
+    batch's time with the crate splitting over its time without: 0.29-0.36 for one, 0.50-0.64
+    for two, and 0.99-1.03 with as many as threads on four (0.91-1.01 on eight). A split
+    offered on a busy pool is a push and a pop; on a pool with idle threads it is what uses
+    them.
+  - **Only the crate can split inside one call.** A caller can run a prime's convolution a
+    task and no more: a product of 32,768 to 524,288 limbs then gains 1.5-1.65x on two
+    threads, 2.0-2.9x on four and 2.4-2.9x on eight, where the crate splitting inside gains
+    1.7-1.9x, 2.6-3.5x and 2.8-3.7x, and can never gain more than its count of primes. That
+    is why the pool's path stayed and a crate on one thread alone was not chosen.
+
+  So there is one threshold for getting onto the pool, where a call gains whether the pool
+  was awake or asleep, and everything smaller is the caller's to spread: its own calls side
+  by side, each under `preset(1)`. **Do not bring back a threshold that is right only in a
+  tight loop.**
+- **The setters are the only way in** (`with_<field>`, `with_named`), and each brings its
+  value into the field's range. That is what keeps an unchecked kernel safe under any
+  tuning, so the fields are not public and a preset is built from `Tuning::FLOOR` by the
+  setters too. A field's range is written in its doc in the `tuning!` list, which is also
+  where its getter, setter, name and place in `Debug` come from. (`Tuning::on_pool`, which
+  the code under a call reads, is no field: `pooled` sets it and no setter does.)
+- **Every tuning gives the same results**, and `test_any_tuning_gives_the_same_results`
+  holds the crate to it: each field at the ends of its range and at numbers outside it, and
+  tunings with every field at random (`NTT_FUZZ=3000` for more, in release and in debug,
+  where the kernels' assertions are on). On its first run it found a fill told to happen in
+  a pass that does not fill. Residues and limbs are what must not change; a lazy word may
+  (where a pass folds, how a top is taken). **A new field goes in that test's `ends`.**
+- **Presets** (`preset.rs`): `Tuning::preset(threads)` is the row of the greatest thread
+  count at or under `threads`. `m1` holds the M1's rows (1, 2, 4, 8 threads) from one `BASE`
+  of the fields no pool changes; aarch64 is `m1`; x86-64, WebAssembly and any other target
+  start from `m1` and name what they have measured, which shadows the M1's of that name.
+  The tests do not run on presets: `SERIAL`, `ON_POOL` and `SPLIT` in `tests.rs` are written
+  out, so a preset measured again cannot stop a test from reaching its path. The one-thread
+  row has a tier boundary, so `preset(1)` is not `BASE`; a wider row has the two floors,
+  its cuts and its own boundary.
+- **Two things a target fixes are not fields**: `NTT_COSTS` (a table, with the pool
+  search's two figures) and `QUOTIENT_STEP` (arithmetic: it changes a convolution's lazy
+  words, and a vector form would have to do the same step). Both are consts in `preset.rs`.
+- **The tuner** (`examples/tune.rs`, public API only) settles a field one of two ways, both
+  on pairs timed in turn (a size's figure is the median of the pairs' ratios), a pool's
+  width a process (the calls reach rayon's global pool).
+  - **A cut, by a sweep on the worse of two readings** (`sweep`'s `apart`): the calls back
+    to back and the calls 200 microseconds apart, over the work the cut touches from the
+    row's floor up (squares for `cut_light`, a caller's transforms each way for
+    `cut_last`), and a value under which any figure reads slower by 2.5 bands does not take
+    the field. The cuts were first swept back to back on convolutions from 65,536 points,
+    which left four threads' loads whole under that. The rule is strict on purpose and can
+    refuse a real gain on one noisy figure (the same code reads up to 7% apart in the
+    calls-apart columns), so **a row's cuts are then read against their neighbours all four
+    ways by `--compare`** before they are settled: that is where four threads' count came
+    from.
+  - **A size, by a sweep**: each of a few values against the one held, over a few
+    sizes. A value takes the field if it is faster by the tie band (2%, or twice what the
+    figures read against themselves) and wins again on twice the pairs.
+  - **`split_from` is a sweep too, over calls of 32,768 points and more**, though it reads
+    like a threshold. A large transform has blocks of every size under it, so every value
+    moves every figure. Settled a size at a time instead (a convolution of the size, its
+    transforms split once against whole), it reads what a split is worth to a call of that
+    size and not to a block of a larger one: on eight threads of which four are slow that
+    put it at 73,728 points, where 4,096 is 20% faster over the sizes (four quarters wait
+    on the slowest core, and sixty-four do not).
+  - **A threshold, a size at a time** (`threshold`: `pool_from`, `pool_from64` and `wide`): at
+    each size of a ladder, the work of that size with the field at it against the field
+    shut. With the field at a size, that size and all above it are open, so the field goes
+    where the readings from the top down to it sum to the least, under a size where opening
+    wins by the band, and above every size where any work read slower than with the field
+    shut. What it took the rows going wrong to learn, each still in the code:
+    - **A step is every kind of work the field touches at that size**: for `pool_from` a
+      convolution on the pool's tier and a product (`product_of`: the product whose primes'
+      convolutions come to that many points), for `pool_from64` the 60-bit tier's
+      convolution, and its square and a caller's transform of the same count where those
+      are sizes. Judged on the pool's convolutions alone a threshold came out four times
+      too high for the 60-bit tier's, which is why that tier now has its own.
+    - **The ladder is every size a transform has** (all five odd parts), so the size the
+      field lands on is one that was timed. On powers of two alone a gate sat an octave
+      under its least win, and 20,480 points fell in between.
+    - **The sum, not the first loss from the top.** A split's gain can turn at the top:
+      stopping at the first loss shut a gate that gained 12 to 30% under it.
+    - **`pool_from` is settled on the worse of two readings**, the calls back to back and
+      the calls with the caller's own work between them (`--pause`, 200 microseconds, a
+      spin: a sleep would also slow the caller's own core), and it stays above every size
+      at which any work's worse reading is no gain at all, since a tie after that pause is
+      a loss after a longer one. It is timed from the tuner's own thread, which is outside
+      the pool: the dearer way in.
+
+    **Do not sweep a threshold.** A sweep cannot tell two values apart that have no sampled
+    size between them, and took the lower: `scripts/preset-check.sh` read the rows it made
+    as an 8,192-point convolution at 1.8 times its time on one thread.
+
+    `wide` opens only from a product the 60-bit tier takes by 5%, not by the band: its
+    tables are twice the pool's, and the step under each row's boundary read within 3%
+    run after run.
+  - `--all --threads 1,2,4,8 --rows` prints a preset's rows. `--compare A B` times two
+    tunings over a spread of work by the same measure, which is how a finished row is read:
+    from the tuner's thread or with `--inside` from one of the pool's, back to back or with
+    `--pause`. Its spread is convolutions and products unless `--work` says more
+    (`conv,product,transform,back,square,order`: a caller's own transforms each way,
+    squares and reorderings), and `--sizes LEAST,MOST` bounds it. **Read a row on all of
+    it**: the rows passed on convolutions and products while a reordering took 1.6 times
+    its time on one thread. `.prof-opt/2026-11-25-placing/run4.sh` runs the four ways and
+    `table.py` puts runs side by side. `docs/tuning-x86.md` is the run for the i7.
+- **What the M1's rows are, and were held to.** `split_from` is 4,096 points at every
+  width (in `BASE`: over large calls it reads within a point or two of the best from 2,048
+  to 8,192 on two and four threads and is the best on eight). `pool_from` is 30,720, 49,152
+  and 98,304 points of work on two, four and eight threads: a convolution of 10,240, 16,384
+  and 32,768 points, which is 45, 73 and 156 microseconds of the pool's tier on one thread.
+  Three runs put it within a step or two of those. Each row against the pool unused, from
+  the tuner's thread back to back, the same with 200 microseconds between the calls, and
+  with that from one of the pool's threads (`tune --compare "pool_from=..." ""`,
+  `raw/compare_floor.txt`):
+  - **Nothing is slower than one thread in any of the three** (2.6% at the most, among
+    readings of the same code on both sides, which is what everything under the floor is).
+    That was convolutions and products. Read since on every kind of work a caller has
+    (`--work conv,product,square,transform,back,order`, 207 figures a width, the fourth way
+    too, a pool thread back to back: `raw/end_rows_table.txt` and `raw/o1b_after_*.txt` in
+    `.prof-opt/2026-11-25-placing/`), what loses to one thread is two reorderings, both as
+    they were before that pass: 262,144 words on eight threads (1.05 back to back, 1.17 to
+    1.25 apart on 32-bit words) and 73,728 64-bit words on four with the calls apart
+    (1.12). One count on one floor does not take the first off the pool without taking
+    131,072 words on four threads with it, which gain there.
+  - **From the floor up everything gains in all three.** At the floor a convolution takes
+    0.75 of its time on one thread on two and four threads and 0.78 on eight back to back,
+    and 0.88, 0.95 and 0.90 with the calls apart (the 60-bit tier's at its own floor 0.77,
+    0.81 and 0.92, and 0.99, 0.94 and 0.96 apart). From 262,144 points a convolution gains 1.8-1.9x on
+    two threads, 3.2-3.5x on four and 3.2-3.8x on eight; a product of 32,768 limbs an
+    operand 1.9x, 3.3x and 3.3x, and one of 8,192 limbs 1.9x, 2.6x and 2.5x.
+  - **Against the ten gates these replaced**, each build under its own rows through the
+    profiles (`raw/gates10_vs_final.txt`), from 65,536 points and 2,048 limbs up: level on
+    two threads (within 2%) and on four (within 4%), and on eight level or ahead (a
+    convolution of 65,536 points and a product of 8,192 limbs 1.25x faster, the 60-bit
+    tier's convolution of 262,144 points 4% slower). **What was given up is what the gates
+    gained in a tight loop under the floor**: 1.2 to 1.5 times on convolutions from about
+    6,144 points to the floor on two and four threads and from 20,480 on eight, and
+    products from 512 limbs an operand to about 1,000. Those are a caller's to have by
+    running its own calls side by side.
+  - **The 60-bit tier's floor is its own** (`pool_from64`: 13,824, 27,648 and 73,728 points
+    of work on two, four and eight threads, the same in two runs of the ladder; its
+    convolution of 4,608, 9,216 and 24,576 points). While it shared `pool_from`, at three
+    times the work a point, its calls between the two stayed on one thread; there its
+    convolutions now take 0.56 to 0.99 of that, its squares 0.58 to 1.00 and a caller's
+    transforms 0.50 to 0.92, over the four ways of calling. **No one weight for a 60-bit
+    point does for every width**: a third of the pool's floor is right on two threads and
+    too low on eight (a convolution of 16,384 points 1.13 with the calls apart), where a
+    slow core holds a leaf of 4,096 points.
+  - **The cuts** (`.prof-opt/2026-11-25-placing/results.md`): swept on the worse reading,
+    two threads kept every one, and the light cut moved on four and eight, where a load
+    and a pointwise product had been whole under 65,536 points. Four threads' went from
+    eight stretches of 8,192 points to four of 4,096 (cut from 16,384 points): 2 to 23% on
+    convolutions of 16,384 to 49,152 points and squares of 24,576 to 49,152 on both tiers,
+    in both runs of 137 figures. Eight threads' went from eight stretches to four of the
+    same 8,192 (cut from 32,768 points): 1 to 19% on nine figures from 32,768 to 49,152
+    points in both runs of 197, and the one figure a row lost to one thread on, a square
+    at its floor with the calls apart (1.09), is a tie there now (1.03) and 0.86 to 0.96
+    the other three ways. Nothing is slower past the noise under either.
+  - **Eight threads against four, and the caller's place.** Rows 4 and 8 differ in their
+    floors alone, and on that one tuning the eight-thread pool is the slower from its
+    floor to about half a million points: a 65,536-point convolution 0.52 of its time on
+    one thread against 0.33, 131,072 points 0.37 against 0.30, a million 0.30 against
+    0.31. Four of the eight are slow, a piece one of them takes holds up what waits on
+    it, and no cut closes it (every cut finer read 0.86 to 1.05 of the row). And a call
+    from outside the pool pays 5 to 37 microseconds over the same call from one of its
+    threads, each time. Both are the caller's to choose and are said in `Tuning::preset`'s
+    doc and the README; neither is a field.
+- **What turning a constant into a field can cost**, each measured when the fields were
+  made (`scripts/ab.py base tuning @one`):
+  - A field read in a kernel is an argument of the kernel (`Knobs32`; the 60-bit tier
+    carries `&Tuning` where it carried the core's gate), read once a pass. That cost
+    nothing measurable but a nanosecond on a 64-point convolution.
+  - **The pool's CRT keeps its block a constant of the kernel**, a function a size
+    (`crt_any::<B>`, `B64` to `B1024`, which is why `crt_block` is one of five powers of
+    two). The digits lie a block apart: that stride as a variable took a register a digit
+    (11% of the CRT), the digits spread to the largest block cost 4-9%, and all five sizes'
+    kernels inlined into one function cost 9%.
 
 ## Unchecked code
 
@@ -345,7 +956,8 @@ The kernels work on raw pointers with no bounds checks, and their preconditions 
 length, tables that reach it, ranges a whole number of vectors) are `debug_assert!`s only, as
 are the lazy forms' value ranges. Break one and a debug build panics where a release build
 reads or writes out of bounds, or silently wraps a lane. Judge a change to them in a debug
-build first, then run the release and AVX2 configurations above.
+build first, then run the release and AVX2 configurations above. A tuning cannot break
+one: its setters keep every field in the range the kernels take ("Tuning").
 
 ## Profiles
 
@@ -353,7 +965,12 @@ build first, then run the release and AVX2 configurations above.
 phases by size), `profile_layers` (each kind of layer and stage, a butterfly), `profile_memory`
 (the core by size, in and out of the cache), `profile_tables`, `profile_crt`, `profile_small`,
 `profile_threads`, `profile_sweep` (whole products by operand length), `profile_cache` (cold
-tables on the pool) and `profile_costs` (the table `NTT_COSTS` is made from). All are
+tables on the pool), `profile_costs` (the table `NTT_COSTS` is made from) and
+`profile_sizes64` (the 60-bit tier's products at each size of an octave and at the sizes
+above it; `NTT_FROM`, `NTT_TO` and `NTT_OCTAVE=15,16` choose what, and its top octave at
+`NTT_TO=20` takes 3 GB) and `profile_passes64` (each kind of the 60-bit tier's passes, its
+leaves, load and pointwise product, by buffer length, on one thread and across the pool,
+through two test-only probes in `transform.rs`). All are
 `#[ignore]`d, print tables, and time each vector width the machine has and one lane. They
 reach the kernels through `by_arch!` probes, so they are right on x86-64 too. A figure is the
 least of many samples.
@@ -368,36 +985,127 @@ least of many samples.
 **To compare two versions of the code**, one run of each is not enough on a machine that is
 doing anything else. `profile_one` prints one figure and nothing else: `NTT_ONE` names it
 (`forward`, `backward`, `convolution`, `gated`, `slice_forward`, `build`, `static_convolution`,
-`crt5`, `crt6`, `product`, `static_product`, `setup`, `five_wide`, `cold_five_wide`) and
-`NTT_N` is its size. (`product` leaves out what a product does before its first transform;
-`setup` is that alone.) Build each version's test binary in a tree and target directory of its own (a shared
-target directory hands back the other version's binary), run the two in turn several times,
-and take the median of the paired ratios.
+`crt5`, `crt6`, `product`, `static_product`, `setup`, `five_wide`, `cold_five_wide`,
+`pool_product`, `pool_product_gated`; for the 60-bit tier `forward64`, `backward64`,
+`reduced64`, `convolution64`, `gated64`, `product64`, `crt64`, `tables64`, `wide_product`,
+`wide_product_gated`; for the transforms as a caller has them `ntt_forward`, `ntt_backward`,
+`ntt_forward64`, `ntt_backward64`, a spectrum's reordering `order`, `order_back`, `order64`,
+`order_back64`, and every frequency of one read where it lies `spectrum`; and for the 63-bit
+crate `old_forward`, `old_convolution`)
+and `NTT_N` is its size. `forward` and `backward` (and their `64`s) are the lazy networks;
+`NTT_GATED=1` opens every gate for those and for a caller's. `NTT_LANES_CAP` caps the lanes (1: a lane at a time), which is how two forms are
+compared in one build. (`product` leaves out what a product does before its first transform;
+`setup` is that alone.) `pool_product` is `ntt_product` kept on the pool's tier and
+`ntt_product` the same on whichever tier the tuning sends it to (each with `_gated`).
+
+**The profiles run under two tunings**: this target's one-thread preset, and for the pool
+the same with every call on the pool and its pieces split from 2^14 points ("every gate
+open" in the older figures here), or with `NTT_GATES=preset` the preset of the pool's width.
+The kinds that call a public function (`gated`, `gated64`, the products, `ntt_forward`) are
+placed as a caller's call is; the lazy networks' (`forward`, `backward` and their `64`s) are
+called directly from the test thread, so with `NTT_GATED=1` each of their splits is a
+hand-off, and under `NTT_GATES=preset` they are on one thread, since nothing has put them on
+the pool. `NTT_TUNE="leaf64=1024,cut_core.least=8192"` then sets any fields by name, which
+is how one field's values are compared in one build. **A profile's calls are back to back**,
+so the pool is awake for them: what a tuning does for a caller with its own work between
+calls is the tuner's `--compare ... --pause 200`.
+
+**A profile's figure and the tuner's are two measures, and where a call is placed they can
+disagree.** A profile's is the least of many samples, the pool at its best; `tune
+--compare`'s is a sample's mean, what a caller typically pays. On eight threads one call's
+least time and its typical time are far apart (a 65,536-point convolution: least 111
+microseconds, median 177), and a reordering of 131,072 64-bit words read 15% faster on the
+pool by the first and level to 60% slower by the second. So a change to where calls are
+placed is read by both: `--compare` all four ways for what it does, and the build before
+against the build after through the profiles under each preset (`scripts/ab.py A B <kind>
+<sizes> --threads N` with `NTT_GATES=preset` and `NTT_GATED=1` on both sides;
+`.prof-opt/2026-11-25-placing/start_vs_end.sh`) for what got slower than it was. The first
+count tried for a reordering passed the first and failed the second by 43%.
+
+`scripts/snap.sh <name>` saves the tree as a build of its own (its own target directory: a
+shared one hands back another build's binary) and `scripts/ab.py A B <kind> <sizes>` runs two
+of them, or one under two environments (`--a-env`, `--b-env`), in turn and prints the median
+of the paired ratios with its quartiles. `@one` and `@pool` are the matrices. One run of each
+is not a comparison, and on the pool it is not one at all: 2 to 8% a run on the M1, about 2%
+in a paired median, and a machine with no fan runs 10 to 25% slower once it is warm, which
+pairing takes out of the ratios and not out of the times.
 
 ## Tests
 
 `src/tests.rs` checks against ground truth (the sums the transforms stand for, the cyclic sum,
 schoolbook products, a 192-bit CRT reference) and against the one-lane form.
 
+- **The tests run under tunings of their own**, written out in `tests.rs` and no preset:
+  `SERIAL` (the pool never used), `ON_POOL` (what a caller passes to have every call on the
+  pool and every piece split) and `SPLIT`, which is `ON_POOL` as the code under a public call
+  is handed it (`Tuning::pooled`), for the tests that call that code directly. A test that
+  asserts it reaches a path (`SPLIT.cut_stage.grain`, `pool_grain`, `fills64`) must still
+  reach it when a preset is measured again. `test_any_tuning_gives_the_same_results`,
+  `test_presets_names_and_ranges` and `test_the_tier_boundary_is_the_tunings` are the
+  tuning's own ("Tuning").
+- **Where a call runs is tested as what it is** (`test_a_call_is_placed_by_its_work`): the
+  thread and the tuning `placed` hands a call under its `pool_from` and over it, from
+  outside the pool and from one of the pool's threads, `Tuning::pooled`, and each tier's
+  calls going by their own floor (`pool_from64`). **`ON_POOL` has both floors
+  at nothing**: a floor added for some kind of call must be opened there, or that kind's
+  tests stop reaching the pool without failing. A test thread
+  is outside the pool, so a test that calls a public function under `ON_POOL` or `SPLIT`
+  goes to the pool, and one that calls `transform64` and its like directly under `SPLIT`
+  splits from its own thread. The any-tuning test runs half its random tunings from inside
+  a `rayon::scope`. Under WebAssembly rayon makes the calling thread its one worker, so
+  there every call is "on the pool" and every join runs in turn.
+
 - A reference with a mostly-zero result cannot see a butterfly that was skipped, because its
   points were zero going in. `dense_convolution_matches` exists for that: keep new
   ground-truth tests dense.
 - The differential test cannot see a mistake every form shares. The depth-first schedule is one
   such place, and only `test_large_convolutions_match_the_cyclic_sum` covers it.
-- **A pass cut into stretches on the pool is only tested past its threshold.** With every gate
-  open (`SPLIT`) a stage's butterflies split from legs of 2^14 points and the loads and the
+- **A pass cut into stretches on the pool is only tested past its threshold.** With everything
+  split (`SPLIT`) a stage's butterflies split from legs of 2^14 points and the loads and the
   pointwise product from 2^18; under that the pass runs whole and a test shows nothing of the
   stretches. That test's sizes are chosen to reach each one, and it asserts that they do
-  (`STAGE.grain`, `pool_grain`), so a threshold that moves (`LIGHT`, `STAGE`) fails there
+  (`SPLIT.cut_stage.grain`, `pool_grain`), so a threshold that moves (`cut_light`, `cut_stage`) fails there
   instead of leaving the stretches unrun. `kernels_agree` also runs each of those passes
   whole and cut at a small grain, on every prime. After changing either, break a stretch on
   purpose and see a test fail.
-- `tables_hold_powers` runs to 2^12 points so that it reaches the core's layers past the
-  constant front (`CORE_FRONT`). Move one and move the other.
 - The size and pool tests are properties, not lists: a prime's size is the cheapest it has,
-  `ntt_sizes` costs the least of every five and six that hold the coefficient (by brute
+  `ntt_sizes32` costs the least of every five and six that hold the coefficient (by brute
   force), and the pool keeps its guarantee. They hold for any cost table, so a new table
   needs only the two figures the search prints. What `candidates` relies on of a table is
   checked when it is compiled.
 - BigBits' structured-operand tests do not run against this branch, so this file carries the
   whole weight.
+- **A caller's transforms** (`ntt32`, `ntt64`) are held to the sums themselves
+  (`caller_transforms_match`, and the same in `transforms64_match`): forward against the sum
+  at each frequency on the root `ntt_root32` gives, in the stages' order and in the
+  frequencies' own after `ntt_natural_order`; backward after forward against the input; and
+  backward of any spectrum, brought back by `ntt_transform_order`, against the inverse's
+  sum. Their passes are also held to the lazy networks' residues a lane at a time
+  (`kernels_agree`, `kernels64_leave`), which is what reaches a vector form's remainders.
+  `test_points_go_to_their_frequencies` holds `reorder` alone to `spectrum_order`, both
+  ways, and `NttSpectrum`'s places with it, at sizes chosen to reach each way through it (the comment there names them: move a
+  threshold and move a size). On the pool the passes are cut from 2^18 points only, which
+  `test_split_caller_transforms_match` reaches and asserts.
+- **The 60-bit tier's tests** follow the same lines (`test_*64*`): the primes and the
+  multiply at the ends of their ranges, both transforms against the sums they stand for, the
+  lazy kernels against `ntt64_reduced` from values at the top of each range, convolutions
+  against the cyclic sum, the CRT against the 192-bit reference, and whole products against
+  schoolbook **and against the 30-bit tier**, which shares no kernel with it. Its pool splits
+  are reached from legs of 2^14 points; the sizes that reach them assert it. The trip of
+  three layers is in stretches from 2^17 points and past one tile from 2^13 (both are in
+  `test_split_transforms64_match` and the products' test). **The first pass that loads is
+  only reached from 2^18 points with every gate open**, so
+  `test_convolutions64_match_the_cyclic_sum` has one size for each kind of first pass (2^18,
+  2^19, 3·2^17, 5·2^16), asserts that each fills (`fills64`), gives it operands that end in
+  each half of the transform, and hands it buffers full of what a load must overwrite.
+- **The 60-bit tier's lanes.** `lanes64_agree_with` holds every operation of a `Lanes64` form
+  to a word's (and the two products the kernels are made of to their scalar forms), for each
+  form the machine can run. The kernels have no one-lane entry of their own, so
+  `test_kernels_agree_with_one_lane` takes what they leave under a tuning of one lane
+  (`with_lanes64(1)`; `kernels64_leave`: transforms, a convolution, a square, at every size to
+  300 points and past a leaf) and holds every vector form to the same words. (For the tier
+  below it still moves the process's cap, `set_ntt_lanes_cap`.) Under Rosetta with `ROSETTA_ADVERTISE_AVX=1` and under
+  WebAssembly with `simd128`, every other 60-bit test runs the vector kernels too. What a
+  vector leaves of a pass (the narrower lanes) is only reached at sizes whose legs are not a
+  whole number of vectors, which the sizes to 300 points are for. The third step of that
+  (a word at a time after AVX2's lanes after AVX-512's) runs only on AVX-512.

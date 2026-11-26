@@ -1,18 +1,16 @@
-//! Number-theoretic transforms mod a pool of primes under 2^30, at 1, 3, 5, 9 or 15 times a
-//! power of two points: radix-2, -3 and -5 butterflies on Shoup's multiply (a rounded form of
-//! it on AArch64) and Harvey's lazy forms, in lanes of a vector where the target has them,
-//! twiddle tables kept for the process, one prime's cyclic convolution, and the CRT that turns
-//! a coefficient's five or six residues into its three limbs.
+//! Number-theoretic transforms mod a pool of eight primes under 2^30 (in SIMD lanes) and three
+//! under 2^60, at 1, 3, 5, 9 or 15 times a power of two points: transforms, one prime's cyclic
+//! convolution, the CRT to three limbs a coefficient, and a whole product.
 //!
-//! Nothing here reads a tuning knob or takes scratch of its own: a caller passes the pool gates
-//! ([`Gates`]) and the buffers.
+//! The caller passes every buffer and a [`Tuning`]; the twiddle tables are cached for the process.
 
-// The primes' constants (a generator, its powers) are worked out at compile time.
+// The primes' constants are worked out at compile time.
 #![allow(long_running_const_eval)]
 
 mod convolution;
 mod crt;
 mod field;
+mod preset;
 mod size;
 mod transform;
 mod twiddles;
@@ -22,40 +20,363 @@ mod profile;
 #[cfg(test)]
 mod tests;
 
-pub use convolution::*;
-pub use crt::*;
-pub use field::*;
-pub use size::*;
-pub use transform::*;
-pub use twiddles::*;
+// The public API, by name. `...32` is the pool of 30-bit primes, `...64` the 60-bit ones.
+pub use convolution::{
+    ntt_convolution32, ntt_convolution64, ntt_product, ntt_product_scratch_len, ntt_sqr_convolution32,
+    ntt_sqr_convolution64,
+};
+pub use crt::{ScaledCrt32, ScaledCrt64, CRT32, CRT64};
+pub use field::{
+    ntt_lanes, with_ntt_prime, NTTPrime32, NTTPrime64, NTTPrimeFn, NTT_POOL, NTT_PRIMES64, P1, P2, P3, P4, P5,
+    P6, P7, P8, Q1, Q2, Q3,
+};
+pub use size::{find_ntt_size, ntt_size64, ntt_sizes32, NttSizes, NttTooLarge, NTT_MAX_PRIMES};
+pub use transform::{ntt32, ntt64, ntt_natural_order, ntt_transform_order, NttSpectrum};
+pub use twiddles::{
+    dyn_ntt_table32, dyn_ntt_table64, ntt_root32, ntt_root64, DynNTTTwidles32, DynNTTTwidles64, NTTBackward, NTTDir,
+    NTTForward, NTTTwidles32, NTTTwidles64, SliceNTTTwidles,
+};
 
-/// The lengths past which a transform splits its work on rayon's pool. A transform is in place
-/// and takes no scratch, so the gates decide nothing else.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Gates {
-    /// Points past which a convolution runs its two forward transforms side by side.
-    pub par: usize,
-    /// Points past which a radix-3 step runs its three sub-transforms side by side.
-    pub par_radix3: usize,
-    /// Points past which a radix-5 step runs its five.
-    pub par_radix5: usize,
-    /// Points past which the power-of-two core runs its four quarters side by side, and a pass
-    /// over all of it is split into stretches across the pool.
-    pub par_core: usize,
+// Not API: for the crate's benchmark, examples and timings.
+#[doc(hidden)]
+pub use field::{ntt_lanes64, set_ntt_lanes_cap};
+#[doc(hidden)]
+pub use size::ntt_cost;
+#[doc(hidden)]
+pub use transform::{ntt64_reduced, ntt_one_lane};
+#[doc(hidden)]
+pub mod dev {
+    pub use crate::field::{exp_cnt, mod_mul32, mod_pow32, odd_part_fits, NTT_ODD_PARTS};
+    pub use crate::size::NTT_MAX_LEN;
+    pub use crate::transform::transform32;
 }
 
-impl Gates {
-    /// No split at any size.
-    pub const SERIAL: Self = Gates {
-        par: usize::MAX,
-        par_radix3: usize::MAX,
-        par_radix5: usize::MAX,
-        par_core: usize::MAX,
+/// How a pass is cut into stretches across rayon's pool: stretches of `least` points, and only
+/// where that makes `count` of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cut {
+    /// The fewest points a stretch has.
+    pub least: usize,
+    /// The fewest stretches a pass is cut into.
+    pub count: usize,
+}
+
+// Bringing a value into a field's range.
+const fn within(v: usize, least: usize, most: usize) -> usize {
+    if v < least {
+        least
+    } else if v > most {
+        most
+    } else {
+        v
+    }
+}
+
+const fn cut(c: Cut) -> Cut {
+    Cut { least: within(c.least, 1, usize::MAX), count: within(c.count, 1, usize::MAX) }
+}
+
+// A field's value by the rest of its name: nothing, or a cut's `.least` and `.count`.
+trait Knob: Sized {
+    fn part(&self, part: &str) -> Option<usize>;
+    fn with_part(self, part: &str, value: usize) -> Option<Self>;
+    fn source(&self) -> String;
+}
+
+impl Knob for usize {
+    fn part(&self, part: &str) -> Option<usize> {
+        part.is_empty().then_some(*self)
+    }
+    fn with_part(self, part: &str, value: usize) -> Option<Self> {
+        part.is_empty().then_some(value)
+    }
+    fn source(&self) -> String {
+        if *self == usize::MAX {
+            "usize::MAX".to_string()
+        } else {
+            self.to_string()
+        }
+    }
+}
+
+impl Knob for u32 {
+    fn part(&self, part: &str) -> Option<usize> {
+        part.is_empty().then_some(*self as usize)
+    }
+    fn with_part(self, part: &str, value: usize) -> Option<Self> {
+        part.is_empty().then_some(value.min(u32::MAX as usize) as u32)
+    }
+    fn source(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl Knob for Cut {
+    fn part(&self, part: &str) -> Option<usize> {
+        match part {
+            ".least" => Some(self.least),
+            ".count" => Some(self.count),
+            _ => None,
+        }
+    }
+    fn with_part(self, part: &str, value: usize) -> Option<Self> {
+        match part {
+            ".least" => Some(Cut { least: value, ..self }),
+            ".count" => Some(Cut { count: value, ..self }),
+            _ => None,
+        }
+    }
+    fn source(&self) -> String {
+        format!("Cut {{ least: {}, count: {} }}", self.least.source(), self.count.source())
+    }
+}
+
+// Each field with its doc, its setter and what brings a value into its range.
+macro_rules! tuning {
+    ($( $(#[$doc:meta])* $field:ident, $with:ident: $ty:ty = |$v:ident| $fix:expr; )*) => {
+        /// Every number that changes how fast the crate runs and nothing else. A caller passes one
+        /// to each call.
+        ///
+        /// [`Tuning::preset`] gives this target's measured values for a thread count. Each field's
+        /// setter (`with_...`) brings its value into range, so every `Tuning` gives the same
+        /// results; the setters are the only way to change one.
+        ///
+        /// ```
+        /// use bigbits_ntt::Tuning;
+        /// // The preset for a pool of eight threads, its 30-bit tier kept off the pool under
+        /// // more work.
+        /// let tuning = Tuning::preset(8).with_pool_from(1 << 18);
+        /// assert_eq!(tuning.pool_from(), 1 << 18);
+        /// // One thread's preset never touches the pool.
+        /// assert_eq!(Tuning::preset(1).pool_from(), usize::MAX);
+        /// ```
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub struct Tuning {
+            $(pub(crate) $field: $ty,)*
+            // Set by `pooled`, never by a caller: whether the call is on the pool.
+            pub(crate) on_pool: bool,
+        }
+
+        impl Tuning {
+            $(
+                $(#[$doc])*
+                #[inline]
+                pub const fn $field(&self) -> $ty {
+                    self.$field
+                }
+
+                #[doc = concat!("This tuning with [`", stringify!($field), "`](Self::", stringify!($field), ") set, brought into its range.")]
+                #[inline]
+                #[must_use]
+                pub const fn $with(mut self, $v: $ty) -> Self {
+                    self.$field = $fix;
+                    self
+                }
+            )*
+        }
+
+        impl Tuning {
+            /// The fields' names for [`with_named`](Self::with_named); a cut's are `<field>.least`
+            /// and `<field>.count`.
+            pub const NAMES: &'static [&'static str] = &[$(stringify!($field),)*];
+
+            /// This tuning with the named field set through its setter; `None` for no such name.
+            #[must_use]
+            pub fn with_named(self, name: &str, value: usize) -> Option<Self> {
+                $(
+                    if let Some(part) = name.strip_prefix(stringify!($field)) {
+                        if part.is_empty() || part.starts_with('.') {
+                            return Some(self.$with(Knob::with_part(self.$field, part, value)?));
+                        }
+                    }
+                )*
+                None
+            }
+
+            /// The named field's value; `None` for no such name.
+            pub fn named(&self, name: &str) -> Option<usize> {
+                $(
+                    if let Some(part) = name.strip_prefix(stringify!($field)) {
+                        if part.is_empty() || part.starts_with('.') {
+                            return Knob::part(&self.$field, part);
+                        }
+                    }
+                )*
+                None
+            }
+        }
+
+        /// As the calls that make it from the one-thread preset.
+        impl std::fmt::Debug for Tuning {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let base = Tuning::preset(1);
+                write!(f, "Tuning::preset(1)")?;
+                $(
+                    if self.$field != base.$field {
+                        write!(f, ".{}({})", stringify!($with), Knob::source(&self.$field))?;
+                    }
+                )*
+                Ok(())
+            }
+        }
     };
 }
 
-// a and b side by side on rayon's pool. On a pool of one thread they run in turn where they are:
-// rayon would hand a join started outside that pool to its lone worker and wait for it.
+tuning! {
+    /// The work from which a call of the 30-bit tier (or a reordering) runs on rayon's pool, in the
+    /// points its transforms go over: a transform n, a convolution 3 n, a square 2 n, a product its
+    /// primes' convolutions together, a reordering 3 n / 8 for a power of two and 3 n / 4
+    /// otherwise. `usize::MAX`: never, as in every one-thread preset.
+    ///
+    /// Under it a call never touches the pool. Over it, a call from outside the pool is taken there
+    /// whole; from one of the pool's threads it runs where it is.
+    pool_from, with_pool_from: usize = |v| v;
+    /// [`pool_from`](Self::pool_from) for the 60-bit tier's calls, in its points (each about three
+    /// times the work).
+    pool_from64, with_pool_from64: usize = |v| v;
+    /// On the pool, the points from which a block of one transform splits into pieces run side by
+    /// side (never a core under 256 points). `usize::MAX`: no transform splits. Whole transforms
+    /// always run side by side there.
+    split_from, with_split_from: usize = |v| v;
+    /// Coefficients from which `ntt_product` takes the 60-bit tier where the 30-bit one also
+    /// reaches. `usize::MAX`: only past its reach.
+    wide, with_wide: usize = |v| v;
+    /// The least block of the 60-bit core whose two-layer pass and its quarters' passes share one
+    /// trip where the core splits. `usize::MAX`: never. At least 16.
+    trip, with_trip: usize = |v| within(v, 16, usize::MAX);
+    /// How a load or a pointwise product is cut for the pool.
+    cut_light, with_cut_light: Cut = |v| cut(v);
+    /// How a radix stage's butterflies are cut for the pool.
+    cut_stage, with_cut_stage: Cut = |v| cut(v);
+    /// How a pass of the core is cut for the pool, wherever the core splits.
+    cut_core, with_cut_core: Cut = |v| cut(v);
+    /// How a product's CRT is cut for the pool.
+    cut_crt, with_cut_crt: Cut = |v| cut(v);
+    /// How the last pass of `ntt32` and `ntt64` is cut for the pool (nothing follows it in the
+    /// call).
+    cut_last, with_cut_last: Cut = |v| cut(v);
+    /// The 30-bit tier's leaf, as a power of two of points: the largest core done layer by layer. 6
+    /// to 30.
+    leaf_log, with_leaf_log: u32 = |v| within(v as usize, 6, 30) as u32;
+    /// Points from which a 30-bit convolution loads an operand and runs its widest layer in one
+    /// pass.
+    load_top_from, with_load_top_from: usize = |v| within(v, 2, usize::MAX);
+    /// The legs, in points, from which the 30-bit radix-5 stage asks for its streams ahead.
+    prefetch_from, with_prefetch_from: usize = |v| v;
+    /// How many points ahead it asks. At most 2^20.
+    prefetch_ahead, with_prefetch_ahead: usize = |v| within(v, 0, 1 << 20);
+    /// The coefficients the 30-bit CRT works on at a time: a power of two from 64 to 1,024.
+    crt_block, with_crt_block: usize = |v| 1 << (usize::BITS - 1 - within(v, 64, 1024).leading_zeros());
+    /// The runs ahead that a spectrum's reordering asks for. At most 64.
+    tile_ahead, with_tile_ahead: usize = |v| within(v, 0, 64);
+    /// The bytes of a buffer from which a reordering asks ahead at all.
+    tile_ask_from, with_tile_ask_from: usize = |v| v;
+    /// The bytes of a cache line, which is how far apart it asks. 8 to 4,096.
+    line, with_line: usize = |v| within(v, 8, 1 << 12);
+    /// The 60-bit tier's leaf, in points: the largest block done a pass at a time. A power of four,
+    /// at least 4.
+    leaf64, with_leaf64: usize = |v| 1 << ((usize::BITS - 1 - within(v, 4, usize::MAX).leading_zeros()) & !1);
+    /// The points of each leg in a tile where the 60-bit tier makes several passes in one trip. At
+    /// least 1.
+    tile64, with_tile64: usize = |v| within(v, 1, usize::MAX);
+    /// Points from which a 60-bit power-of-two transform with an odd count of layers runs its top
+    /// three in one trip. At least 8.
+    top8_min, with_top8_min: usize = |v| within(v, 8, usize::MAX);
+    /// The most 64-bit lanes the 60-bit kernels take of those the machine has (`ntt_lanes64`). At
+    /// least 1.
+    lanes64, with_lanes64: usize = |v| within(v, 1, usize::MAX);
+}
+
+impl Tuning {
+    /// This target's measured values for a pool of `threads` threads: the row of the greatest
+    /// thread count at or under it (so far an Apple M1's, which other targets take until measured).
+    ///
+    /// `preset(1)` never touches the pool: pass it where the caller's own threads are at work. A
+    /// wider preset uses the pool from [`pool_from`](Self::pool_from) of work.
+    ///
+    /// Two things are the caller's and matter more than any field. The pool's width: with slow and
+    /// fast cores, a pool of all of them is slower than one of the fast cores until calls are large
+    /// (on an M1, under about half a million points). And whether the calling thread is one of the
+    /// pool's: from outside, each call over its floor is handed over and waited for.
+    pub const fn preset(threads: usize) -> Tuning {
+        let rows = preset::PRESETS;
+        let (mut best, mut at) = (rows[0].1, 1);
+        while at < rows.len() {
+            if rows[at].0 <= threads {
+                best = rows[at].1;
+            }
+            at += 1;
+        }
+        best
+    }
+
+    // This tuning as a call on the pool reads it.
+    pub(crate) const fn pooled(&self) -> Tuning {
+        let mut pooled = *self;
+        pooled.on_pool = true;
+        pooled
+    }
+
+    // Whether a block of n points of a transform splits.
+    #[inline(always)]
+    pub(crate) const fn splits(&self, n: usize) -> bool {
+        self.on_pool && n >= self.split_from
+    }
+
+    // Every field at the least of its range, the pool unused: what presets are built from by the
+    // setters.
+    pub(crate) const FLOOR: Tuning = Tuning {
+        pool_from: usize::MAX,
+        pool_from64: usize::MAX,
+        split_from: usize::MAX,
+        wide: usize::MAX,
+        trip: usize::MAX,
+        cut_light: Cut { least: 1, count: 1 },
+        cut_stage: Cut { least: 1, count: 1 },
+        cut_core: Cut { least: 1, count: 1 },
+        cut_crt: Cut { least: 1, count: 1 },
+        cut_last: Cut { least: 1, count: 1 },
+        leaf_log: 6,
+        load_top_from: 2,
+        prefetch_from: usize::MAX,
+        prefetch_ahead: 0,
+        crt_block: 64,
+        tile_ahead: 0,
+        tile_ask_from: usize::MAX,
+        line: 8,
+        leaf64: 4,
+        tile64: 1,
+        top8_min: 8,
+        lanes64: 1,
+        on_pool: false,
+    };
+}
+
+// Where a call runs: `work` in the points its transforms go over, `floor` its tier's. Under the
+// floor, where it is, unsplit. Over it, split: where it is on one of rayon's threads, otherwise
+// taken to the pool once.
+#[inline(always)]
+pub(crate) fn placed<R: Send>(floor: usize, work: usize, tuning: &Tuning, call: impl FnOnce(&Tuning) -> R + Send) -> R {
+    if work < floor {
+        return call(tuning);
+    }
+    placed_past(tuning, call)
+}
+
+#[inline(never)]
+fn placed_past<R: Send>(tuning: &Tuning, call: impl FnOnce(&Tuning) -> R + Send) -> R {
+    let pooled = tuning.pooled();
+    if rayon::current_thread_index().is_some() {
+        return call(&pooled);
+    }
+    if rayon::current_num_threads() > 1 {
+        return rayon::scope(|_| call(&pooled));
+    }
+    call(tuning)
+}
+
+// a and b side by side on rayon's pool; in turn on a pool of one thread, which would only hand them
+// over.
 fn join<A, B, RA, RB>(a: A, b: B) -> (RA, RB)
 where
     A: FnOnce() -> RA + Send,
@@ -69,7 +390,7 @@ where
     rayon::join(a, b)
 }
 
-// a and b side by side where `par`, in turn otherwise.
+// Side by side where `par`, in turn otherwise.
 fn join_if(par: bool, a: impl FnOnce() + Send, b: impl FnOnce() + Send) {
     if par {
         join(a, b);

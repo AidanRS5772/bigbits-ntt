@@ -1,10 +1,11 @@
 //! The product on the pool's 30-bit primes against the one it replaces, on three 63-bit primes
 //! (`bigbits-ntt-old`: this repository at the commit BigBits pins), and one transform of each.
+//! The 60-bit tier's product is timed beside them: it is what runs past the pool's reach.
 //!
 //! A product here is what the crate does of one: a convolution a prime on cached tables (the
 //! process's here, the thread's on the 63-bit side), then the CRT to three limbs a coefficient.
 //! Summing those limbs a limb apart is the caller's and the same for both. One thread
-//! (`Gates::SERIAL`).
+//! (`Tuning::preset(1)`).
 //!
 //!     cargo bench --bench ntt                 # everything
 //!     cargo bench --bench ntt -- product      # the products alone
@@ -19,6 +20,9 @@ use rand::{Rng, SeedableRng};
 use std::hint::black_box;
 use std::thread::LocalKey;
 use std::time::Duration;
+
+// One thread: this target's preset for a pool of one, which splits nothing.
+const SERIAL: new::Tuning = new::Tuning::preset(1);
 
 fn limbs(len: usize, seed: u64) -> Vec<u64> {
     let mut rng = StdRng::seed_from_u64(seed);
@@ -35,9 +39,9 @@ struct Convolve<'a> {
 
 impl new::NTTPrimeFn for Convolve<'_> {
     type Out = ();
-    fn call<P: new::NTTPrime>(self) {
-        let tw = new::dyn_ntt_table::<P>(self.res.len());
-        new::ntt_convolution::<P>(self.a, self.b, self.res, &tw, self.second, new::Gates::SERIAL);
+    fn call<P: new::NTTPrime32>(self) {
+        let tw = new::dyn_ntt_table32::<P>(self.res.len());
+        new::ntt_convolution32::<P>(self.a, self.b, self.res, &tw, self.second, &SERIAL);
     }
 }
 
@@ -51,7 +55,7 @@ struct NewProduct {
 impl NewProduct {
     fn new(la: usize, lb: usize) -> Self {
         let len = la + lb - 1;
-        let sizes = new::ntt_sizes(len, la.min(lb)).expect("past the pool's reach");
+        let sizes = new::ntt_sizes32(len, la.min(lb)).expect("past the pool's reach");
         let max = *sizes.sizes().iter().max().unwrap();
         NewProduct {
             sizes,
@@ -68,7 +72,7 @@ impl NewProduct {
         }
         let res: Vec<&[u32]> = self.res.iter().map(|r| &r[..]).collect();
         let [lo, mid, hi] = &mut self.limbs;
-        new::CRT.scaled(&self.sizes).crt(&res, lo, mid, hi);
+        new::CRT32.scaled(&self.sizes).crt(&res, lo, mid, hi, &SERIAL);
     }
 }
 
@@ -122,6 +126,37 @@ impl OldProduct {
         for ((r1, r2), r3) in r1[..self.len].iter_mut().zip(&mut r2[..self.len]).zip(&mut r3[..self.len]) {
             crt.crt(r1, r2, r3);
         }
+    }
+}
+
+// The same product on the 60-bit tier: three primes at one size, on the process's tables.
+struct WideProduct {
+    size: usize,
+    res: [Vec<u64>; 3],
+    second: Vec<u64>,
+    limbs: [Vec<u64>; 3],
+}
+
+impl WideProduct {
+    fn new(la: usize, lb: usize) -> Self {
+        let len = la + lb - 1;
+        let size = new::ntt_size64(len, la.min(lb)).unwrap();
+        WideProduct {
+            size,
+            res: [vec![0; size], vec![0; size], vec![0; size]],
+            second: vec![0; size],
+            limbs: [vec![0; len], vec![0; len], vec![0; len]],
+        }
+    }
+
+    fn run(&mut self, a: &[u64], b: &[u64]) {
+        let (n, gates) = (self.size, &SERIAL);
+        let [r1, r2, r3] = &mut self.res;
+        new::ntt_convolution64::<new::Q1>(a, b, r1, &new::dyn_ntt_table64(n), &mut self.second, gates);
+        new::ntt_convolution64::<new::Q2>(a, b, r2, &new::dyn_ntt_table64(n), &mut self.second, gates);
+        new::ntt_convolution64::<new::Q3>(a, b, r3, &new::dyn_ntt_table64(n), &mut self.second, gates);
+        let [lo, mid, hi] = &mut self.limbs;
+        new::CRT64.scaled(n).crt([&r1[..], &r2[..], &r3[..]], lo, mid, hi, &SERIAL);
     }
 }
 
@@ -182,12 +217,18 @@ fn products(c: &mut Criterion) {
         let mut new = NewProduct::new(limbs_each, limbs_each);
         for &lanes in &widths {
             new::set_ntt_lanes_cap(lanes);
-            let name = format!("30-bit x{}, {}", new.sizes.cnt, lanes_name(lanes));
+            let name = format!("30-bit x{}, {}", new.sizes.primes().len(), lanes_name(lanes));
             group.bench_with_input(BenchmarkId::new(name, limbs_each), &limbs_each, |bench, _| {
                 bench.iter(|| new.run(black_box(&a), black_box(&b)))
             });
         }
         new::set_ntt_lanes_cap(usize::MAX);
+        drop(new);
+
+        let mut wide = WideProduct::new(limbs_each, limbs_each);
+        group.bench_with_input(BenchmarkId::new("60-bit x3", limbs_each), &limbs_each, |bench, _| {
+            bench.iter(|| wide.run(black_box(&a), black_box(&b)))
+        });
     }
     group.finish();
 }
@@ -215,17 +256,17 @@ fn transforms(c: &mut Criterion) {
             });
         }
 
-        let p = <new::P1 as new::NTTPrime>::P as u64;
+        let p = <new::P1 as new::NTTPrime32>::P as u64;
         let mut buf: Vec<u32> = limbs(points, 3).iter().map(|&l| (l % p) as u32).collect();
-        let tw = new::dyn_ntt_table::<new::P1>(points);
+        let tw = new::dyn_ntt_table32::<new::P1>(points);
         group.bench_with_input(BenchmarkId::new("30-bit, one lane", points), &points, |bench, _| {
-            bench.iter(|| new::ntt_one_lane::<new::P1, new::NTTForward>(black_box(&mut buf), &tw))
+            bench.iter(|| new::ntt_one_lane::<new::P1, new::NTTForward>(black_box(&mut buf), &tw, &SERIAL))
         });
         for &lanes in &widths {
             new::set_ntt_lanes_cap(lanes);
             let name = format!("30-bit, {}", lanes_name(lanes));
             group.bench_with_input(BenchmarkId::new(name, points), &points, |bench, _| {
-                bench.iter(|| new::ntt::<new::P1, new::NTTForward>(black_box(&mut buf), &tw, new::Gates::SERIAL))
+                bench.iter(|| new::dev::transform32::<new::P1, new::NTTForward>(black_box(&mut buf), &tw, &SERIAL))
             });
         }
         new::set_ntt_lanes_cap(usize::MAX);

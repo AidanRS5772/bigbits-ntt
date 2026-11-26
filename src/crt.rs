@@ -1,18 +1,17 @@
 //! The CRT over the primes a product ran on: a coefficient's residues to its three limbs.
 use super::field::{
-    by_arch, mod_mul, mod_pow, size_parts, Lanes, Modulus, Red, Reduce, Shoup, NTT_ODD_PARTS,
-    NTT_POOL, NTT_POOL_CNT,
+    by_arch, Kernel64, Lanes, Lanes64, MAX_LANES64, mod_mul32, mod_mul64, mod_pow32, mod_pow64, Modulus, mul_wide64, NTT_ODD_PARTS, NTT_POOL, NTT_POOL_CNT, NTT_PRIMES64, on_lanes64, Red, Reduce, Shoup, shoup64, shoup_on, size_parts, splat2,
 };
 use super::size::{NttSizes, NTT_MAX_PRIMES, NTT_MIN_PRIMES};
 
-pub struct CRT {
+pub struct CRT32 {
     // inv[i][j]: the pool's prime i, inverted mod its prime j.
     inv: [[u32; NTT_POOL_CNT]; NTT_POOL_CNT],
     // odd[j][i]: a size's odd part `NTT_ODD_PARTS[i]`, inverted mod the pool's prime j.
     odd: [[u32; NTT_ODD_PARTS.len()]; NTT_POOL_CNT],
 }
 
-impl CRT {
+impl CRT32 {
     const fn new() -> Self {
         let mut inv = [[0; NTT_POOL_CNT]; NTT_POOL_CNT];
         let mut i = 0;
@@ -21,7 +20,7 @@ impl CRT {
             while j < NTT_POOL_CNT {
                 if i != j {
                     let p = NTT_POOL[j];
-                    inv[i][j] = mod_pow(NTT_POOL[i], p as u64 - 2, p);
+                    inv[i][j] = mod_pow32(NTT_POOL[i], p as u64 - 2, p);
                 }
                 j += 1;
             }
@@ -32,17 +31,17 @@ impl CRT {
         while j < NTT_POOL_CNT {
             let mut i = 0;
             while i < NTT_ODD_PARTS.len() {
-                odd[j][i] = mod_pow(NTT_ODD_PARTS[i] as u32, NTT_POOL[j] as u64 - 2, NTT_POOL[j]);
+                odd[j][i] = mod_pow32(NTT_ODD_PARTS[i] as u32, NTT_POOL[j] as u64 - 2, NTT_POOL[j]);
                 i += 1;
             }
             j += 1;
         }
-        CRT { inv, odd }
+        CRT32 { inv, odd }
     }
 
-    // The CRT for residues that carry their transforms' sizes: prime j's is its coefficient
-    // times n_j over 2^32, as a convolution leaves it. Five or six primes.
-    pub fn scaled(&self, sizes: &NttSizes) -> ScaledCrt {
+    // The CRT for a convolution's residues: prime j's is its coefficient times n_j over 2^32. Five
+    // or six primes.
+    pub fn scaled(&self, sizes: &NttSizes) -> ScaledCrt32 {
         let cnt = sizes.cnt;
         assert!((NTT_MIN_PRIMES..=NTT_MAX_PRIMES).contains(&cnt));
         let mut p = [0; NTT_MAX_PRIMES];
@@ -52,18 +51,18 @@ impl CRT {
             // The primes from i to j - 1, inverted mod p: from i = j - 1 down.
             let mut run = 1;
             for i in (0..j).rev() {
-                run = mod_mul(run, self.inv[sizes.primes[i]][sizes.primes[j]], p[j]);
+                run = mod_mul32(run, self.inv[sizes.primes[i]][sizes.primes[j]], p[j]);
                 k[j][i] = Shoup::new(run, p[j]);
             }
-            // The residue's own: every prime before it inverted, and 2^32 over its size, which
-            // is 2^(32 - k) over the size's odd part: a shift and a constant, no inversion.
+            // The residue's own: every prime before it inverted, and 2^32 over its size (a shift
+            // and the odd part's constant).
             let parts = size_parts(sizes.sizes[j]).filter(|&(_, twos)| twos <= 32);
             let (part, twos) = parts.expect("not a transform's size");
             let shift = ((1u64 << (32 - twos)) % p[j] as u64) as u32;
-            let scale = mod_mul(shift, self.odd[sizes.primes[j]][part], p[j]);
-            k[j][j] = Shoup::new(mod_mul(run, scale, p[j]), p[j]);
+            let scale = mod_mul32(shift, self.odd[sizes.primes[j]][part], p[j]);
+            k[j][j] = Shoup::new(mod_mul32(run, scale, p[j]), p[j]);
         }
-        ScaledCrt {
+        ScaledCrt32 {
             cnt,
             p,
             k,
@@ -83,8 +82,7 @@ fn wide_products(p: &[u32; NTT_MAX_PRIMES]) -> (u64, (u64, u64)) {
     (two as u64, (four as u64, (four >> 64) as u64))
 }
 
-// At [j], the product of the primes before j (under 2^(30 j), so j words), a 32-bit word at a
-// time, low first.
+// At [j], the product of the primes before j, in 32-bit words, low first.
 #[cfg(any(not(target_pointer_width = "64"), test))]
 fn word_products(p: &[u32; NTT_MAX_PRIMES], cnt: usize) -> [[u32; 5]; NTT_MAX_PRIMES] {
     let mut words = [[0u32; 5]; NTT_MAX_PRIMES];
@@ -101,31 +99,27 @@ fn word_products(p: &[u32; NTT_MAX_PRIMES], cnt: usize) -> [[u32; 5]; NTT_MAX_PR
     words
 }
 
-// Garner's digits of a coefficient c from its scaled residues, c = x0 + x1 p0 + x2 p0 p1 + ...,
-// multiplied out: x_j = r_j k[j][j] - x_0 k[j][0] - ... - x_(j-1) k[j][j-1]. The sizes'
-// inverses, the primes' and the pointwise product's 2^32 are in the constants, so digit j is
-// j + 1 multiplies by a constant (fifteen for five primes, twenty-one for six), in lanes.
-pub struct ScaledCrt {
+// Garner's digits of a coefficient, c = x0 + x1 p0 + x2 p0 p1 + ..., multiplied out: x_j = r_j
+// k[j][j] - x_0 k[j][0] - ... - x_(j-1) k[j][j-1], the sizes and the 2^32 in the constants.
+pub struct ScaledCrt32 {
     cnt: usize,
     p: [u32; NTT_MAX_PRIMES],
     k: [[Shoup; NTT_MAX_PRIMES]; NTT_MAX_PRIMES],
-    // The primes' products the limbs are made with, as the target's assembly reads them. The
-    // tests hold both forms.
+    // The primes' products the limbs are made with, by the target's word; the tests hold both
+    // forms.
     #[cfg(any(target_pointer_width = "64", test))]
     wide: (u64, (u64, u64)),
     #[cfg(any(not(target_pointer_width = "64"), test))]
     words: [[u32; 5]; NTT_MAX_PRIMES],
 }
 
-// One coefficient's K digits from its residues, digit j in [0, p_j): the residues anywhere in
-// [0, 4p_j), as a convolution leaves them.
+// One coefficient's K digits, digit j in [0, p_j), from residues anywhere in [0, 4p_j).
 #[inline(always)]
-fn digits<const K: usize>(crt: &ScaledCrt, r: [u32; K]) -> [u32; K] {
+fn digits<const K: usize>(crt: &ScaledCrt32, r: [u32; K]) -> [u32; K] {
     let mut x = r;
     let mut j = 0;
     while j < K {
         let m = Modulus::<u32>::of(crt.p[j]);
-        // The digit, kept narrow as its terms come off, then brought under p.
         let own = crt.k[j][j];
         let mut digit = Red::mul_wide(r[j], own.w, own.wp, &m);
         let mut i = 0;
@@ -140,12 +134,11 @@ fn digits<const K: usize>(crt: &ScaledCrt, r: [u32; K]) -> [u32; K] {
     x
 }
 
-// A coefficient's limbs from its digits, taken in pairs: with d0 = x0 + x1 p0,
-// d1 = x2 + x3 p2 and d2 = x4 + x5 p4, each under 2^60, c = d0 + d1 (p0 p1) + d2 (p0 p1 p2 p3).
-// For a machine with a 64 by 64 multiply that keeps both halves.
+// A coefficient's limbs from its digits in pairs: d0 = x0 + x1 p0, d1 = x2 + x3 p2, d2 = x4 + x5
+// p4, c = d0 + d1 (p0 p1) + d2 (p0 p1 p2 p3). For a 64 by 64 multiply with both halves.
 #[cfg(any(target_pointer_width = "64", test))]
 #[inline(always)]
-pub(crate) fn assemble_wide<const K: usize>(crt: &ScaledCrt, x: [u32; K]) -> [u64; 3] {
+pub(crate) fn assemble_wide<const K: usize>(crt: &ScaledCrt32, x: [u32; K]) -> [u64; 3] {
     let p = &crt.p;
     let d0 = x[0] as u64 + x[1] as u64 * p[0] as u64;
     let d1 = x[2] as u64 + x[3] as u64 * p[2] as u64;
@@ -163,12 +156,11 @@ pub(crate) fn assemble_wide<const K: usize>(crt: &ScaledCrt, x: [u32; K]) -> [u6
     [c0 as u64, c1 as u64, c2 as u64]
 }
 
-// The same limbs with no product wider than 64 bits (WebAssembly, where a 128-bit product is a
-// call): c = x0 + x1 M1 + x2 M2 + ..., M_j the primes before j in 32-bit words. A digit times a
-// word goes as two halves to two columns' sums, and the carries run once at the end.
+// The same with no product wider than 64 bits: c = x0 + x1 M1 + x2 M2 + ..., M_j in 32-bit words,
+// each product's halves summed by column and the carries run once.
 #[cfg(any(not(target_pointer_width = "64"), test))]
 #[inline(always)]
-pub(crate) fn assemble_words<const K: usize>(crt: &ScaledCrt, x: [u32; K]) -> [u64; 3] {
+pub(crate) fn assemble_words<const K: usize>(crt: &ScaledCrt32, x: [u32; K]) -> [u64; 3] {
     const LOW: u64 = 0xffff_ffff;
     let (mut lo, mut hi) = ([0u64; 6], [0u64; 6]);
     lo[0] = x[0] as u64;
@@ -196,7 +188,7 @@ pub(crate) fn assemble_words<const K: usize>(crt: &ScaledCrt, x: [u32; K]) -> [u
 }
 
 #[inline(always)]
-pub(crate) fn assemble<const K: usize>(crt: &ScaledCrt, x: [u32; K]) -> [u64; 3] {
+pub(crate) fn assemble<const K: usize>(crt: &ScaledCrt32, x: [u32; K]) -> [u64; 3] {
     #[cfg(target_pointer_width = "64")]
     {
         assemble_wide(crt, x)
@@ -207,16 +199,32 @@ pub(crate) fn assemble<const K: usize>(crt: &ScaledCrt, x: [u32; K]) -> [u64; 3]
     }
 }
 
-// The coefficients whose digits are worked out before their limbs: few enough to stay in cache.
-const BLOCK: usize = 256;
+// The coefficients whose digits are worked out before their limbs: a tuning's `crt_block`, a
+// constant of each kernel (as a variable stride it cost 11% of the CRT).
+use super::Tuning;
 
-// Digit J of the coefficients [from, to) of a block, from their residues mod prime J and the
-// digits before it. A digit at a time over the block, so a pass holds only its J + 1 constants
-// in registers (a coefficient's whole chain would hold forty vectors of them for six primes).
-// `digit` is the block: coefficient t's digit i is at [i BLOCK + t].
+pub(crate) trait Block {
+    const N: usize;
+}
+macro_rules! blocks {
+    ($($name:ident $n:literal)*) => {
+        $(
+            pub(crate) struct $name;
+            impl Block for $name {
+                const N: usize = $n;
+            }
+        )*
+    };
+}
+blocks!(B64 64 B128 128 B256 256 B512 512 B1024 1024);
+// The most a block holds: what the stack has room for.
+const BLOCK_MOST: usize = 1024;
+
+// Digit J of the coefficients [from, to) of a block, a digit at a time so a pass holds only its J +
+// 1 constants. Coefficient t's digit i is at `digit[i B::N + t]`.
 #[inline(always)]
-unsafe fn digit_range<V: Lanes, const J: usize>(
-    crt: &ScaledCrt,
+unsafe fn digit_range<V: Lanes, B: Block, const J: usize>(
+    crt: &ScaledCrt32,
     res: *const u32,
     digit: *mut u32,
     (from, to): (usize, usize),
@@ -226,64 +234,63 @@ unsafe fn digit_range<V: Lanes, const J: usize>(
     let own = crt.k[J][J];
     let mut at = from;
     while at < to {
-        // The digit, kept narrow as its terms come off, then brought under p.
+        // Kept narrow as its terms come off, then brought under p.
         let mut acc = Red::mul_wide(V::load(res.add(at)), V::splat(own.w), V::splat(own.wp), &m);
         let mut i = 0;
         while i < J {
-            let (k, x) = (crt.k[J][i], V::load(digit.add(i * BLOCK + at)));
+            let (k, x) = (crt.k[J][i], V::load(digit.add(i * B::N + at)));
             acc = Red::fold(Red::sub_mul(acc, x, V::splat(k.w), V::splat(k.wp), &m), &m);
             i += 1;
         }
-        acc.vmin(acc.vsub(m.p)).store(digit.add(J * BLOCK + at));
+        acc.vmin(acc.vsub(m.p)).store(digit.add(J * B::N + at));
         at += V::N;
     }
 }
 
-// In lanes as far as whole vectors go, a coefficient at a time for the rest of the block.
+// In lanes while whole vectors go, then a coefficient at a time.
 #[inline(always)]
-unsafe fn digit_block<V: Lanes, const J: usize>(
-    crt: &ScaledCrt,
+unsafe fn digit_block<V: Lanes, B: Block, const J: usize>(
+    crt: &ScaledCrt32,
     res: *const u32,
     digit: *mut u32,
     cnt: usize,
 ) {
     let whole = cnt - cnt % V::N;
-    digit_range::<V, J>(crt, res, digit, (0, whole));
-    digit_range::<u32, J>(crt, res, digit, (whole, cnt));
+    digit_range::<V, B, J>(crt, res, digit, (0, whole));
+    digit_range::<u32, B, J>(crt, res, digit, (whole, cnt));
 }
 
 // A block of coefficients at a time: each digit over the block, then each coefficient's limbs.
 #[inline(always)]
-unsafe fn crt_on<V: Lanes, const K: usize>(
-    crt: &ScaledCrt,
+unsafe fn crt_on<V: Lanes, B: Block, const K: usize>(
+    crt: &ScaledCrt32,
     res: &[&[u32]],
     lo: &mut [u64],
     mid: &mut [u64],
     hi: &mut [u64],
 ) {
     let len = lo.len();
-    // Not filled first: digit J's entries [0, cnt) are written by `digit_block::<V, J>` before
-    // a later digit or the limbs read them, and nothing else is read. It is reached by
-    // pointer only, so no reference to it is made while it is part written.
-    let mut digit = std::mem::MaybeUninit::<[[u32; BLOCK]; K]>::uninit();
+    // Not filled first: every entry read was written in the same block. Reached by pointer only.
+    debug_assert!(B::N <= BLOCK_MOST);
+    let mut digit = std::mem::MaybeUninit::<[[u32; BLOCK_MOST]; K]>::uninit();
     let block = digit.as_mut_ptr() as *mut u32;
     let mut at = 0;
     while at < len {
-        let cnt = (len - at).min(BLOCK);
-        digit_block::<V, 0>(crt, res[0].as_ptr().add(at), block, cnt);
-        digit_block::<V, 1>(crt, res[1].as_ptr().add(at), block, cnt);
-        digit_block::<V, 2>(crt, res[2].as_ptr().add(at), block, cnt);
-        digit_block::<V, 3>(crt, res[3].as_ptr().add(at), block, cnt);
-        digit_block::<V, 4>(crt, res[4].as_ptr().add(at), block, cnt);
+        let cnt = (len - at).min(B::N);
+        digit_block::<V, B, 0>(crt, res[0].as_ptr().add(at), block, cnt);
+        digit_block::<V, B, 1>(crt, res[1].as_ptr().add(at), block, cnt);
+        digit_block::<V, B, 2>(crt, res[2].as_ptr().add(at), block, cnt);
+        digit_block::<V, B, 3>(crt, res[3].as_ptr().add(at), block, cnt);
+        digit_block::<V, B, 4>(crt, res[4].as_ptr().add(at), block, cnt);
         if K == 6 {
-            digit_block::<V, 5>(crt, res[5].as_ptr().add(at), block, cnt);
+            digit_block::<V, B, 5>(crt, res[5].as_ptr().add(at), block, cnt);
         }
         let mut t = 0;
         while t < cnt {
             let mut x = [0u32; K];
             let mut j = 0;
             while j < K {
-                x[j] = *block.add(j * BLOCK + t);
+                x[j] = *block.add(j * B::N + t);
                 j += 1;
             }
             let [l0, l1, l2] = assemble::<K>(crt, x);
@@ -296,36 +303,37 @@ unsafe fn crt_on<V: Lanes, const K: usize>(
     }
 }
 
-// `crt_on` for the CRT's five primes or six.
 #[inline(always)]
-unsafe fn crt_any_on<V: Lanes>(
-    crt: &ScaledCrt,
+unsafe fn crt_any_on<V: Lanes, B: Block>(
+    crt: &ScaledCrt32,
     res: &[&[u32]],
     lo: &mut [u64],
     mid: &mut [u64],
     hi: &mut [u64],
 ) {
     match crt.cnt {
-        5 => crt_on::<V, 5>(crt, res, lo, mid, hi),
-        _ => crt_on::<V, 6>(crt, res, lo, mid, hi),
+        5 => crt_on::<V, B, 5>(crt, res, lo, mid, hi),
+        _ => crt_on::<V, B, 6>(crt, res, lo, mid, hi),
     }
 }
 
-by_arch!(fn crt_any<>(crt: &ScaledCrt, res: &[&[u32]], lo: &mut [u64], mid: &mut [u64], hi: &mut [u64]) => crt_any_on);
+by_arch!(fn crt_any<B: Block>(crt: &ScaledCrt32, res: &[&[u32]], lo: &mut [u64], mid: &mut [u64], hi: &mut [u64]) => crt_any_on);
 
-impl ScaledCrt {
-    /// How many primes' residues a coefficient has.
-    pub fn cnt(&self) -> usize {
-        self.cnt
-    }
-
-    /// Every coefficient's limbs, the low ones in `lo`, then `mid`, then `hi`, from the primes'
-    /// convolutions: `res[j]` is prime j's, and each slice here covers `lo.len()` coefficients.
-    pub fn crt(&self, res: &[&[u32]], lo: &mut [u64], mid: &mut [u64], hi: &mut [u64]) {
+impl ScaledCrt32 {
+    /// Every coefficient's limbs into `lo`, `mid`, `hi` from the primes' convolutions (`res[j]` is
+    /// prime j's), `tuning.crt_block()` coefficients at a time.
+    pub fn crt(&self, res: &[&[u32]], lo: &mut [u64], mid: &mut [u64], hi: &mut [u64], tuning: &Tuning) {
         assert!(res.len() == self.cnt);
         assert!(mid.len() == lo.len() && hi.len() == lo.len());
         assert!(res.iter().all(|r| r.len() >= lo.len()));
-        crt_any(self, res, lo, mid, hi)
+        // The sizes `Tuning::with_crt_block` leaves.
+        match tuning.crt_block {
+            64 => crt_any::<B64>(self, res, lo, mid, hi),
+            128 => crt_any::<B128>(self, res, lo, mid, hi),
+            256 => crt_any::<B256>(self, res, lo, mid, hi),
+            512 => crt_any::<B512>(self, res, lo, mid, hi),
+            _ => crt_any::<B1024>(self, res, lo, mid, hi),
+        }
     }
 
     /// A coefficient's three limbs, low first, from its residues, each anywhere in [0, 4p).
@@ -345,4 +353,146 @@ impl ScaledCrt {
     }
 }
 
-pub static CRT: CRT = CRT::new();
+pub static CRT32: CRT32 = CRT32::new();
+
+/// The 60-bit tier's CRT, over its three primes: a coefficient's residues to its three limbs.
+pub struct CRT64 {
+    // inv[i][j]: prime i, inverted mod prime j.
+    inv: [[u64; 3]; 3],
+    // odd[j][i]: a size's odd part `NTT_ODD_PARTS[i]`, inverted mod prime j.
+    odd: [[u64; NTT_ODD_PARTS.len()]; 3],
+}
+
+impl CRT64 {
+    const fn new() -> Self {
+        let p = NTT_PRIMES64;
+        let mut inv = [[0; 3]; 3];
+        let mut odd = [[0; NTT_ODD_PARTS.len()]; 3];
+        let mut j = 0;
+        while j < 3 {
+            let mut i = 0;
+            while i < 3 {
+                if i != j {
+                    inv[i][j] = mod_pow64(p[i], p[j] - 2, p[j]);
+                }
+                i += 1;
+            }
+            let mut i = 0;
+            while i < NTT_ODD_PARTS.len() {
+                odd[j][i] = mod_pow64(NTT_ODD_PARTS[i] as u64, p[j] - 2, p[j]);
+                i += 1;
+            }
+            j += 1;
+        }
+        CRT64 { inv, odd }
+    }
+
+    /// The CRT for `ntt_convolution64`'s residues: each prime's is its coefficient times n over
+    /// 2^64.
+    pub fn scaled(&self, n: usize) -> ScaledCrt64 {
+        let parts = size_parts(n).filter(|&(_, twos)| twos < 64);
+        let (part, twos) = parts.expect("not a transform's size");
+        let p = NTT_PRIMES64;
+        let mut k = [[[0; 2]; 3]; 3];
+        for j in 0..3 {
+            // With its second word, for Shoup's multiply.
+            let mont = |x: u64| [x, shoup64(x, p[j])];
+            // The primes from i to j - 1, inverted mod prime j: from i = j - 1 down.
+            let mut run = 1;
+            for i in (0..j).rev() {
+                run = mod_mul64(run, self.inv[i][j], p[j]);
+                k[j][i] = mont(run);
+            }
+            // The residue's own: those, and 2^64 over the size.
+            let shift = ((1u128 << (64 - twos)) % p[j] as u128) as u64;
+            let scale = mod_mul64(shift, self.odd[j][part], p[j]);
+            k[j][j] = mont(mod_mul64(run, scale, p[j]));
+        }
+        let two = p[0] as u128 * p[1] as u128;
+        ScaledCrt64 { k, two: (two as u64, (two >> 64) as u64) }
+    }
+}
+
+/// Garner's digits as `ScaledCrt32` has them, over three primes: six multiplies by a constant.
+pub struct ScaledCrt64 {
+    k: [[[u64; 2]; 3]; 3],
+    // p0 p1, its low limb and its high.
+    two: (u64, u64),
+}
+
+impl ScaledCrt64 {
+    // A coefficient's three digits from any 64-bit residues, in whichever lanes: lazy until each is
+    // brought under its prime.
+    #[inline(always)]
+    fn digits<V: Lanes64>(&self, r: [V; 3]) -> [V; 3] {
+        let (p, k) = (NTT_PRIMES64, &self.k);
+        let [p0, p1, p2] = [V::splat(p[0]), V::splat(p[1]), V::splat(p[2])];
+        let (twice1, twice2, four2) = (V::splat(2 * p[1]), V::splat(2 * p[2]), V::splat(4 * p[2]));
+        let x0 = shoup_on(r[0], splat2(k[0][0]), p0).under(p0);
+        let x1 = shoup_on(r[1], splat2(k[1][1]), p1).vadd(twice1).vsub(shoup_on(x0, splat2(k[1][0]), p1));
+        let x1 = x1.under(twice1).under(p1);
+        let x2 = shoup_on(r[2], splat2(k[2][2]), p2).vadd(four2);
+        let x2 = x2.vsub(shoup_on(x0, splat2(k[2][0]), p2)).vsub(shoup_on(x1, splat2(k[2][1]), p2));
+        [x0, x1, x2.under(four2).under(twice2).under(p2)]
+    }
+
+    // A coefficient's limbs from its digits: x0 + x1 p0 is under 2^120, x2 (p0 p1) under 2^180.
+    #[inline(always)]
+    fn assemble(&self, [x0, x1, x2]: [u64; 3]) -> [u64; 3] {
+        let low = x0 as u128 + mul_wide64(x1, NTT_PRIMES64[0]);
+        let (top_lo, top_hi) = (mul_wide64(x2, self.two.0), mul_wide64(x2, self.two.1));
+        let c0 = (low as u64) as u128 + (top_lo as u64) as u128;
+        let c1 = (c0 >> 64) + (low >> 64) + (top_lo >> 64) + (top_hi as u64) as u128;
+        let c2 = (c1 >> 64) + (top_hi >> 64);
+        [c0 as u64, c1 as u64, c2 as u64]
+    }
+
+    /// A coefficient's three limbs, low first, from its residues, each any 64-bit value.
+    #[inline(always)]
+    pub fn limbs(&self, r: [u64; 3]) -> [u64; 3] {
+        self.assemble(self.digits::<u64>(r))
+    }
+
+    /// Every coefficient's limbs into `lo`, `mid`, `hi` from the three primes' convolutions, in at
+    /// most `tuning.lanes64()` lanes.
+    pub fn crt(&self, res: [&[u64]; 3], lo: &mut [u64], mid: &mut [u64], hi: &mut [u64], tuning: &Tuning) {
+        assert!(mid.len() == lo.len() && hi.len() == lo.len());
+        assert!(res.iter().all(|r| r.len() >= lo.len()));
+        on_lanes64::<(), _>(Crt64Kernel { crt: self, res, limbs: [lo, mid, hi] }, tuning.lanes64);
+    }
+}
+
+// The CRT over a stretch: the digits a vector at a time from four lanes up, each coefficient's
+// limbs a word at a time (sums with carries).
+struct Crt64Kernel<'a> {
+    crt: &'a ScaledCrt64,
+    res: [&'a [u64]; 3],
+    limbs: [&'a mut [u64]; 3],
+}
+
+impl Kernel64<()> for Crt64Kernel<'_> {
+    #[inline(always)]
+    unsafe fn run<V: Lanes64>(self) {
+        let Self { crt, res, limbs: [lo, mid, hi] } = self;
+        let (len, mut t) = (lo.len(), 0);
+        if V::N >= 4 {
+            let mut digits = [[0u64; MAX_LANES64]; 3];
+            while t + V::N <= len {
+                let r = [V::load(res[0].as_ptr().add(t)), V::load(res[1].as_ptr().add(t)), V::load(res[2].as_ptr().add(t))];
+                let x = crt.digits::<V>(r);
+                for k in 0..3 {
+                    x[k].store(digits[k].as_mut_ptr());
+                }
+                for j in 0..V::N {
+                    [lo[t + j], mid[t + j], hi[t + j]] = crt.assemble([digits[0][j], digits[1][j], digits[2][j]]);
+                }
+                t += V::N;
+            }
+        }
+        for t in t..len {
+            [lo[t], mid[t], hi[t]] = crt.limbs([res[0][t], res[1][t], res[2][t]]);
+        }
+    }
+}
+
+pub static CRT64: CRT64 = CRT64::new();

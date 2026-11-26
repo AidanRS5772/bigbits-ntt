@@ -315,16 +315,17 @@ Eight primes, found by `examples/pool_search.rs`:
 | 943718401 | 2^22 * 3^2 * 5^2 |
 | 802160641 | 17 * 2^20 * 3^2 * 5 |
 | 975175681 | 31 * 2^21 * 3 * 5 |
-| 972029953 | 103 * 2^20 * 3^2 |
+| 1005060097 | 71 * 2^19 * 3^3 |
 | 924844033 | 49 * 2^21 * 3^2 |
 | 962592769 | 17 * 2^21 * 3^3 |
 
 - **Cost, not padding.** Section 4 chose a transform's length as the least a * 2^k at or above the product's, and section 9 a pool by how much padding that leaves. Measured, the two part ways: a radix-3 or radix-5 stage costs more a point than the layers of the core it stands in for, and a small transform's fixed costs are spread over few points. 15 * 2^k costs more than 2^(k+4) at every k, and 60 points cost more than 64. So the crate keeps a measured table of a convolution's cost a point at every size (`NTT_COSTS`, from `profile_costs`), and a prime's size is the cheapest it has at or above the length.
 - **Selection**: each prime at its cheapest size; the five cheapest if their product exceeds min(len_a, len_b) * 2^128; otherwise the least in all of every five that do and the cheapest six. A sixth transform is often more than a dearer size or two.
-- **Eight is the minimum.** The search takes every prime in the range with 2^17 dividing p - 1 (395 of them) and shows by exhaustion that no five, six or seven of them give every length up to 2^23 coefficients its five cheapest primes (six where five do not hold a balanced product) each within 25% of the cheapest size there is. 273 pools of eight do, and this is the one whose selections cost the least: 1.3% over five transforms of the least cost, on average over the lengths. Its cheapest five or six are within 12.5% of the least at every length, half the bound.
-- **The pool changed by one prime when cost replaced padding**: 1053818881 (67 * 2^20 * 3 * 5) gave way to 972029953, which has 9 * 2^19 where the old one had only 5 * 2^20 for the lengths past 2^22.
+- **Eight is the minimum.** The search takes every prime in the range with 2^17 dividing p - 1 (395 of them) and shows by exhaustion that no five, six or seven of them give every length up to 2^23 coefficients its five cheapest primes (six where five do not hold a balanced product) each within 25% of the cheapest size there is. 663 pools of eight do, and this is the one whose selections cost the least: 1.1% over five transforms of the least cost, on average over the lengths. Its cheapest five or six are within 12.5% of the least at every length, half the bound.
+- **The pool changed by one prime when cost replaced padding**: 1053818881 (67 * 2^20 * 3 * 5) gave way to 972029953 (103 * 2^20 * 3^2), which has 9 * 2^19 where the old one had only 5 * 2^20 for the lengths past 2^22.
+- **It changed by one more when the search was made to take every pool of eight**: 972029953 gave way to 1005060097. The search had ended a pool where each length had its least count of usable primes, so seven such primes and any eighth were never tried together, and this pool is one of those (273 of the 663 are what it found before). The new prime is the pool's largest, so the five that hold the most hold a balanced product to 2,359,296 limbs an operand, the end of their size, where they held it to 2,340,327. By the search's measure, which takes each stretch of lengths at the most terms it can have, that is four lengths on six primes for five and 1.1% over the least for 1.3%. **By balanced products at their own terms it is far less**: 12% less work from 2,340,328 to 2,359,296 limbs an operand, 1-2% less on two stretches between 1.75 and 1.92 million limbs, and nothing elsewhere to 2^23 coefficients (0.02% on average over the lengths). The new prime has only 2^19, so past 2^23, from 8,388,609 to 9,437,184 coefficients, the six cost 1.26 of five transforms of the least cost for 1.20: 4.8% more, wherever a tuning's `wide` keeps the pool that far (one and two threads). Not timed: these are the cost table's figures.
 - **The table is the target's.** It was measured on NEON, and x86-64 takes the same one until it is measured there. WebAssembly has its own (under V8 the stages cost relatively more), and under it this pool's worst transform is 28% over the least, not 25%.
-- **Five primes carry balanced products up to 2,340,327 limbs an operand (17.9 MiB)** under this selection, six from there to the ceiling.
+- **Five primes carry balanced products up to 2,359,296 limbs an operand (18 MiB)** under this selection, six from there to the ceiling. (2,340,327 with 972029953 in the pool.)
 - **Past 2^23 coefficients** the selection still answers while five or six primes have a size, at more cost, and stops where they do not.
 - **Representation**: a type per prime, generated from one list by a macro, with the constants worked out at compile time. The const data is a few words a prime; the cost of a pool prime is its copy of the kernels. A selection made at run time reaches the typed kernels through one generated `match` on the prime's index.
 
@@ -369,7 +370,7 @@ The tests:
 - Time AVX2 and AVX-512 on x86 hardware. Measure the cost table there (`profile_costs`, `scripts/cost-table.py`) and rerun the pool search under it: x86-64 runs on NEON's table until then.
 - Time WebAssembly on an x86 host. Every figure here is V8 on the M1, whose divider and multipliers are not an x86's.
 - BigBits' glue, dispatch and tuner (open item 5).
-- The tier above: this branch has no path past the pool's reach until the 60-bit tier exists (`ntt-60bit.md`).
+- The tier above exists on the CPU since 2026-11-24 (`ntt-60bit.md` section 11). Placing the boundary between the two is BigBits' tuner's.
 - A GPU form of this tier: planned in `ntt-gpu.md` section 3, not started.
 
 ### 13.8 The optimisation pass (2026-11-23)
@@ -395,7 +396,7 @@ Together, before the pass against after it:
 |---|---|
 | A product on cached tables, 1,218 to 2,097,152 limbs an operand (44 lengths, four an octave) | 1.20x on average, 1.10x at the least, 1.41x at 2 million limbs |
 | A product on lent tables, 8 to 1,024 limbs (56 lengths, eight an octave) | 2.29x on average: 4.9x at 8 limbs, 2.2x at 64, 1.3x at 1,024 |
-| What a product does before its first transform (`ntt_sizes`, `CRT::scaled`) | 6.5 µs to 0.17 µs |
+| What a product does before its first transform (`ntt_sizes32`, `CRT32::scaled`) | 6.5 µs to 0.17 µs |
 | A lone convolution of 2^20 points with every gate open, 8 threads | 2.2x |
 | Five primes side by side on the pool, 2^18 to 2^20 points | 1.09-1.16x |
 | WebAssembly (V8), a product on cached tables, 2,048 to 524,288 limbs | 1.22-1.28x |
@@ -404,8 +405,8 @@ Together, before the pass against after it:
 What the measurements turned over:
 
 - **The size choice and the small-size overhead were one problem counted twice.** Sizes with a radix-5 stage looked several times dearer than the next power of two. Most of that was overhead a block that the fourth change removed, which left the choice by cost about a tenth to gain on small products and a hundredth on large ones.
-- **The choice of primes mattered more than the choice of sizes at the top.** Taking the cheapest five and adding a sixth when they fall short is not the least work: a five with one dearer size often holds the coefficient. Choosing by total cost moved the last balanced length on five primes from 1,966,080 limbs to 2,340,327.
-- **`ntt_sizes` cost 5.7 µs a call**, as much as a whole product of 90 limbs takes now. No profile had it inside its timed part. It is 0.12 µs now, and the CRT's constants 0.06 µs where they were 0.8 µs (an inversion a prime, replaced by a shift and a constant).
+- **The choice of primes mattered more than the choice of sizes at the top.** Taking the cheapest five and adding a sixth when they fall short is not the least work: a five with one dearer size often holds the coefficient. Choosing by total cost moved the last balanced length on five primes from 1,966,080 limbs to 2,340,327 (on the pool of that time: 13.3).
+- **`ntt_sizes32` cost 5.7 µs a call**, as much as a whole product of 90 limbs takes now. No profile had it inside its timed part. It is 0.12 µs now, and the CRT's constants 0.06 µs where they were 0.8 µs (an inversion a prime, replaced by a shift and a constant).
 - **A kernel that does everything is a dearer function to enter.** One kernel call a transform doubled the speed of small mixed sizes and cost transforms of a few dozen points 7 to 23%, until a power of two was sent to the core's own kernel again.
 - **What wins in lanes on NEON can lose under WebAssembly.** The tables' second words in lanes were 1.7 times slower under V8 than one 64-bit product each. WebAssembly builds them the second way, which needs no division either, so it does not lean on the host's divider.
 - **Fusing the narrow layers bought nothing on NEON.** The estimate came from WebAssembly, where it does pay.
@@ -419,8 +420,8 @@ A second profile, taken after the first pass and the clean-up that followed it, 
 
 | Change | Measured | Expected |
 |---|---|---|
-| The core table's layers to 2^10 points as a constant a prime, copied not built (`CoreFront`) | a table of 64 points 104 ns to 12 ns, of 1,024 points 686 ns to 110 ns; a product on lent tables 1.33x at 16 limbs, 1.25x at 64, 1.15x at 256, 1.05x at 1,024 | 1.25x at 16-64 limbs, 1.16x at 256, 1.06x at 1,024 |
-| `ntt_sizes` from a table of the cheapest five at each size (`CHEAPEST_FIVE`) | setup 143 ns to 79 ns, a 16-limb product with it 1.07x. The CRT's constants a prime at a time were tried too and were 7% slower | 1.11x at 16 limbs: `CRT::scaled` is 64 ns of the setup, and it stayed |
+| The core table's layers to 2^10 points as a constant a prime, copied not built (`CoreFront`; **taken out 2026-11-25**, as the crate is for operands of 2^14 limbs and up) | a table of 64 points 104 ns to 12 ns, of 1,024 points 686 ns to 110 ns; a product on lent tables 1.33x at 16 limbs, 1.25x at 64, 1.15x at 256, 1.05x at 1,024 | 1.25x at 16-64 limbs, 1.16x at 256, 1.06x at 1,024 |
+| `ntt_sizes32` from a table of the cheapest five at each size (`CHEAPEST_FIVE`; **taken out 2026-11-25**, for the same reason) | setup 143 ns to 79 ns, a 16-limb product with it 1.07x. The CRT's constants a prime at a time were tried too and were 7% slower | 1.11x at 16 limbs: `CRT32::scaled` is 64 ns of the setup, and it stayed |
 | The CRT's block not filled before it is written | `crt` over 16 coefficients 139 ns to 85 ns; a product 1.07x at 16 limbs, 1.02x at 64 | 1.06-1.08x and 1.02-1.03x |
 | The pointwise product by NEON's doubling high multiply (`Reduce::pointwise`) | a convolution 1.03x at 256 points, 1.02x at 4,096, 1.01x from 65,536 | 1.02-1.03x at every size |
 | A stage's butterflies, the loads and the pointwise product in stretches across the pool | a lone convolution with every gate open, 8 threads: 1.10x at 262,144 points, 1.14x at 2^20, 1.37x at 983,040; nothing at 65,536 or 2^22. Five primes side by side: unchanged | 1.17x |
@@ -448,3 +449,21 @@ What the measurements turned over:
 - **Where the code sits moves some figures as much as a change does.** Building a table of 65,536 points takes 3.9% longer after the prefetch change, which touches none of it: the instructions are the same and the function begins 12 bytes off a multiple of 16 where it began on one. A backward transform of exactly 64 points reads 47 ns in some builds and 68 ns in others the same way. A figure that moves with a change to other code is checked against the disassembly before it is believed.
 
 Left from this pass: three layers a pass at the top of the core (4% at 2^22 points by the bytes moved, and 22 streams where 13 already overran the prefetcher); the two forward transforms of a small convolution interleaved; and everything on x86-64, where `Lazy` is the policy and the pointwise product, the prefetch and the stretches' sizes have not been timed.
+
+### 13.10 What a caller is given (2026-11-24)
+
+The transposed network of 13.1 is right for a convolution and wrong for anyone who calls a transform on its own: backward after forward leaves n x[-j], in [0, 4p). So the network keeps its shape under a name of the crate's (`transform32`), and the public `ntt32` is that and one more pass:
+
+- **Forward**, each point is brought under p: one correction, in lanes.
+- **Backward**, the points are turned about and scaled in one pass: the points j and n - j change places, each times 1/n by Shoup's multiply and brought under p. A vector from each end is stored where the other was with its lanes turned. 1/n is p - (p - 1)/n, as n divides p - 1.
+
+Both passes are cut into stretches across the pool where a load is. On the M1, against the network alone: forward 8.5% slower at 4,096 points and 5.4% at 2^20 (18% at 64 points), backward 16% and 8.6%. A convolution is unchanged (0.997 and 0.988 of what it took, in paired runs): nothing inside the crate calls the public transform.
+
+**The spectrum stays in the stages' order, and its own order is asked for**, in one of two ways. `NttSpectrum` reads the sum for a frequency where it lies and moves nothing: the block that holds the frequency mod the odd part, and in it the rest with its bits turned, 0.9 to 1.0 ns a read to 2^20 points. `ntt_natural_order` puts the whole spectrum in the frequencies' order in place, slot k holding frequency k, and `ntt_transform_order` puts it back; `ntt_root32::<P>(n)` gives the root. The view is the cheaper way to under a third or so of a spectrum, the reordering to all of it. The transform did this itself at first, and it was most of what the public transform then cost, for an order that pointwise work between two transforms never looks at. As a call of its own it costs, as a share of the forward transform before it, 24% at 4,096 points, 19% at 2^20, 23% at 2^24 and 47% at 64; a mixed size 62% at 3 2^10 points and 50% at 15 2^16.
+
+How it is done, with no scratch and no allocation:
+
+- **A power of two is a bit reversal.** Taken in the index's order it costs more than the transform (+79% at 4,096 points, +184% at 2^20): half its swaps mispredict, and past the first cache every one misses. So a small one pairs the points off with no test in the loop, and a large one goes by tiles through 4,096 points on the stack, which keeps every access to the buffer along a run of 64 points; past the caches the runs are asked for ahead (13 to 18% there).
+- **A mixed size also has its blocks to lay a frequency apart**, which is a transposition of a 3, 5, 9 or 15 by 2^t matrix and no pairing. A short one goes through the stack, and a long one has its rows cut into chunks that are moved whole along the cycles of their permutation.
+
+Left: the chunk step of a mixed size runs on one thread (sharing its cycles out measured 2 to 12% on the pool and was dropped), so with every gate open the reordering of 15 2^16 points is two thirds of the transform before it where a power of two's is 17 to 28%. And nothing here is timed on x86-64, where the prefetch is not given.

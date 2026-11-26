@@ -9,7 +9,7 @@
 //! cheapest size any prime could have for it. A target needs its five cheapest primes usable,
 //! or its six cheapest where those five do not hold a coefficient. The search proves the
 //! least pool size by exhaustion, takes every pool of that size, and ranks them by the work
-//! of what the crate would choose from them (`ntt_sizes`: the five or six that hold the
+//! of what the crate would choose from them (`ntt_sizes32`: the five or six that hold the
 //! coefficient and cost the least together, which is never more than those). The best one is
 //! the list in `ntt_pool!` (src/field.rs); `test_the_pool_covers_every_length` holds the crate
 //! to what this prints.
@@ -17,11 +17,10 @@
 //! The costs are the target's this is built for, so the answer is that target's. The crate's
 //! pool is the one for AArch64's costs, which x86-64 takes too until its own are measured.
 //! With the argument `crate` it prints the crate's own pool by these measures and stops.
-use bigbits_ntt::{
-    exp_cnt, mod_mul, mod_pow, ntt_cost, ntt_sizes, odd_part_fits, NTT_MAX_LEN, NTT_ODD_PARTS,
-    NTT_POOL,
-};
-use std::collections::BTreeMap;
+// The crate's size rule, from its module for its own tools: not part of its API.
+use bigbits_ntt::dev::{exp_cnt, mod_mul32, mod_pow32, odd_part_fits, NTT_MAX_LEN, NTT_ODD_PARTS};
+use bigbits_ntt::{ntt_cost, ntt_sizes32, NTT_POOL};
+use std::collections::{BTreeMap, BTreeSet};
 
 // The most a transform may cost over the cheapest size there is for its target: five quarters.
 const BOUND: (u64, u64) = (5, 4);
@@ -39,9 +38,9 @@ fn is_prime(n: u32) -> bool {
         s += 1;
     }
     [2u32, 7, 61].iter().all(|&a| {
-        let mut x = mod_pow(a, d as u64, n);
+        let mut x = mod_pow32(a, d as u64, n);
         x == 1 || x == n - 1 || (1..s).any(|_| {
-            x = mod_mul(x, x, n);
+            x = mod_mul32(x, x, n);
             x == n - 1
         })
     })
@@ -136,7 +135,7 @@ fn by_cost<'a>(pool: &[&'a Prime], target: usize) -> Vec<Sized<'a>> {
     found
 }
 
-// The crate's selection (`ntt_sizes`) from a pool's primes by cost: the cheapest five where
+// The crate's selection (`ntt_sizes32`) from a pool's primes by cost: the cheapest five where
 // they hold the coefficient, and otherwise whichever costs less in all, the cheapest six or
 // five that hold it (five at the same cost, and the first such five). It is the crate's rule
 // written again, for any pool; `main` checks the two agree on the crate's own.
@@ -199,9 +198,10 @@ fn cost(pool: &[&Prime], targets: &[(usize, usize, u64)]) -> Option<(f64, bool, 
     Some((worst as f64 / worst_ideal as f64, bounded, work / targets.len() as f64, six))
 }
 
-// Every way to take `limit` primes, by coverage pattern, so that each target has the primes it
-// needs: at each step the target with the fewest patterns left, and each of those in turn, a
-// pattern tried earlier being left out of the later branches.
+// Every least way to take up to `limit` primes, by coverage pattern, so that each target has
+// the primes it needs: at each step the target with the fewest patterns left, and each of
+// those in turn, a pattern tried earlier being left out of the later branches. A choice ends
+// where no target is short, which can be under `limit` primes (`fill`).
 struct Search<'a> {
     masks: &'a [Vec<bool>],
     mult: &'a [usize],
@@ -252,6 +252,25 @@ impl Search<'_> {
     }
 }
 
+// A choice of patterns brought up to `limit` primes every way, by patterns from `from` on. The
+// search ends a choice where each target has its least need, and that need only stands under
+// what the selection asks: seven primes can meet it and fail the bound, and an eighth of any
+// pattern then make a pool that keeps it. So a pool of `limit` primes is a choice the search
+// found or one of those with primes besides, and every such pool is one of these.
+fn fill(used: &[usize], mult: &[usize], limit: usize, from: usize, out: &mut BTreeSet<Vec<usize>>) {
+    if used.iter().sum::<usize>() == limit {
+        out.insert(used.to_vec());
+        return;
+    }
+    for a in from..used.len() {
+        if used[a] < mult[a] {
+            let mut more = used.to_vec();
+            more[a] += 1;
+            fill(&more, mult, limit, a, out);
+        }
+    }
+}
+
 // Every way to take `cnt` of `items`, in their order.
 fn choose<'a>(items: &[&'a Prime], cnt: usize) -> Vec<Vec<&'a Prime>> {
     if cnt == 0 {
@@ -287,9 +306,10 @@ fn main() {
     // crate does not follow.
     for &(target, terms, _) in &targets {
         let here = select_any(&by_cost(&ours, target), terms).map(|chosen| chosen.iter().map(|&(c, n)| (c.p, n)).collect());
-        let theirs: Option<Vec<(u32, usize)>> = ntt_sizes(target, terms)
+        let theirs: Option<Vec<(u32, usize)>> = ntt_sizes32(target, terms)
+            .ok()
             .map(|chosen| chosen.primes().iter().zip(chosen.sizes()).map(|(&idx, &n)| (NTT_POOL[idx], n)).collect());
-        assert_eq!(here, theirs, "`select_any` is not `ntt_sizes` at {target} coefficients of {terms} terms");
+        assert_eq!(here, theirs, "`select_any` is not `ntt_sizes32` at {target} coefficients of {terms} terms");
     }
     if std::env::args().nth(1).as_deref() == Some("crate") {
         return;
@@ -349,8 +369,12 @@ fn main() {
             found: Vec::new(),
         };
         search.run(0, &vec![false; masks.len()]);
-        let mut tried = 0usize;
+        let mut choices = BTreeSet::new();
         for used in &search.found {
+            fill(used, &mult, limit, 0, &mut choices);
+        }
+        let mut tried = 0usize;
+        for used in &choices {
             // Every way to take `used[a]` primes of pattern a, for each pattern.
             let mut pools: Vec<Vec<&Prime>> = vec![Vec::new()];
             for (a, &cnt) in used.iter().enumerate() {
@@ -370,7 +394,7 @@ fn main() {
         }
         println!(
             "pools of {limit} primes: {} choices of pattern, {tried} of primes, {} within the bound",
-            search.found.len(),
+            choices.len(),
             ranked.len()
         );
         if !ranked.is_empty() {
