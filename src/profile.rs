@@ -597,6 +597,17 @@ fn profile_one() {
             let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
             best(|| ntt_product(black_box(&a), Some(&b), &mut lo, &mut mid, &mut hi, &mut scratch, &tuning).unwrap())
         }
+        // A whole product on the GPU (the `wgpu` feature), as `ntt_product` sends one there.
+        #[cfg(feature = "wgpu")]
+        "device_product" => {
+            let (a, b) = (limbs(n, 1), limbs(n, 2));
+            let len = 2 * n - 1;
+            let tuning = SERIAL.with_device_from(0);
+            assert!(super::gpu::adapter().is_some(), "no device to time");
+            let mut scratch = vec![0u64; ntt_product_scratch_len(n, n, &tuning).unwrap()];
+            let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
+            best(|| ntt_product(black_box(&a), Some(&b), &mut lo, &mut mid, &mut hi, &mut scratch, &tuning).unwrap())
+        }
         "wide_product" | "wide_product_gated" => {
             use super::convolution::{product_on, Plan};
             let (a, b) = (limbs(n, 1), limbs(n, 2));

@@ -5,6 +5,7 @@
 //!     cargo run --release --example tune -- --all --threads 1,2,4,8 --rows   # a preset's rows
 //!     cargo run --release --example tune -- --only cuts,pool --thorough
 //!     cargo run --release --example tune -- --compare "split_from=8192" "" --threads 8   # two tunings
+//!     cargo run --release --features wgpu --example tune -- --only device --threads 1,8   # the GPU
 //!
 //! It prints what it measured and then the tuning as the calls that make it, to paste where a
 //! `Tuning` is built. Nothing has to be tuned: `Tuning::preset(threads)` is what this target
@@ -740,17 +741,22 @@ impl Tuner {
         self.threshold(t, "pool_from64", self.tie, true, ladder(sizes(&NTT_ODD_PARTS64, 9, 19), |n| 3 * n, work));
     }
 
+    // A threshold on products of operands of 2^k and 3 2^(k - 1) limbs from 2^`from` (both counts
+    // of layers on the 60-bit side), the field taking a product only where it is the faster by five
+    // percent, not by the tie band: from each of those products up, or from none of them.
+    fn products_threshold(&self, t: &mut Tuning, field: &str, from: u32) {
+        let max = self.max_limbs;
+        let limbs: Vec<usize> = (from..=23).flat_map(|k| [1usize << k, 3 << (k - 1)]).filter(|&l| l <= max).collect();
+        self.threshold(t, field, 2.5 * self.tie, false, ladder(limbs, |l| 2 * l - 1, move |l| Figure::product(l, max).into_iter().collect()));
+    }
+
     // Where a product changes tier, and whether the 60-bit tier's passes go two a trip (two core
     // passes, or two radix-3 stages).
     fn tiers(&self, t: &mut Tuning) {
         println!("\n-- tiers ({} threads)", rayon::current_num_threads());
-        // Operands of 2^k and 3 2^(k - 1) limbs: both counts of layers on the 60-bit side.
-        let limbs: Vec<usize> = (17..=23).flat_map(|k| [1usize << k, 3 << (k - 1)]).filter(|&l| l <= self.max_limbs).collect();
-        // The 60-bit tier from each of those products up, or from none of them.
-        let max = self.max_limbs;
         // The 60-bit tier's tables are twice the pool's, so it takes a product only where it
         // is clearly the faster: by five percent, not by the tie band.
-        self.threshold(t, "wide", 2.5 * self.tie, false, ladder(limbs, |l| 2 * l - 1, move |l| Figure::product(l, max).into_iter().collect()));
+        self.products_threshold(t, "wide", 17);
         if rayon::current_num_threads() > 1 {
             let words: Vec<usize> = (20..=24).map(|k| 1usize << k).filter(|&n| n / 2 <= 2 * self.max_limbs).collect();
             self.sweep(t, "trip", &[1 << 18, 1 << 20, 1 << 22, 1 << 24, usize::MAX], words.into_iter().map(Figure::conv64).collect(), false);
@@ -759,6 +765,31 @@ impl Tuner {
             let nines: Vec<usize> = [9usize << 16, 9 << 19, 27 << 15, 45 << 14, 45 << 17, 135 << 12, 135 << 15].into_iter().filter(|&n| n / 2 <= 2 * self.max_limbs).collect();
             self.sweep(t, "trip9", &[1 << 13, 1 << 16, 1 << 19, 1 << 22, usize::MAX], nines.into_iter().map(Figure::conv64).collect(), false);
         }
+    }
+
+    // The GPU (built with the `wgpu` feature): the layers of the core a pass and the threads a
+    // workgroup, on products sent there, then the product from which the device is the faster
+    // beside this pool. No preset sends a product to the device (the caller opts in), so the
+    // crossover is printed for a caller to pass and the row keeps the field shut.
+    #[cfg(feature = "wgpu")]
+    fn device(&self, t: &mut Tuning) {
+        let Some(name) = bigbits_ntt::dev::gpu_adapter() else {
+            println!("\n-- the GPU: there is none here, so nothing to measure");
+            return;
+        };
+        println!("\n-- the GPU, {name}, against {} threads", rayon::current_num_threads());
+        let max = self.max_limbs;
+        let large = || [1usize << 16, 1 << 18, 1 << 20].into_iter().map(|l| Figure::product(l, max)).collect::<Vec<_>>();
+        let mut on = t.with_device_from(0);
+        self.sweep(&mut on, "device_int64", &[0, 1], large(), false);
+        self.sweep(&mut on, "device_layers", &[2, 3, 4], large(), false);
+        self.sweep(&mut on, "device_group", &[64, 128, 256], large(), false);
+        self.sweep(&mut on, "device_columns", &[16, 32, 64], large(), false);
+        *t = t.with_device_layers(on.device_layers()).with_device_group(on.device_group()).with_device_columns(on.device_columns()).with_device_int64(on.device_int64());
+        let mut crossing = *t;
+        // Its buffers and tables are memory beside the host's, so by five percent, as `wide`.
+        self.products_threshold(&mut crossing, "device_from", 12);
+        println!("    no row takes it: a caller opts in with `.with_device_from({})`", literal(crossing.device_from()));
     }
 }
 
@@ -785,7 +816,7 @@ fn main() {
     let flag = |name: &str| args.iter().any(|arg| arg == name);
     let value = |name: &str| args.iter().position(|arg| arg == name).and_then(|at| args.get(at + 1)).cloned();
     if flag("--help") || flag("-h") {
-        println!("tune [--all] [--only sizes,cuts,pool,pool64,tiers] [--threads 1,2,4,8] [--thorough] [--rows] [--max-limbs N] [--pause MICROSECONDS]");
+        println!("tune [--all] [--only sizes,cuts,pool,pool64,tiers,device] [--threads 1,2,4,8] [--thorough] [--rows] [--max-limbs N] [--pause MICROSECONDS]");
         println!("tune --compare A B [--threads 8] [--inside] [--pause MICROSECONDS] [--work conv,product,transform,back,square,order] [--sizes LEAST,MOST]    two tunings, each a list name=value,.. set on the pool's preset (\"\" for the preset)");
         return;
     }
@@ -847,6 +878,12 @@ fn main() {
         }
         if wants("tiers") {
             tuner.tiers(&mut tuning);
+        }
+        if wants("device") {
+            #[cfg(feature = "wgpu")]
+            tuner.device(&mut tuning);
+            #[cfg(not(feature = "wgpu"))]
+            println!("\n-- the GPU: built without the `wgpu` feature, so nothing to measure");
         }
         println!("{ROW}{}", fields(&tuning));
         return;

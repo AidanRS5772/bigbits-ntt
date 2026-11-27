@@ -9,7 +9,7 @@ Companion documents: `ntt-60bit.md` covers the tier above this one, and `ntt-gpu
 - Covers balanced multiplies from the NTT crossover up to about 32 MB per operand.
 - Above that, three 60-bit primes take over. The tuner picks the exact boundary.
 - Applies to both the dynamic path and the static (stack-only) path. No heap allocation is required by anything here.
-- CPU only for now. A GPU version of this kernel is planned in `ntt-gpu.md` section 3 and not built.
+- On the CPU, and on a GPU through wgpu behind the `wgpu` feature: `ntt-gpu.md` section 3 is that path's design, 3.9 is what was built (2026-11-26), and 3.10 and 3.11 the passes that made it 2.6 to 4.1 times as fast (2026-11-27).
 
 ## 2. Why 30-bit primes
 
@@ -372,7 +372,7 @@ The tests:
 - Time WebAssembly on an x86 host. Every figure here is V8 on the M1, whose divider and multipliers are not an x86's.
 - BigBits' glue, dispatch and tuner (open item 5).
 - The tier above exists on the CPU since 2026-11-24 (`ntt-60bit.md` section 11). Placing the boundary between the two is BigBits' tuner's.
-- A GPU form of this tier: planned in `ntt-gpu.md` section 3, not started.
+- A GPU form of this tier: built through wgpu on 2026-11-26 (`ntt-gpu.md` 3.9) and made 2.6 to 4.1 times as fast on 2026-11-27 (3.10, 3.11). On the M1 it wins against one thread from about 24,576 limbs an operand, taking a quarter to a half of its time from 262,144, and against all eight cores from about 393,216.
 
 ### 13.8 The optimisation pass (2026-11-23)
 

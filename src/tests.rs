@@ -1565,11 +1565,19 @@ fn test_all_ones_products_at_the_six_prime_switch() {
         edge = Some(five);
     }
     let l = edge.expect("no square parts five primes from six");
+    // And on the device, where the feature has one.
+    #[cfg(feature = "wgpu")]
+    let on_device = device::here("all-ones products at the switch from five primes to six");
     for l in [l, l + 1] {
         let ones = vec![u64::MAX; l];
         let want = ones_product(l, l);
         assert!(ntt_product32(&ones, None, &SERIAL) == want, "{l} limbs of ones, squared");
         assert!(ntt_product32(&ones, Some(&ones), &SERIAL) == want, "{l} limbs of ones, twice");
+        #[cfg(feature = "wgpu")]
+        if on_device {
+            assert!(device::device_limbs(&ones, None, &device::DEVICE) == want, "{l} limbs of ones, squared on the device");
+            assert!(device::device_limbs(&ones, Some(&ones), &device::DEVICE) == want, "{l} limbs of ones, twice on the device");
+        }
     }
 
     // The first stretch (from, to] whose cheapest five hold fewer terms than a product that long
@@ -1586,6 +1594,10 @@ fn test_all_ones_products_at_the_six_prime_switch() {
         let long = to + 1 - short;
         let (a, b) = (vec![u64::MAX; long], vec![u64::MAX; short]);
         assert!(ntt_product32(&a, Some(&b), &SERIAL) == ones_product(long, short), "{long} by {short} limbs of ones");
+        #[cfg(feature = "wgpu")]
+        if on_device {
+            assert!(device::device_limbs(&a, Some(&b), &device::DEVICE) == ones_product(long, short), "{long} by {short} limbs of ones on the device");
+        }
     }
 }
 
@@ -2218,6 +2230,12 @@ fn test_any_tuning_gives_the_same_results() {
         ("tile64", &[0, 1, 3, 1 << 20]),
         ("top8_min", &[0, 8, 1 << 13, M]),
         ("lanes64", &[0, 1, 2, 4, 8]),
+        // Built with `wgpu`, products go to the device where there is one.
+        ("device_from", &[0, 1, 600, M]),
+        ("device_layers", &[0, 1, 2, 3, 4, M]),
+        ("device_group", &[0, 1, 64, 256, M]),
+        ("device_columns", &[0, 1, 32, 256, M]),
+        ("device_int64", &[0, 1, M]),
     ];
     // Values that matter only together: asking ahead from the first point, the fill and the trip
     // with the cuts that reach them, the 60-bit tier with capped lanes.
@@ -2410,5 +2428,295 @@ fn test_the_tier_boundary_is_the_tunings() {
                 }
             }
         }
+    }
+}
+
+// The 30-bit tier on a GPU (`gpu.rs`): its arithmetic against the field's, word for word on every
+// target; its transforms and convolutions against the CPU's, word for word where the CPU's policy is
+// Shoup's (`Red` is `Lazy`: x86-64) and by residue within each output's range where it is the
+// rounded multiply's (AArch64); its products against schoolbook and the CPU's limbs; and the way
+// back to the CPU where it declines. A test that finds no device says so.
+#[cfg(feature = "wgpu")]
+mod device {
+    use super::*;
+    use crate::gpu;
+
+    // Every product on the device: four layers of the core in registers, workgroups of 256 (tiles
+    // of 4,096 points), strided tiles of at least 32 columns, 64-bit products where the device has
+    // them.
+    pub(super) const DEVICE: Tuning = SERIAL.with_device_from(0).with_device_layers(4).with_device_group(256).with_device_columns(32).with_device_int64(1);
+
+    // Whether there is a device: a test with none says so and stops.
+    pub(super) fn here(test: &str) -> bool {
+        match gpu::adapter() {
+            Some(name) => {
+                println!("{test} on {name}");
+                true
+            }
+            None => {
+                println!("{test}: the device NOT checked: no adapter");
+                false
+            }
+        }
+    }
+
+    fn ok<T>(got: Result<T, gpu::Declined>, what: &str) -> T {
+        got.unwrap_or_else(|why| panic!("{what}: the device declined: {}", why.0))
+    }
+
+    // The device's words against the CPU's, as the section's head says.
+    fn agree(got: &[u32], want: &[u32], p: u32, bound: u32, what: &str) {
+        assert!(got.len() == want.len());
+        if <Red as Reduce>::ROUNDED {
+            assert!(got.iter().all(|&g| g < bound), "{what}: a word at or past {bound}");
+            assert!(got.iter().zip(want).all(|(&g, &w)| g % p == w % p), "{what}: the residues differ");
+        } else {
+            assert!(got == want, "{what}: the words differ");
+        }
+    }
+
+    // A word under `bound` (2^32 for any): at one of the ends the lazy forms name, or anywhere.
+    fn word32(rng: &mut StdRng, p: u32, bound: u64) -> u32 {
+        let p = p as u64;
+        let ends = [0, bound - 1, p - 1, p, 2 * p - 1, 2 * p, 4 * p - 1];
+        match rng.gen_range(0..10) {
+            k @ 0..=6 if ends[k] < bound => ends[k] as u32,
+            _ => rng.gen_range(0..bound) as u32,
+        }
+    }
+
+    // Each function of the device's arithmetic (`probe` in `gpu.wgsl`) against the field's, word for
+    // word, from operands at the ends of the ranges it takes and at random.
+    fn arithmetic_holds<P: NTTPrime32>(seed: u64) {
+        let mut rng = StdRng::seed_from_u64(seed ^ P::P as u64);
+        let (p, m) = (P::P, Modulus::<u32>::new::<P>());
+        let pinv = P::P_INV.wrapping_neg();
+        let (any, narrow, wide) = (1u64 << 32, 2 * p as u64, 4 * p as u64);
+        type Op<'a> = (u32, u64, Box<dyn Fn(u32, u32, u32, u32) -> [u32; 2] + 'a>);
+        let ops: Vec<Op> = vec![
+            (0, any, Box::new(|a, b, _, _| {
+                let t = a as u64 * b as u64;
+                [t as u32, (t >> 32) as u32]
+            })),
+            (1, any, Box::new(|a, _, w, wp| [mul_shoup(a, w, wp, p), 0])),
+            (2, wide, Box::new(|a, _, _, _| [Lazy::fold::<u32>(a, &m), 0])),
+            (3, any, Box::new(|a, _, _, _| [Lazy::narrow::<u32>(a, &m), 0])),
+            (4, narrow, Box::new(|a, b, w, wp| {
+                let (x, y) = Lazy::gs::<u32>(a, b, w, wp, &m);
+                [x, y]
+            })),
+            (5, wide, Box::new(|a, b, w, wp| {
+                let (x, y) = Lazy::ct::<u32>(a, b, w, wp, &m);
+                [x, y]
+            })),
+            (6, narrow, Box::new(|a, b, _, _| [Lazy::pointwise::<u32>(a, b, pinv, &m), 0])),
+            (7, any, Box::new(|a, b, _, _| [limb_residue::<P>(a as u64 | (b as u64) << 32), 0])),
+            // The unit layer's butterflies (sums alone, the same under either policy).
+            (8, narrow, Box::new(|a, b, _, _| {
+                let (x, y) = crate::transform::dif2_unit::<u32>(a, b, &m);
+                [x, y]
+            })),
+            (9, wide, Box::new(|a, b, _, _| {
+                let (x, y) = crate::transform::dit2_unit::<u32>(a, b, &m);
+                [x, y]
+            })),
+        ];
+        // Under both forms of `mul32`: 16-bit halves, and 64-bit products where the device has them.
+        for wide in [false, true] {
+            for (op, bound, want) in &ops {
+                let mut cases = Vec::new();
+                for _ in 0..4096 {
+                    let w = word32(&mut rng, p, p as u64);
+                    cases.extend([word32(&mut rng, p, *bound), word32(&mut rng, p, *bound), w, shoup_pre(w, p)]);
+                }
+                let got = ok(gpu::probe::<P>(*op, &cases, wide), "the probe");
+                for (case, got) in cases.chunks(4).zip(got.chunks(2)) {
+                    let want = want(case[0], case[1], case[2], case[3]);
+                    assert!(got == want, "operation {op} of the probe on {case:?} mod {p}, wide {wide}: {got:?}, not {want:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_device_arithmetic_matches_the_field() {
+        if here("the device's arithmetic") {
+            each_prime32!(arithmetic_holds, u64, 0xa71);
+        }
+    }
+
+    // Both transforms against the CPU's `transform32` at every size of P to `max` points and at those
+    // of `more` P has, from words at the top of each range and at random, under each of `tunings`.
+    fn transforms_agree<P: NTTPrime32>((max, more, tunings, seed): (usize, &'static [usize], &'static [Tuning], u64)) {
+        let mut rng = StdRng::seed_from_u64(seed ^ P::P as u64);
+        let p = P::P;
+        let mut sizes = sizes32::<P>(max);
+        sizes.extend(more.iter().filter(|&&n| is_size_of::<P>(n)));
+        for n in sizes {
+            let tw = dyn_ntt_table32::<P>(n);
+            for t in tunings {
+                let l = t.device_layers;
+                for case in 0..2 {
+                    let mut fill = |bound: u32| -> Vec<u32> { (0..n).map(|_| if case == 0 { bound - 1 } else { lane(&mut rng, p, bound) }).collect() };
+                    let (narrow, wide) = (fill(2 * p), fill(4 * p));
+                    let (mut got, mut want) = (narrow.clone(), narrow);
+                    ok(gpu::transform::<P, NTTForward>(&mut got, t), "a forward transform");
+                    transform32::<P, NTTForward>(&mut want, &tw, &SERIAL);
+                    agree(&got, &want, p, 2 * p, &format!("forward at {n} points mod {p}, {l} layers in registers, {t:?}"));
+                    let (mut got, mut want) = (wide.clone(), wide);
+                    ok(gpu::transform::<P, NTTBackward>(&mut got, t), "a backward transform");
+                    transform32::<P, NTTBackward>(&mut want, &tw, &SERIAL);
+                    agree(&got, &want, p, 4 * p, &format!("backward at {n} points mod {p}, {l} layers in registers, {t:?}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_device_transforms_match() {
+        if !here("the device's transforms") {
+            return;
+        }
+        let more: &'static [usize] = if cfg!(debug_assertions) { &[1 << 14, 9 << 12, 15 << 12, 27 << 11] } else { &[1 << 14, 1 << 16, 9 << 14, 15 << 12, 27 << 13, 1 << 20] };
+        // The sizes reach both kinds of tile pass, and passes of one to three exchanges.
+        let shapes = |n: usize, t: &Tuning| gpu::core_passes(n, t).unwrap().0;
+        let reached = |sizes: &[usize], t: &Tuning, strided: bool| sizes.iter().any(|&n| shapes(n, t).iter().any(|pass| pass.2 == Some(strided)));
+        assert!(reached(more, &DEVICE, true) && reached(more, &DEVICE, false), "the sizes reach no tile pass of a kind");
+        assert!(more.iter().any(|&n| shapes(n, &DEVICE).iter().any(|pass| pass.2.is_some() && pass.0 > 8)), "no tile pass of three exchanges");
+        if !gpu::core_passes(1, &DEVICE).unwrap().1 {
+            println!("the device has no 64-bit integers: their products NOT checked");
+        }
+        each_prime32!(transforms_agree, (usize, &'static [usize], &'static [Tuning], u64), (2000, more, &[DEVICE], 0x9d));
+        // Every count of layers in registers, at sizes leaving every remainder of them, tiles of every
+        // count of columns and of fewer threads, and the products of 16-bit halves.
+        const OTHERS: &[Tuning] = &[
+            DEVICE.with_device_layers(1),
+            DEVICE.with_device_layers(2),
+            DEVICE.with_device_layers(3),
+            DEVICE.with_device_columns(1),
+            DEVICE.with_device_columns(256),
+            DEVICE.with_device_group(64),
+            DEVICE.with_device_int64(0),
+        ];
+        let p1 = sizes32::<P1>(1 << 13);
+        assert!(OTHERS[..3].iter().all(|t| reached(&p1, t, true) && reached(&p1, t, false)), "P1's sizes reach no tile pass of a kind");
+        transforms_agree::<P1>((1 << 13, &[1 << 14, 1 << 16], OTHERS, 0x9e));
+    }
+
+    // Both convolutions mod P against the cyclic sum and the CPU's words, at every size P has to 2,000
+    // points, and a dense one (every point of the result in play) at those of `more` P has.
+    fn convolutions_agree<P: NTTPrime32>((more, seed): (&'static [usize], u64)) {
+        let mut rng = StdRng::seed_from_u64(seed ^ P::P as u64);
+        let p = P::P;
+        // The CPU's without its fused load, which leaves other lazy words.
+        let cpu = SERIAL.with_load_top_from(usize::MAX);
+        let limb = |rng: &mut StdRng| match rng.gen_range(0..8) {
+            0 => 0,
+            1 => u64::MAX,
+            2 => p as u64 - 1,
+            _ => rng.gen(),
+        };
+        let check = |a: &[u64], b: Option<&[u64]>, n: usize| {
+            let tw = dyn_ntt_table32::<P>(n);
+            let (mut got, mut want, mut second) = (vec![7u32; n], vec![7u32; n], vec![7u32; n]);
+            ok(gpu::convolution::<P>(a, b, &mut got, &DEVICE), "a convolution");
+            let what = format!("{} by {} limbs at {n} points mod {p}", a.len(), b.map_or(0, |b| b.len()));
+            assert!(read32::<P>(&got) == cyclic(a, b.unwrap_or(a), n, p as u64), "{what}: not the cyclic sum");
+            match b {
+                Some(b) => ntt_convolution32::<P>(a, b, &mut want, &tw, &mut second, &cpu),
+                None => ntt_sqr_convolution32::<P>(a, &mut want, &tw, &cpu),
+            }
+            agree(&got, &want, p, 4 * p, &what);
+        };
+        for n in sizes32::<P>(2000) {
+            let len = n.min(48);
+            let a: Vec<u64> = (0..rng.gen_range(1..=len)).map(|_| limb(&mut rng)).collect();
+            let b: Vec<u64> = (0..len).map(|_| limb(&mut rng)).collect();
+            check(&a, Some(&b), n);
+            check(&b, None, n);
+        }
+        for &n in more.iter().filter(|&&n| is_size_of::<P>(n)) {
+            let a: Vec<u64> = (0..n).map(|_| rng.gen()).collect();
+            let mut b = vec![0u64; n / 2 + 1];
+            for at in [0, n / 3, n / 2] {
+                b[at] = rng.gen();
+            }
+            check(&a, Some(&b), n);
+            // A square at the same size, of limbs scattered so the cyclic sum stays linear.
+            let mut c = vec![0u64; n / 2 + 1];
+            for _ in 0..32 {
+                let at = rng.gen_range(0..c.len());
+                c[at] = rng.gen();
+            }
+            check(&c, None, n);
+        }
+    }
+
+    #[test]
+    fn test_device_convolutions_match() {
+        if !here("the device's convolutions") {
+            return;
+        }
+        let more: &'static [usize] = if cfg!(debug_assertions) { &[1 << 12, 3 << 12, 5 << 11, 1 << 14] } else { &[1 << 14, 1 << 16, 9 << 14, 15 << 12, 27 << 13, 1 << 18] };
+        // A core whose last pass is a contiguous tile pass takes it, the pointwise product and the
+        // first backward pass in one kernel, and a power of two whose first pass strides loads the
+        // limbs in it (`Job::convolution`, `Job::forward`): the sizes reach both.
+        let passes = |n: usize| gpu::core_passes(n, &DEVICE).unwrap().0;
+        let fused = |n: usize| passes(n).last().is_some_and(|pass| pass.1 == 0 && pass.2 == Some(false));
+        assert!(more.iter().any(|&n| fused(n)), "the sizes reach no fused pass");
+        assert!(more.iter().any(|&n| n.is_power_of_two() && passes(n)[0].2 == Some(true)), "the sizes reach no strided pass that loads");
+        each_prime32!(convolutions_agree, (&'static [usize], u64), (more, 0x9f));
+    }
+
+    // a b (a squared with no b) on the device, its limbs summed a limb apart.
+    pub(super) fn device_limbs(a: &[u64], b: Option<&[u64]>, t: &Tuning) -> Vec<u64> {
+        let lb = b.unwrap_or(a).len();
+        let len = a.len() + lb - 1;
+        let sizes = ntt_sizes32(len, a.len().min(lb)).unwrap();
+        let (mut lo, mut mid, mut hi) = (vec![7u64; len], vec![7u64; len], vec![7u64; len]);
+        ok(gpu::product(&sizes, a, b, [&mut lo, &mut mid, &mut hi], t), "a product");
+        carried(&lo, &mid, &hi)
+    }
+
+    // Products and squares on the device against schoolbook, as the CPU's are held (and through
+    // `ntt_product`, which sends them there), then larger ones against the CPU's limbs.
+    #[test]
+    fn test_device_products_match_schoolbook() {
+        if !here("the device's products") {
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(0x9c0e);
+        for (round, &(la, lb)) in PRODUCT_SHAPES.iter().enumerate() {
+            let limb = |rng: &mut StdRng| match rng.gen_range(0..6) {
+                0 => 0,
+                1 => u64::MAX,
+                _ => rng.gen(),
+            };
+            let ones = round % 4 == 3;
+            let a: Vec<u64> = (0..la).map(|_| if ones { u64::MAX } else { limb(&mut rng) }).collect();
+            let b: Vec<u64> = (0..lb).map(|_| if ones { u64::MAX } else { limb(&mut rng) }).collect();
+            // Every count of layers a pass and a workgroup of each kind.
+            let t = DEVICE.with_device_layers(1 + round as u32 % 4).with_device_group([256, 64, 1][round % 3]);
+            assert!(device_limbs(&a, Some(&b), &t) == schoolbook(&a, &b), "{la} by {lb} limbs, {t:?}");
+            assert!(device_limbs(&a, None, &t) == schoolbook(&a, &a), "{la} limbs squared, {t:?}");
+            assert!(product_limbs(&a, Some(&b), None, &t) == schoolbook(&a, &b), "{la} by {lb} limbs through ntt_product");
+        }
+        let lens: &[usize] = if cfg!(debug_assertions) { &[1 << 11, 3000] } else { &[1 << 14, 3 << 14, 5 << 14, 100_000, 1 << 18] };
+        for &l in lens {
+            let (a, b): (Vec<u64>, Vec<u64>) = ((0..l).map(|_| rng.gen()).collect(), (0..l - l / 7).map(|_| rng.gen()).collect());
+            assert!(device_limbs(&a, Some(&b), &DEVICE) == product_limbs(&a, Some(&b), None, &SERIAL), "{l} by {} limbs", b.len());
+            assert!(device_limbs(&a, None, &DEVICE) == product_limbs(&a, None, None, &SERIAL), "{l} limbs squared");
+        }
+    }
+
+    // A product the device declines runs on the CPU, into the same outputs: with no device as well.
+    #[test]
+    fn test_a_declined_product_runs_on_the_cpu() {
+        let mut rng = StdRng::seed_from_u64(0xdec1);
+        let (a, b): (Vec<u64>, Vec<u64>) = ((0..300).map(|_| rng.gen()).collect(), (0..200).map(|_| rng.gen()).collect());
+        gpu::DECLINE.set(true);
+        let got = [product_limbs(&a, Some(&b), None, &DEVICE), product_limbs(&a, None, None, &DEVICE)];
+        gpu::DECLINE.set(false);
+        assert!(got == [schoolbook(&a, &b), schoolbook(&a, &a)], "a declined product");
     }
 }

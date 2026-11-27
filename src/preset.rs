@@ -39,6 +39,16 @@ mod m1 {
         .with_trip9(1 << 19)
         // NEON has no 64-bit multiply: no lanes to take.
         .with_lanes64(usize::MAX)
+        // The GPU (the `wgpu` feature), by the tuner on one thread and on eight alike, over
+        // products of 65,536 to 2^20 limbs (2026-11-27, the kernels with fused, loading and
+        // paired passes): three layers of the core in registers (four 60 to 65% slower, two
+        // level to 5%), workgroups of 256 (tiles of 2,048 points; 64 and 128 7% slower),
+        // strided tiles of 32 columns (16 3 to 8% slower), 64-bit products (16-bit halves 19
+        // to 24% slower). No row sends a product there (`device_from`): the caller opts in.
+        .with_device_layers(3)
+        .with_device_group(256)
+        .with_device_columns(32)
+        .with_device_int64(1)
         .with_cut_light(Cut { least: 1 << 15, count: 8 })
         .with_cut_stage(Cut { least: 1 << 12, count: 4 })
         .with_cut_core(Cut { least: 1 << 12, count: 1 })

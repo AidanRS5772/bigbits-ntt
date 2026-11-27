@@ -428,6 +428,10 @@ pub fn ntt_product_scratch_len(len_a: usize, len_b: usize, tuning: &Tuning) -> R
 /// Runs on the 30-bit pool where that reaches (and the tuning's `wide` allows) and on the 60-bit
 /// primes past it, on the process's tables, in `scratch` (`ntt_product_scratch_len`). The error is
 /// for a product too large for either tier.
+///
+/// Built with the `wgpu` feature, a product of at least the tuning's `device_from` coefficients
+/// runs on a GPU where the 30-bit tier has sizes for it, and on the CPU where there is no device or
+/// it declines (the same limbs either way, and the same scratch asked for).
 pub fn ntt_product(
     a: &[u64],
     b: Option<&[u64]>,
@@ -438,8 +442,33 @@ pub fn ntt_product(
     tuning: &Tuning,
 ) -> Result<(), NttTooLarge> {
     let plan = plan(a.len(), b.unwrap_or(a).len(), tuning)?;
+    #[cfg(feature = "wgpu")]
+    if on_device(&plan, a, b, [&mut *lo, &mut *mid, &mut *hi], scratch, tuning) {
+        return Ok(());
+    }
     product_on(&plan, a, b, [lo, mid, hi], scratch, tuning);
     Ok(())
+}
+
+// A product on the GPU, where the tuning asks and the device takes it: whether it ran there. Its
+// outputs and scratch are held to what the CPU's are, so a caller's program is the same with or
+// without a device.
+#[cfg(feature = "wgpu")]
+fn on_device(plan: &Plan, a: &[u64], b: Option<&[u64]>, out: [&mut [u64]; 3], scratch: &[u64], tuning: &Tuning) -> bool {
+    let (la, lb) = (a.len(), b.unwrap_or(a).len());
+    let len = la + lb - 1;
+    if len < tuning.device_from {
+        return false;
+    }
+    assert!(out.iter().all(|limbs| limbs.len() == len) && scratch.len() >= plan.scratch_len(), "a product's outputs or its scratch are too short");
+    let sizes = match plan {
+        Plan::Pool(sizes) => *sizes,
+        Plan::Wide(_) => match ntt_sizes32(len, la.min(lb)) {
+            Ok(sizes) => sizes,
+            Err(_) => return false,
+        },
+    };
+    super::gpu::product(&sizes, a, b, out, tuning).is_ok()
 }
 
 // `ntt_product` on a plan, which the tests give it to reach the 60-bit tier at any size.

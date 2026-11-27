@@ -14,7 +14,8 @@ Above the pool's reach there is a second tier in the same modules, every item of
 `64`: three primes under 2^60 on whole 64-bit limbs, at the pool's sizes and at 7, 21, 25, 27,
 45 and 135 times a power of two, a word at a time on AArch64 and in vectors of 64-bit lanes on x86-64 and WebAssembly
 (`docs/ntt-60bit.md`, built on the CPU; see "The 60-bit tier" below). `docs/ntt-gpu.md` is the plan for running either tier on a
-GPU, and is not built.
+GPU. Of it, the pool's tier through wgpu is built, behind the `wgpu` feature (`src/gpu.rs`,
+`src/gpu.wgsl`; see "The GPU path" below). CUDA and the 60-bit tier on a device are not.
 
 ## What it is optimized for
 
@@ -30,7 +31,9 @@ inefficiency under that is fine.
   is 18% slower for it and one on lent tables 41%; from 4,096 limbs the cost is 1% or
   less, and at 16,384 nothing that can be measured.
 - The twiddle caches are built on demand and kept for the process: 80 bytes a limb of the
-  largest operand on the pool's tier, 96 on the 60-bit tier. Nothing frees them.
+  largest operand on the pool's tier, 96 on the 60-bit tier. Nothing frees them. A GPU (the
+  `wgpu` feature) keeps its own beside them: 8 bytes a point a prime of tables, and buffers
+  as large as the largest product it has run.
 
 ## Commands
 
@@ -53,6 +56,13 @@ NTT_FUZZ=3000 cargo test --release test_any_tuning      # every field of a tunin
 # WebAssembly, with its SIMD kernels, under Node's WASI (drop RUSTFLAGS for the one-lane build)
 CARGO_TARGET_WASM32_WASIP1_RUNNER="node --no-warnings scripts/wasi-run.mjs" \
 RUSTFLAGS="-C target-feature=+simd128" cargo test --release --target wasm32-wasip1 --lib
+
+# The GPU path (the `wgpu` feature): Metal on the M1. As x86-64 under Rosetta, where the CPU's
+# policy is Shoup's, the device is held to the CPU's words with ==.
+cargo test --features wgpu device                         # tests::device; the any-tuning test reaches it too
+cargo test --target x86_64-apple-darwin --features wgpu device
+cargo run --release --features wgpu --example tune -- --only device --threads 1,8   # its fields and crossover
+NTT_ONE=device_product NTT_N=1048576 cargo test --release --features wgpu profile_one -- --ignored --nocapture
 ```
 
 - Rosetta runs AVX2 but only reports it with `ROSETTA_ADVERTISE_AVX=1`. Without it the x86-64
@@ -106,7 +116,7 @@ user.
   The arithmetic (`Montgomery`, `Shoup`, `mod_mul32`, `mul_shoup64` and the rest) is not
   public. `dev` and five functions are exported but hidden from the docs, for the benchmark,
   the pool search and the timings; they are not API (`dev` carries the lazy `transform32`,
-  which the benchmark times). BigBits' `mul.rs` does
+  which the benchmark times, and under the `wgpu` feature `gpu_adapter`, for the tuner). BigBits' `mul.rs` does
   `use bigbits_ntt::*` and reached into much of what is now private, so it needs repair
   when it is moved over. The spelling `Twidles` in the table names is the API, not a typo to
   fix in passing.
@@ -117,7 +127,8 @@ user.
 Six modules, one flow: `field` (primes, arithmetic, lanes) → `twiddles` (tables) → `transform`
 (`transform32`, and `ntt32` over it) → `convolution` (load, forward, pointwise product, backward) → `crt`, with `size`
 choosing the primes and each one's length. Beside them, `lib.rs` holds the `Tuning` every call
-takes and `preset` what each target has measured ("Tuning" below).
+takes and `preset` what each target has measured ("Tuning" below). Behind the `wgpu` feature a
+seventh, `gpu`, runs a product of the pool's tier on a GPU ("The GPU path").
 
 **The pool and its types (`field.rs`).** The primes are one list, in `ntt_pool!`, which hands it
 to whatever macro asks: `pool_primes!` makes each a unit struct implementing `NTTPrime32` (`P1` to
@@ -564,6 +575,139 @@ that is on purpose: below a product every buffer is a prime's word (`u32` or `u6
 every call is generic over a `P` or a `Q`. `product_on` takes the plan, which is how the tests
 reach the 60-bit tier at small sizes.
 
+## The GPU path (the `wgpu` feature)
+
+Built with `--features wgpu`, a product of the pool's tier can run on a GPU, whole: every
+prime's convolution and the CRT on the device, one upload of the limbs and one download of
+the three limbs a coefficient. It uses wgpu 30 (Vulkan, Metal, DX12) and `pollster` to block
+on wgpu's futures; `docs/ntt-gpu.md` section 3 is the design, 3.9 is what was built
+(2026-11-26) and 3.10 the profiling pass that rewrote its kernels (2026-11-27). Without the
+feature the crate depends on rayon alone, and the five `device_*` fields are there and do
+nothing.
+
+- **The way in is `ntt_product`** (`on_device` in `convolution.rs`). Where a product has at
+  least the tuning's `device_from` coefficients and `ntt_sizes32` has sizes for it,
+  `gpu::product` runs it, whichever tier the CPU would have taken (`plan` is asked first,
+  for its error). **No preset sends a product there**: `device_from` is `usize::MAX` in
+  every row, and the caller opts in, as for the pool (the user's choice, 2026-11-26).
+  Nothing of it goes through `placed`.
+- **A device that is missing or declines is not an error.** `gpu::product` returns
+  `Declined` before the caller's outputs are touched, and the CPU runs the product in the
+  scratch it was given. It declines for no adapter, a buffer past the device's limits, an
+  error the device reported in the product's error scopes, or a map that failed. Both paths
+  assert the same lengths and scratch, so a caller's program is the same with or without a
+  device.
+- **One device for the process** (`GPU`, a `OnceLock`): the high-performance adapter, made
+  with the adapter's own limits (the defaults stop a binding at 128 MiB, which the top of
+  the tier passes), with 64-bit integers in shaders where it has them (`SHADER_INT64`), and
+  on a GPU that shares the host's memory (`DeviceType::IntegratedGpu`, Metal's
+  `hasUnifiedMemory`) with buffers the kernels write and the host maps
+  (`MAPPABLE_PRIMARY_BUFFERS`). Behind one `Mutex`, so that one product runs at a time:
+  - the pipelines, made on first use for each `Key` (the kernel, what its code is written
+    for, the workgroup size, the form of its products), each from a module of its own;
+  - each prime's tables;
+  - the buffers, each as large as any product has needed. The operands' limbs and the limbs
+    out are made as large as a product's longest transform, so a run of products each a
+    little longer makes them again only as the sizes grow; one second-operand buffer serves
+    every prime in turn.
+
+  All are kept for the process, as the caches are. **Hold the lock until the mapped buffer
+  is read** (the limbs out themselves where memory is shared, else the staging buffer).
+  Otherwise another thread writes into it while it is mapped: the tests' hooks once let go
+  first, and the suite failed one run in three.
+- **The kernels are the CPU's `Lazy` steps, word for word** (`gpu.wgsl`). WGSL has no high
+  half, so `mul32` is four 16-bit products (`mul32_halves`) or, where the device has 64-bit
+  integers and `device_int64` asks, one 64-bit product: the same words. On that sit
+  `mul_shoup`, the folds, `gs`, `ct`, the unit layer's fold, `mont` (`Lazy::pointwise`),
+  `load_residue`, the radix-3 and radix-5 butterflies, `digits` and `assemble_words`. So the
+  device leaves the CPU's lazy words where `Red` is `Lazy`, and the same residues
+  everywhere. **A kernel change must keep that**, as a vector form's must.
+- **No loop in a kernel that indexes registers by it.** naga gives every loop a 64-bit
+  counter (wgpu's runtime checks, `force_loop_bounding`), and with it Metal keeps the loop
+  and holds what it indexes in memory: the looped core passes took twice the time of
+  straight-line ones and the looped CRT 4.7 times. So `gpu.rs` writes the core's passes, the
+  trips, the fused product and the CRT out for each pipeline (`core_kernel`, `tile_kernel`,
+  `trip_kernel`, `tile_mul_kernel`, `crt_kernel`, `load_kernel`, appended to `gpu.wgsl` by
+  `Gpu::source`), and **a new kernel of that kind is written the same way**.
+- **What a pipeline binds is one string** (`Key::access`, one of `ACCESS`): after the numbers
+  at 0, a `w` or an `r` a binding from 1, in the order the generator declares them (the
+  points, a table or tables, a pair's second operand's points, the operands' limbs). The bind
+  group layouts are made from those strings, `Job::pass` takes its buffers in that order and
+  checks their count in a debug build, and the CRT's are its own (`CRT_ACCESS`). A new kernel
+  is one more string, or an existing one.
+  Turning the counter off takes `create_shader_module_trusted` (`unsafe`) and reached 125 ms
+  where the loop-free kernels take 88.7; the bounds checks cost nothing once the loops are
+  gone (`.prof-opt/2026-11-27-gpu/`).
+- **A convolution's passes** (`Job::convolution`), one dispatch each. A product's two
+  operands share their forward passes (`forward_pair`); a square runs one (`forward`):
+  - **The first forward pass loads the limbs** (`load_slot`, `load32`'s mapping: slot s takes
+    limb (n - s) mod n, or 0 past the operand). Where a size has outer stages, that is the
+    trip. For a power of two, it is the first strided tile pass. Only a core of a tile or
+    less keeps a load pass of its own (`load`).
+  - **A size's outer stages run in one trip** (`trip_kernel`), one stage or three, forward
+    and backward: thread j holds the odd points j + m n/odd and runs every stage on them,
+    each stage's table bound beside the points. Its radices are `twiddles::stages`', the
+    order the tables are laid out by.
+  - **The core**, a mixed size's blocks all in one dispatch, backward the same passes the
+    other way (`schedule`):
+    - **In tiles of workgroup memory** where a block holds one: a workgroup's tile is its
+      threads' points, `device_group` times 2^`device_layers`, exchanged through workgroup
+      memory every `device_layers` layers. There is one barrier a phase, and a word of
+      padding each 32 so that a narrow phase's reads meet distinct banks. Every pass but the
+      last strides over at least `device_columns` adjacent columns, so a row's reads are
+      whole cache lines, and takes up to the tile's layers less their log. The last is
+      contiguous and takes up to all of them. The schedule is the fewest such passes, the
+      layers spread as evenly as the caps let: 2^22 points with tiles of 2^11 and 32 columns
+      are 6, 6 and 10 layers.
+    - **In registers** under that (`core_kernel`): `device_layers` layers a pass, the last
+      fewer.
+  - **Pairs:** a product's forward tile passes and its trips up to an odd part of 15 hold
+    both operands, each in its own tile, and read a butterfly's twiddle once for the two
+    (`tile_runs`). Twice 27 points would pass the registers, so 27's trips run one operand
+    at a time.
+  - **The last forward pass, the pointwise product and the first backward pass are one
+    kernel** (`tile_mul_kernel`) where the core's last pass is a contiguous tile pass. The
+    forward run's last phase and the backward run's first hold the same points in the same
+    registers, so the product is taken there. Elsewhere `pointwise`, and `square`, since
+    one buffer cannot be bound read and read-write at once.
+  - **The CRT**, whose limbs are mapped where it wrote them on shared memory (else copied to
+    the staging buffer).
+
+  A dispatch's index is spread over x and y, so no dimension passes 65,535 workgroups.
+  Each dispatch's numbers are a block of one uniform buffer, at a dynamic offset.
+- **Tables.** The first words come from the process's cache (`dyn_ntt_table32`). The second
+  words are Shoup's: the cache's where `Red` is `Lazy`, built by `factors::<Lazy, P>` where
+  it is `Rounded` (AArch64). The CRT's constants are `ScaledCrt32::device_words`, with
+  `shoup_pre` second words. **The CRT binds one output buffer** (lo, mid, hi in turn), so
+  six residues and the output are seven storage buffers, inside the default eight.
+- **Measured on the M1 through Metal** (`.prof-opt/2026-11-27-gpu/`, the tuner's `--only
+  device`, which sweeps the four shape fields and the crossover; `docs/ntt-gpu.md` 3.10 and
+  3.11):
+  - **The fields:**
+    - Three layers in registers (tiles of 2,048 points). Four are 60 to 65% slower and two
+      level to 5%.
+    - Workgroups of 256. 64 and 128 are about 7% slower.
+    - Strided tiles of 32 columns. 16 is 3 to 8% slower.
+    - 64-bit products. 16-bit halves are 19 to 24% slower.
+  - **A product of 2^20 limbs an operand takes 21.5 ms, and 2^21 takes 52.4.** The build of
+    2026-11-26 took 87 and 191. The two rounds of 2026-11-27 made it 2.6 to 4.1 times as fast
+    at every size from 4,096 limbs.
+  - **Against one thread** the crossover is `device_from` = 49,151 coefficients (operands of
+    24,576 limbs, 11.6% faster there). From 262,144 limbs the device takes a quarter to a half
+    of the CPU's time.
+  - **Against eight threads it wins from operands of 393,216 limbs** (`device_from` =
+    786,431), taking 13 to 35% less time from there to 4M. No row takes it: the user's
+    choice of 2026-11-26 was made when the device never won there.
+  - **Where the time goes at 2^21 limbs:** the dispatches are 42.6 of the 52.4 ms, in 32.
+    - The paired forward passes are 48%, the backward 29%, the fused product passes 16% and
+      the CRT 7%.
+    - The host's writes, encoding and read are about 10 ms, a fifth of the product.
+  - **The next things to try, in order:**
+    1. the host's part (operands written straight into mapped buffers; the readback
+       overlapped with the device's work);
+    2. the twiddles of the first backward pass and of the first forward pass after a trip;
+    3. the CRT.
+
 ## The 60-bit tier
 
 `Q1`, `Q2`, `Q3` (`NTTPrime64`): 4725·{63, 73, 89}·2^41 + 1 (4725 = 3^3·5^2·7, the least
@@ -972,12 +1116,13 @@ cleanly** (8 GB): one of the tuner's readings there was 35% out, with nothing ch
 ## Tuning
 
 **Every number that changes speed and nothing else is a field of `Tuning`** (`lib.rs`), which
-every call takes by reference, 23 of them: whether a call uses the pool and how small a piece
+every call takes by reference, 28 of them: whether a call uses the pool and how small a piece
 of it is split there (`pool_from`, `pool_from64`, `split_from`), where a product changes tier
-(`wide`), the two-pass trip (`trip`) and the radix-9 one (`trip9`), how a pass is cut for the pool (`cut_*`, five), and the
+(`wide`), the two-pass trip (`trip`) and the radix-9 one (`trip9`), how a pass is cut for the pool (`cut_*`, five), the
 sizes the kernels
 go by (`leaf_log`, `load_top_from`, the prefetch distances, `crt_block`, `leaf64`, `tile64`,
-`top8_min`, `lanes64`, the reordering's three). The user asked for this shape on 2026-11-24,
+`top8_min`, `lanes64`, the reordering's three), and the GPU's five (`device_from`,
+`device_layers`, `device_group`, `device_columns`, `device_int64`: "The GPU path"). The user asked for this shape on 2026-11-24,
 in place of a split between knobs a caller owns and constants the crate keeps: **nothing in
 the crate decides speed from a constant of its own**. A new speed-only number is a new
 field, not a `const`. What the crate asks rayon is not a number: whether the calling thread
@@ -1300,6 +1445,36 @@ schoolbook products, a 192-bit CRT reference) and against the one-lane form.
   checked when it is compiled.
 - BigBits' structured-operand tests do not run against this branch, so this file carries the
   whole weight.
+- **The GPU path's tests** (`tests::device`, under the feature) run under a tuning of their
+  own, `DEVICE`: `SERIAL` with `device_from(0)`, four layers, 256 threads, 32 columns and
+  64-bit products. `SERIAL`'s own one-thread workgroups would be correct and far too slow.
+  What they hold:
+  - The probe: each arithmetic function on 4,096 cases a prime, against `Lazy`'s word for
+    word, on every target, under both forms of `mul32`.
+  - Transforms at every size of every prime to 2,000 points and at larger ones, and on P1
+    under each `device_layers`, columns 1 and 256, workgroups of 64 and 16-bit products.
+    **They assert that their sizes reach a strided and a contiguous tile pass and a pass of
+    three exchanges** (`gpu::core_passes`): a tile shape that moves must move a size. A
+    twiddle one place off in tile passes only, and a missing barrier, each fail three tests.
+  - Convolutions and products, which go through `Job::convolution`, so through the trips, the
+    loading first passes, the pairs and the fused product. The convolutions assert that their
+    sizes reach a fused pass and a strided pass that loads. Squares at the large sizes are of
+    32 scattered limbs: the cyclic sum skips the zero limbs of its second operand, and a dense
+    square made it quadratic (the suite hung at 2^18 points). Planted faults each fail two or
+    three tests: a trip's twiddles swapped (radix 3) or reversed (radix 5), a load one limb
+    off, the fused product against the wrong register, a pair loading the first operand
+    twice, a paired trip storing x's points as y's.
+  - Convolutions against the cyclic sum and the CPU's words. The CPU's runs without its
+    fused load, which leaves 0 where the plain path leaves p.
+  - Products against schoolbook and the CPU's limbs, and the all-ones products at the switch
+    from five primes to six (release).
+  - A forced decline (`gpu::DECLINE`, thread-local).
+
+  **Where the CPU's policy is the rounded multiply's (AArch64), transforms and convolutions
+  are held by residue and range.** Run the x86-64 build under Rosetta, which runs Metal, for
+  `==`. The any-tuning test has the five fields in its `ends`, so its products reach the
+  device too. With no adapter each test prints "NOT checked", and with no 64-bit integers the
+  transforms say their products were not checked.
 - **A caller's transforms** (`ntt32`, `ntt64`) are held to the sums themselves
   (`caller_transforms_match`, and the same in `transforms64_match`): forward against the sum
   at each frequency on the root `ntt_root32` gives, in the stages' order and in the

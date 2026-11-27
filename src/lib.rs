@@ -4,6 +4,8 @@
 //! product.
 //!
 //! The caller passes every buffer and a [`Tuning`]; the twiddle tables are cached for the process.
+//! Built with the `wgpu` feature, a product on the first can run on a GPU where the caller's
+//! tuning asks ([`Tuning::device_from`]).
 
 // The primes' constants are worked out at compile time.
 #![allow(long_running_const_eval)]
@@ -11,6 +13,8 @@
 mod convolution;
 mod crt;
 mod field;
+#[cfg(feature = "wgpu")]
+mod gpu;
 mod preset;
 mod size;
 mod transform;
@@ -50,6 +54,9 @@ pub mod dev {
     pub use crate::field::{exp_cnt, mod_mul32, mod_pow32, odd_part_fits, NTT_ODD_PARTS, NTT_ODD_PARTS64};
     pub use crate::size::NTT_MAX_LEN;
     pub use crate::transform::transform32;
+    /// The GPU a product runs on where its tuning sends it (`Tuning::device_from`), if any.
+    #[cfg(feature = "wgpu")]
+    pub use crate::gpu::adapter as gpu_adapter;
 }
 
 /// How a pass is cut into stretches across rayon's pool: stretches of `least` points, and only
@@ -290,6 +297,26 @@ tuning! {
     /// The most 64-bit lanes the 60-bit kernels take of those the machine has (`ntt_lanes64`). At
     /// least 1.
     lanes64, with_lanes64: usize = |v| within(v, 1, usize::MAX);
+    /// Coefficients from which `ntt_product` runs on a GPU (built with the `wgpu` feature) where the
+    /// 30-bit tier has sizes, whichever tier it would take on the CPU. `usize::MAX`: never, as in
+    /// every preset. Without the feature, with no device, or where the device declines a product
+    /// (its limits, its memory, an error), the product runs on the CPU.
+    device_from, with_device_from: usize = |v| v;
+    /// The layers of the core a GPU thread holds in registers at once, in a pass of its own or
+    /// between two exchanges of a tile in workgroup memory: 1 to 4.
+    device_layers, with_device_layers: u32 = |v| within(v as usize, 1, 4) as u32;
+    /// The threads a workgroup on the GPU: a power of two from 1 to 256. A workgroup's tile in
+    /// workgroup memory is the points its threads hold, `device_group` times 2^`device_layers`, and
+    /// the core's passes take a tile at a time where a block holds one (and the device's workgroup
+    /// memory does).
+    device_group, with_device_group: u32 = |v| 1 << (usize::BITS - 1 - within(v as usize, 1, 256).leading_zeros());
+    /// The least columns of a tile a core pass on the GPU strides over, which a row of the tile has
+    /// adjacent: a power of two from 1 to 256. A pass but the last takes up to the tile's layers
+    /// less their log.
+    device_columns, with_device_columns: u32 = |v| 1 << (usize::BITS - 1 - within(v as usize, 1, 256).leading_zeros());
+    /// Whether the GPU's kernels make a product's high half of one 64-bit product, where the device
+    /// has 64-bit integers, rather than of four 16-bit ones: 0 or 1. The words are the same.
+    device_int64, with_device_int64: u32 = |v| within(v as usize, 0, 1) as u32;
 }
 
 impl Tuning {
@@ -354,6 +381,11 @@ impl Tuning {
         tile64: 1,
         top8_min: 8,
         lanes64: 1,
+        device_from: usize::MAX,
+        device_layers: 1,
+        device_group: 1,
+        device_columns: 1,
+        device_int64: 0,
         on_pool: false,
     };
 }

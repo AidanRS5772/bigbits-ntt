@@ -453,12 +453,12 @@ unsafe fn load_tw<V: Lanes>(w: *const u32, wp: *const u32) -> Tw<V> {
 
 // Half-size 1: its twiddle is 1, so a fold stands in for the multiply.
 #[inline(always)]
-fn dif2_unit<V: Lanes>(x: V, y: V, m: &Modulus<V>) -> (V, V) {
+pub(crate) fn dif2_unit<V: Lanes>(x: V, y: V, m: &Modulus<V>) -> (V, V) {
     (Red::fold(Red::add(x, y, m), m), Red::fold(Red::sub(x, y, m), m))
 }
 
 #[inline(always)]
-fn dit2_unit<V: Lanes>(x: V, y: V, m: &Modulus<V>) -> (V, V) {
+pub(crate) fn dit2_unit<V: Lanes>(x: V, y: V, m: &Modulus<V>) -> (V, V) {
     let (a, b) = (Red::fold(x, m), Red::fold(y, m));
     (Red::add(a, b, m), Red::sub(a, b, m))
 }

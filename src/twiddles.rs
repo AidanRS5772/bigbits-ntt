@@ -201,7 +201,7 @@ fn fill_core32<P: NTTPrime32>(have: usize, w: &mut [u32], wp: &mut [u32]) {
 }
 
 // The twiddles of a radix stage of `len` points: a leg for each leg of points but one.
-fn legs(radix: usize, len: usize) -> usize {
+pub(crate) fn legs(radix: usize, len: usize) -> usize {
     (radix - 1) * (len / radix)
 }
 

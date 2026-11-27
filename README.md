@@ -380,6 +380,7 @@ tuning do not check, and a field is not public for that reason.
 | `leaf_log`, `load_top_from`, `prefetch_from`, `prefetch_ahead`, `crt_block` | The 30-bit tier's sizes: its leaf, where the load joins the first layer, when and how far the radix-5 stage asks ahead, the CRT's block. |
 | `leaf64`, `tile64`, `top8_min`, `lanes64` | The 60-bit tier's: its leaf, a tile's points where several passes share a trip, where an odd count of layers takes its top three in one, and the most lanes its kernels take of those the machine has. |
 | `tile_ahead`, `tile_ask_from`, `line` | A spectrum's reordering: how far ahead it asks, from what buffer, and a cache line's bytes. |
+| `device_from`, `device_layers`, `device_group`, `device_columns`, `device_int64` | Built with the `wgpu` feature: the coefficients from which `ntt_product` runs on a GPU (`usize::MAX`, which every preset has: never), the core's layers a thread holds in registers there, the threads a workgroup (a workgroup's tile in workgroup memory is their points), the least columns of a strided tile, and whether products are 64-bit where the device has 64-bit integers. See "On a GPU" below. |
 
 **The crate is on one thread unless you say otherwise, call by call.** `Tuning::preset(1)`
 never touches rayon's pool. A wider preset uses it for a call with at least `pool_from` of
@@ -449,6 +450,39 @@ Two things a target fixes are no part of a tuning, because one is a table and th
 changes arithmetic: what a convolution costs at each size (by which sizes are chosen), and
 how a word is brought under 2p on the 60-bit tier.
 
+## On a GPU
+
+Built with the `wgpu` feature, a product of the pool of 30-bit primes can run on a GPU, whole:
+every prime's convolution and the CRT on the device, through Vulkan, Metal or DX12. **You
+opt in, call by call, with `Tuning::with_device_from`**: no preset sends a product there.
+From that many coefficients `ntt_product` takes the device, whichever tier it would take
+on the CPU. Where there is no device, or it declines a product (its limits, its memory, an
+error), the product runs on the CPU. The limbs are the same either way, and so is the
+scratch it asks for.
+
+```rust
+use bigbits_ntt::Tuning;
+
+// A caller on one thread: the device from operands of about 24,576 limbs, where an M1's GPU
+// measured faster than one of its cores.
+let tuning = Tuning::preset(1).with_device_from(49_151);
+```
+
+On an M1, through Metal:
+
+- **Against one thread** the GPU is faster from about 24,576 limbs an operand, which is the
+  value above. From 262,144 limbs it takes about a quarter of the time: 21.5 ms for a product
+  of 2^20 limbs an operand, against 86.
+- **Against all eight cores** it is faster from about 393,216 limbs an operand
+  (`with_device_from(786_431)`), taking 13 to 35% less time from there to 4M limbs; under
+  that the cores are the faster.
+- The device keeps what it builds for the process, as the twiddle caches do: each prime's
+  tables (8 bytes a point) and buffers as large as the largest product it has run.
+
+`cargo run --release --features wgpu --example tune -- --only device --threads 1,8` measures
+a machine's crossover and the device's other fields. `docs/ntt-gpu.md` sections 3.9 to 3.11
+have the figures and what would make it faster.
+
 ## Using it
 
 It is not on crates.io, so name a commit of this repository:
@@ -465,11 +499,12 @@ cargo build
 cargo test
 cargo bench --bench ntt                       # against the 63-bit crate it replaces
 cargo run --release --example pool_search     # how the pool was chosen
+cargo test --features wgpu                    # with the GPU path; its tests say if there is no device
 ```
 
 For WebAssembly, build with `RUSTFLAGS="-C target-feature=+simd128"` to get the SIMD kernels,
 and give cargo a WASI runtime to run the tests under (`scripts/wasi-run.mjs` uses Node's).
 
-It depends on `rayon` alone and is developed on Rust 1.95. The primes' constants (a generator,
+It depends on `rayon` alone (and with the `wgpu` feature on `wgpu` and `pollster`), and is developed on Rust 1.95. The primes' constants (a generator,
 its roots of unity) are worked out at compile time. The benchmark's other side is this
 repository at an earlier commit, fetched as a dev-dependency.

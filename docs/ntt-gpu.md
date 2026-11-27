@@ -1,6 +1,6 @@
 # BigBits NTT on the GPU: both tiers
 
-Status: a plan. Nothing here is built and nothing has run on a GPU. The 60-bit part (section 4) is the design agreed 2026-11-19/20, moved here from the tier-2 document. The 30-bit part (section 3) was added 2026-11-23, after the SIMD tier was built and measured. The WGSL is a sketch that no shader compiler has seen. Its arithmetic (`mul32`, `mulhi`, `mul_shoup`, the butterflies, `mulhi_p`, both Montgomery products, `add64`, `sub64`, `mul64`, `redc`) was checked on 2026-11-23 in a script that emulates u32 wraparound, against the crate's formulas written out in exact integers, at boundary and random values. wgpu's features and limits are as its documentation gives them for version 30. The CUDA part (section 5) was added 2026-11-25. Nothing of it has run on an NVIDIA device; what was checked without one is at its head. Section 4, and sections 3, 6 and 8 where they speak of the 60-bit tier's CPU form as still to be written, predate that tier being built on the CPU (2026-11-24, with Shoup's product for its roots where section 4 assumes Montgomery form). `ntt-60bit.md` 11.4 lists section 4 as to be read again; section 5 is written against the tier as built.
+Status: the 30-bit tier's path through wgpu (sections 2 and 3, build-order steps 1 to 5 of section 8) was built on 2026-11-26 and runs on the M1 through Metal: 3.9 is what was built and measured, 3.10 the profiling pass of 2026-11-27 that made it 2.3 to 3.2 times as fast (kernels with no loop, the core in tiles of workgroup memory, 64-bit products, the limbs mapped where they are written), and 3.11 its second round, 1.1 to 1.6 times again (fused, loading and paired passes, the outer stages in one trip): 2.6 to 4.1 times 3.9's build in all. The rest is a plan, and nothing else of it has run on a GPU. The 60-bit part (section 4) is the design agreed 2026-11-19/20, moved here from the tier-2 document. The 30-bit part (section 3) was added 2026-11-23, after the SIMD tier was built and measured. The WGSL is a sketch that no shader compiler has seen. Its arithmetic (`mul32`, `mulhi`, `mul_shoup`, the butterflies, `mulhi_p`, both Montgomery products, `add64`, `sub64`, `mul64`, `redc`) was checked on 2026-11-23 in a script that emulates u32 wraparound, against the crate's formulas written out in exact integers, at boundary and random values. wgpu's features and limits are as its documentation gives them for version 30. The CUDA part (section 5) was added 2026-11-25. Nothing of it has run on an NVIDIA device; what was checked without one is at its head. Section 4, and sections 3, 6 and 8 where they speak of the 60-bit tier's CPU form as still to be written, predate that tier being built on the CPU (2026-11-24, with Shoup's product for its roots where section 4 assumes Montgomery form). `ntt-60bit.md` 11.4 lists section 4 as to be read again; section 5 is written against the tier as built.
 
 Companion documents: `ntt-30bit-simd.md` (tier 1, built) and `ntt-60bit.md` (tier 2, built on the CPU 2026-11-24) are the transforms themselves. This one is how each runs on a GPU.
 
@@ -244,6 +244,238 @@ Not touched:
 - **To the bit, where the host's policy is Shoup's.** The device then does the same steps on the same values as the host's kernels, so a transform's output equals `ntt_one_lane`'s with `==`, lazy excess included. That is the test the vector forms already pass (`test_kernels_agree_with_one_lane`).
 - **To the residue, on AArch64.** The host's kernels are written against `Red`, which is the rounded multiply there, so their values differ from the device's by multiples of p. The comparison is of residues, each side reduced below p. Making the one-lane kernels generic over the policy would give AArch64 a Shoup form to compare with `==` (open item 4). It matters because the machine this crate is developed on is an M1.
 - **The same ground truths as the CPU.** Transforms against the sums they stand for, convolutions against the cyclic sum, products against schoolbook, and all-ones products at the edge of what five primes hold.
+
+### 3.9 As built (2026-11-26)
+
+Build-order steps 1 to 5 of section 8, through wgpu 30.0.2, behind the cargo feature `wgpu` (with `pollster` to block on wgpu's futures). The host side is `src/gpu.rs` and the kernels are `src/gpu.wgsl`. It runs on the M1 through Metal, and under Rosetta as an x86-64 program, which also has Metal.
+
+**The way in is `ntt_product`** (5.6's design, taken for wgpu). Where a product has at least the tuning's `device_from` coefficients and `ntt_sizes32` has sizes for it, it runs on the device, whichever tier the CPU would have taken. Where there is no device, or the device declines (a buffer past its limits, an error it reports, a map that fails), the product runs on the CPU. Both paths ask for the same scratch. Two more fields shape the passes: `device_layers` (the core's layers a pass, 1 to 4) and `device_group` (threads a workgroup). **No preset sends a product to the device**: `device_from` is `usize::MAX` in every row, and the caller opts in, as for the pool.
+
+What differs from 3.2 to 3.8:
+
+- **Arithmetic: 3.2's, with what it left out.** Added beside it are `add`, `sub`, `narrow`, the unit layer's two butterflies, `load_residue`, the radix-3 and radix-5 butterflies, and the CRT's `digits` and `assemble_words`, all ported a step at a time. `mulhi_p` is not used: the pointwise product is `Lazy::pointwise` as it stands.
+- **Passes.**
+  - The core runs in passes of `device_layers` layers, the last shorter. A thread holds 2^L points in a `array<u32, 16>`, and L is an `override` constant (3.3). Every block of a mixed size runs in one dispatch. (3.10 replaced these with kernels written out with no loop, and the core with tiles in workgroup memory.)
+  - A radix stage is one pass over every block of it, with the block on the grid's z.
+  - The load is a pass of its own: the fused load is not built.
+  - A square has its own entry point, because WebGPU will not bind one buffer as both read and read-write in a dispatch.
+  - A dispatch's index is spread over x and y, so that no dimension passes 65,535 workgroups (a load at 3·2^24 points would need 196,608 along one).
+- **Limits.** The device is made with the adapter's own limits. A product whose buffers pass them is declined, and runs on the CPU.
+- **The CRT's bindings (open item 5): closed without a second form.** The three limb arrays are regions of one output buffer, so six residue bindings and the output are seven storage buffers, under the default eight.
+- **Tables (3.4 as written).** The first words come from the host's cache. The second words are the cache's where `Red` is `Lazy`, and built by `factors::<Lazy, P>` on AArch64. The CRT's constants are `ScaledCrt32::device_words`, whose second words are `shoup_pre`'s.
+- **Errors.** Every product's work runs inside an out-of-memory error scope and a validation one. Any error declines the product before the caller's outputs are written.
+
+**Tests (3.8): `tests::device`.**
+
+- **The arithmetic, word for word on every target.** Each function runs on 4,096 cases a prime, through a `probe` entry point, against `field.rs`'s `Lazy` forms.
+- **Transforms and convolutions against the CPU.**
+  - They are held to the CPU's words where `Red` is `Lazy`, and by residue and range on AArch64.
+  - **The x86-64 build under Rosetta runs Metal, and there the device leaves the CPU's words exactly**, lazy excess included. So open item 4 is not needed on this machine.
+  - The CPU's reference convolution runs without the fused load, which leaves 0 where the plain path leaves p.
+- **Products** against schoolbook, against the CPU's limbs to 2^18 limbs, and the all-ones products at the switch from five primes to six.
+- **The way back to the CPU**, by a forced decline.
+- **Faults put in on purpose.** A twiddle index without its i q term failed on residues, and a backward difference reaching 6p failed on its range.
+
+**Measured on the M1 (its GPU through Metal), 2026-11-26.**
+
+A product of two operands, one CPU thread beside it, by `profile_one`'s least of samples:
+
+| Limbs an operand | Device | CPU, one thread | Device / CPU |
+|---|---|---|---|
+| 4,096 | 1.58 ms | 0.20 ms | 7.84 |
+| 16,384 | 2.10 ms | 0.90 ms | 2.34 |
+| 65,536 | 5.40 ms | 4.01 ms | 1.35 |
+| 262,144 | 19.9 ms | 18.3 ms | 1.09 |
+| 1,048,576 | 87.0 ms | 88.2 ms | 0.99 |
+| 2,097,152 | 201 ms | 210 ms | 0.96 |
+
+The tuner's `--only device` section (`.prof-opt/2026-11-26-gpu/raw/tune_device.txt`), on pairs timed in turn:
+
+- **Four layers a pass**, at both widths. Three layers are 5% slower, two are 19 to 23% slower, and one was 1.7 times as slow by hand.
+- **Workgroups of 256 are kept.** 32, 64 and 128 read within the noise of it.
+- **Against one thread, the device wins from products of about 1.5 million limbs an operand.** Its crossover is `device_from` = 3,145,727 coefficients.
+  - From 1,572,864 limbs to 4,194,304 it is 5 to 15% faster.
+  - From 786,432 to 1,048,576 it is level.
+  - Under 524,288 it is 2 to 11% slower.
+- **Against the pool of eight threads it never wins.** It takes 1.94 times the CPU's time at 3,145,728 limbs and 2.58 times at 4,194,304.
+
+**Where the time goes, at 2^21 limbs.**
+
+- The device's own work is 184 ms of the 201.
+- The host's planning and the limbs' upload take 10.7 ms, and reading the limbs back takes 7.3 ms.
+- So unified memory makes the transfers small, and the kernels are what to speed up. A pass waits on memory:
+  - A transform of 2^22 points is six passes.
+  - Each pass is a trip over the points and about as much again of twiddles.
+  - Fifteen transforms are some 6 GB through a memory of about 60 GB/s.
+
+**What would make it faster, in the order to try:** this list was taken up by 3.10, which found a larger cause first.
+
+1. **The tile form of 5.3, in workgroup memory.** A transform becomes two or three trips over its points, not six. Built in 3.10.
+2. **Twiddles made on the way, or a smaller table** (open item 13). Half of a pass's traffic is its table.
+3. **`SHADER_INT64`** (open item 3). Metal has it, and a high half would be one multiply where it is four. Built in 3.10.
+4. **The fused load.**
+
+### 3.10 The profiling pass (2026-11-27)
+
+A pass over 3.9's build (`.prof-opt/2026-11-27-gpu/`: `report.md` is the evidence and the candidates, `results.md` each change measured). Each dispatch was timed by itself by wgpu's timestamps. Apple GPUs give them only at a pass's ends, and run independent passes at once, so each dispatch was submitted alone. Four changes were made, in this order, and each was measured against the build before it.
+
+**1. No loop in the core's passes or the CRT: 1.77 to 2.58 times as fast.**
+
+- **The cause.** naga (wgpu's shader translator) gives every loop a 64-bit counter. That is wgpu's runtime check against a loop that never ends (`force_loop_bounding`). With it, Metal keeps the loops of 3.3's passes, and so the `array<u32, 16>` they index stays in memory, not registers.
+- **The evidence.** A 4-layer pass took 1.56 ms at 2^22 points whatever its twiddles, 0.57 ms plus 0.25 ms a layer: the arithmetic was not hidden under the memory.
+- **The change.** `gpu.rs` writes the passes and the CRT out with no loop, the same butterflies in the same order, for each pipeline (`core_kernel`, `crt_kernel`).
+  - The device's work for a product of 2^21 limbs went from 172.6 to 88.7 ms.
+  - A 4-layer pass went from 1.67 to 0.71 ms, and the CRT from 14.4 to 3.0 ms.
+- **What it did not take.** Turning the counter off (`create_shader_module_trusted`, `unsafe`) reached 125 ms. The bounds checks cost 1.6% before the change and nothing after it.
+
+**2. The limbs out mapped where the CRT writes them: 1.03 to 1.08 times.**
+
+- On a GPU that shares the host's memory (an integrated GPU, which wgpu takes from Metal's `hasUnifiedMemory`), the device is made with `MAPPABLE_PRIMARY_BUFFERS`.
+- The output buffer is then `STORAGE | MAP_READ`, and the host maps it in place. There is no 96 MB copy at 2^21 limbs, and no staging buffer.
+- A discrete GPU keeps the copy.
+
+**3. The core in tiles of workgroup memory, with 64-bit products: 1.30 to 1.36 times from 2^20 limbs.**
+
+- **What the first change left.** The device then waited on memory. Every core pass ran at 60 to 63 GB/s, about 90% of the bus: 0.53 to 0.56 ms for 32 MB. So the gain was in fewer trips.
+- **The tile.** A workgroup's tile is the points its threads hold, `device_group` times 2^`device_layers`, in workgroup memory. The threads exchange it every `device_layers` layers, with one barrier a phase.
+  - A word of padding every 32 lets the threads of a narrow phase, which read words 2^`device_layers` apart, meet distinct banks.
+- **The passes** (`schedule`):
+  - Every pass but the last strides over at least `device_columns` adjacent columns, so a row's reads are whole cache lines. It takes up to the tile's layers less their log.
+  - The last pass is contiguous and takes up to all of the tile's layers.
+  - The fewest such passes, the layers spread as evenly as the caps let.
+  - A core smaller than a tile keeps the register passes.
+- **The words are the same,** because the butterflies are the same, in the same order.
+- **64-bit products.**
+  - A tile pass does 6 to 10 layers of arithmetic, which then weighs more than its memory. A 4-layer pass's arithmetic alone was 0.30 ms with 16-bit products and 0.20 ms with 64-bit ones.
+  - So `mul32` is one 64-bit product where the device has `SHADER_INT64` and `device_int64` asks, and otherwise the four 16-bit products (`mul32_halves`).
+  - Before the tiles the 64-bit form changed nothing (0.998 to 1.001), since the passes waited on memory. After them it is worth 11 to 13%.
+- **Modules.** Each pipeline has a module of its own: `gpu.wgsl`, its `mul32`, and its kernel.
+
+**4. Retuned** (the tuner's `--only device`, which now sweeps all four shape fields; `raw/tune_device.txt`):
+
+- `device_layers` 3, tiles of 2,048 points. Four were 9 to 12% slower over products of 65,536 to 2^20 limbs.
+- `device_group` 256. 64 and 128 were 5 to 9% slower.
+- `device_columns` 32. 16 and 64 were within the band.
+- `device_int64` 1.
+
+**Measured on the M1, start against end, paired:**
+
+| Limbs an operand | 3.9's build | Now | Speedup |
+|---|---|---|---|
+| 4,096 | 1.46 ms | 0.57 ms | 2.26x |
+| 16,384 | 2.09 ms | 0.74 ms | 2.69x |
+| 65,536 | 5.37 ms | 1.57 ms | 3.01x |
+| 262,144 | 19.8 ms | 6.25 ms | 3.19x |
+| 1,048,576 | 86.4 ms | 28.1 ms | 3.12x |
+| 1,572,864 | 131 ms | 53.4 ms | 2.46x |
+| 2,097,152 | 193 ms | 79.2 ms | 2.44x |
+
+The geometric mean is 2.7x.
+
+**Against the CPU**, least of samples. The eight threads are the eight-thread preset, every call on the pool:
+
+| Limbs an operand | Device | CPU, one thread | CPU, eight threads | Device / one | Device / eight |
+|---|---|---|---|---|---|
+| 4,096 | 0.57 ms | 0.20 ms | 0.11 ms | 2.82 | 5.19 |
+| 16,384 | 0.74 ms | 0.89 ms | 0.31 ms | 0.83 | 2.38 |
+| 65,536 | 1.57 ms | 4.02 ms | 1.09 ms | 0.39 | 1.44 |
+| 262,144 | 6.25 ms | 18.4 ms | 5.85 ms | 0.34 | 1.07 |
+| 1,048,576 | 28.1 ms | 85.5 ms | 31.7 ms | 0.33 | 0.89 |
+| 1,572,864 | 53.4 ms | 141 ms | 54.9 ms | 0.38 | 0.97 |
+| 2,097,152 | 79.2 ms | 203 ms | 84.3 ms | 0.39 | 0.94 |
+
+- **Against one thread** the tuner's crossover is `device_from` = 65,535 coefficients, operands of 32,768 limbs. It was 3,145,727.
+  - At 32,768 limbs the device takes 10% less time, and at 65,536 31% less.
+  - From 262,144 to 4M limbs it takes 47 to 63% less.
+  - At 24,576 limbs it is 17.5% slower.
+- **Against eight threads the device is about level**, where it was twice as slow.
+  - The least of samples puts it 3 to 11% ahead from 2^20 limbs.
+  - The tuner, which reads a call's typical time, puts it from 12% ahead to 22% behind a step, and keeps `device_from` at never.
+- **No preset sends a product to the device**, as before.
+
+**Where the time goes now, at 2^21 limbs.** The device's dispatches add to 67.5 ms of the product's 79 ms (`raw/steps_final_2p21_by_kind.txt`).
+
+| What | Share | Notes |
+|---|---|---|
+| Core passes | 52% | 36 passes, where there were 81 |
+| ↳ the first pass of each transform | 13% | about 1.15 ms each, against 0.55 to 0.60 for the others: it reads its twiddles beside its points |
+| Radix-3 stages | 28% | three of the five primes run 9·2^19 points |
+| Loads | 9% | |
+| Pointwise products | 6.8% | |
+| CRT | 4.5% | |
+
+**What would make it faster now, in the order to try** (the report's O3 to O6, which were not taken): all four were built in 3.11.
+
+1. **A size's outer stages in one trip** (radix 9, 15, 27, as the 60-bit tier's `trip9`).
+2. **The pointwise product in the same kernel as the last forward and first backward passes.**
+3. **The limbs loaded by the first pass.**
+4. **Both operands' forward passes in one dispatch,** each twiddle read once.
+5. **The first pass's twiddles made on the way** (open item 13).
+
+### 3.11 The second round (2026-11-27)
+
+The four candidates 3.10 left, in the order of their expected gain where they overlap. Each was measured against the build before it and kept only where it measured faster. All four were (`.prof-opt/2026-11-27-gpu/results.md`).
+
+| Change | What it does | Measured |
+|---|---|---|
+| **The pointwise product fused** (`tile_mul_kernel`) | The core's last forward pass on y's tile and x's, the product in the registers the last phase leaves, and the same layers backward on x, in one kernel. The forward run's last phase and the backward run's first hold the same points in the same registers. | 1.10 to 1.12x from 2^20 limbs, 1.02 to 1.06x under |
+| **The outer stages in one trip** (`trip_kernel`) | Thread j holds the odd points j + m n/odd and runs every outer stage on them, each stage's table bound beside the points. It is used for 9, 15 and 27 times a power of two (and, since the clean-up that followed, for one stage too: the stage passes it did the work of are gone). | 1.04 to 1.19x where it applies (all five primes at 9·2^18 from operands of 1,052,672 limbs: 1.19x); level elsewhere |
+| **The limbs loaded by the first pass** (`load_slot`) | The trip loads where a size has outer stages, including 3 and 5 as a trip of one stage. For a power of two, the first strided tile pass loads. Only a core of a tile or less keeps a load pass. | 1.10 to 1.11x from 786,432 limbs, 1.04 to 1.06x under |
+| **Both operands' forward passes paired** (`forward_pair`, `tile_runs`) | A product's forward tile passes, and its trips up to an odd part of 15, hold both operands, each in its own tile, and read a butterfly's twiddle once for the two. 27's trips stay single, because twice 27 points would pass the registers. | 1.04 to 1.09x from 65,536 limbs, level under |
+
+Each is the same steps on the same words, held by the device tests and by `==` under Rosetta. Each test was also given a fault on purpose, and two or three tests failed for each.
+
+**The tuner again** (`raw/tune_device_round2.txt`):
+
+- **Every shape field is kept.** Four layers in registers are now 60 to 65% slower, and 16-bit products 19 to 24% slower.
+- **Against one thread** the crossover is `device_from` = 49,151 (operands of 24,576 limbs: 11.6% faster there, 34% faster at 65,536). From 262,144 limbs the device takes a quarter to a half of the CPU's time.
+- **Against eight threads the device now wins**: `device_from` = 786,431, operands of 393,216 limbs. It takes 13 to 35% less time from there to 4M limbs, and is 10 to 12% slower at 196,608 to 262,144.
+- **Still no preset sends a product to the device.** That was the user's choice of 2026-11-26, made when the device never won against eight threads.
+
+**Measured on the M1, paired, least of samples:**
+
+| Limbs an operand | 3.9's build | 3.10's | Now | Now / 3.9 |
+|---|---|---|---|---|
+| 4,096 | 1.43 ms | 0.57 ms | 0.54 ms | 2.56x |
+| 16,384 | 2.09 ms | 0.97 ms | 0.63 ms | 2.82x |
+| 65,536 | 5.36 ms | 1.81 ms | 1.46 ms | 3.44x |
+| 262,144 | 19.9 ms | 6.27 ms | 5.11 ms | 3.88x |
+| 1,048,576 | 87.3 ms | 27.9 ms | 21.5 ms | 4.11x |
+| 1,572,864 | 131 ms | 53.4 ms | 40.1 ms | 3.25x |
+| 2,097,152 | 191 ms | 78.4 ms | 52.4 ms | 3.62x |
+
+The geometric mean over 3.9's build is 3.34x. Against 3.10's it is 1.32x, over the nine sizes of `raw/round2_o8_vs_o5.txt`.
+
+**Against the CPU**, least of samples, the CPU's figures as in 3.10:
+
+| Limbs an operand | Device | Device / one thread | Device / eight threads |
+|---|---|---|---|
+| 4,096 | 0.54 ms | 2.67 | 4.90 |
+| 16,384 | 0.63 ms | 0.70 | 2.02 |
+| 65,536 | 1.46 ms | 0.36 | 1.34 |
+| 262,144 | 5.11 ms | 0.28 | 0.87 |
+| 1,048,576 | 21.5 ms | 0.25 | 0.68 |
+| 1,572,864 | 40.1 ms | 0.28 | 0.73 |
+| 2,097,152 | 52.4 ms | 0.26 | 0.62 |
+
+**Where the time goes now, at 2^21 limbs.** The dispatches are 42.6 ms of the product's 52.4 ms, in 32 dispatches, where there were 79 (`raw/steps_final2_2p21_by_kind.txt`).
+
+| What | Share | Notes |
+|---|---|---|
+| Paired forward passes | 48% | the first core pass after the trip and the loading strided pass at about 1.85 ms for two operands, against a 1.16 ms floor |
+| Backward passes | 29% | the first backward core pass of each transform reads its twiddles at about 1.19 ms, against 0.58 |
+| Fused product passes | 16% | 1.53 ms at 2^22, bound by their arithmetic |
+| CRT | 7% | |
+
+Outside the dispatches, about 10 ms is the host's: writing the limbs (about 4 ms), encoding, and reading the limbs back (3.6 ms). That is now a fifth of the product.
+
+**What would make it faster now, in the order to try:**
+
+1. **The host's part**, which is a fifth of the product:
+   - the operands written straight into mapped storage buffers on shared memory, which wgpu's write path copies twice;
+   - the readback cut into pieces that overlap the device's work.
+2. **The twiddles of the first backward pass and of the first forward pass after a trip**, made on the way or read for both transforms of a prime at once (open item 13).
+3. **The CRT,** limited by its arithmetic: 3 ms a product at 2^21.
 
 ## 4. The 60-bit tier on the GPU
 
@@ -624,16 +856,16 @@ The choice of the 60-bit primes over Goldilocks is in `ntt-60bit.md` section 8.
 
 Both kernels:
 
-1. Measure the CPU/GPU crossover and feed it to the tuner. For the 30-bit tier the CPU side is the SIMD kernels on every core, and the question is whether the crossover is inside the tier at all.
+1. Measure the CPU/GPU crossover and feed it to the tuner. For the 30-bit tier the CPU side is the SIMD kernels on every core, and the question is whether the crossover is inside the tier at all. **On the M1, for the kernel as built (3.9): inside the tier against one thread (from about 1.5 million limbs an operand), and nowhere against eight.** After 3.10: from 32,768 limbs against one thread, and about level against eight. After 3.11: from 24,576 limbs against one thread, and from 393,216 against eight. The tuner reads it (`--only device`) and prints it, and no preset takes it.
 2. Decide where the device's product ends. Three limbs a coefficient is this crate's contract, and 24 bytes a coefficient to download. The carried product is 8 bytes a coefficient, but carrying is BigBits' side: a parallel prefix scan on the device, or a linear pass on the host after download.
-3. Confirm `SHADER_INT64` on each adapter it is meant for, and measure what the native product gains over `mul32`.
+3. Confirm `SHADER_INT64` on each adapter it is meant for, and measure what the native product gains over `mul32`. **On the M1 (Metal): it is there, and from the tiles of 3.10 it is 11 to 13% of a product** (nothing before them, where the passes waited on memory). It is a field (`device_int64`), so another adapter's tuner run decides it there.
 
 The 30-bit kernel:
 
-4. Decide whether the one-lane kernels become generic over the policy, so an AArch64 host has a Shoup form to hold the device to with `==` (3.8).
-5. The CRT's bindings where an adapter stops at eight storage buffers (3.5).
+4. Decide whether the one-lane kernels become generic over the policy, so an AArch64 host has a Shoup form to hold the device to with `==` (3.8). **Not needed on the M1**: the x86-64 build under Rosetta runs Metal, and holds the device to the CPU's words there (3.9).
+5. The CRT's bindings where an adapter stops at eight storage buffers (3.5). **Closed**: the three limb arrays are one output buffer, seven storage buffers in all (3.9).
 6. Measure a cost table for the device, and see whether `ntt_sizes32` chooses differently by it (3.7).
-7. The passes' radix (16, or 8 where registers run short), and whether the fused load is worth its pass (3.3).
+7. The passes' radix (16, or 8 where registers run short), and whether the fused load is worth its pass (3.3). **The radix is a field now** (`device_layers`), four layers a pass on the M1 (3.9). Since 3.10 it is the layers between two exchanges of a tile, three on the M1, and a pass takes 6 to 10 layers. The fused load is not built.
 
 The 60-bit kernel:
 
@@ -652,7 +884,7 @@ The CUDA backend:
 
 ## 8. Build order
 
-The 30-bit kernel first, then the 60-bit one on the same plumbing.
+The 30-bit kernel first, then the 60-bit one on the same plumbing. Steps 1 to 5 were built on 2026-11-26 (3.9), with the passes of step 3 at one to four layers from the first, not radix 2 before radix 16.
 
 1. The device's plumbing in wgpu, and `mul32`, `mulhi`, `mul_shoup` and `mont_mul_lazy` as shaders, validated against `field.rs` at boundary values.
 2. 30-bit: the load, the core in radix-2 passes, the pointwise product and the backward transform. One prime's convolution on a power of two, in device memory, validated against `ntt_convolution32`.

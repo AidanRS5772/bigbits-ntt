@@ -83,7 +83,7 @@ fn wide_products(p: &[u32; NTT_MAX_PRIMES]) -> (u64, (u64, u64)) {
 }
 
 // At [j], the product of the primes before j, in 32-bit words, low first.
-#[cfg(any(not(target_pointer_width = "64"), test))]
+#[cfg(any(not(target_pointer_width = "64"), test, feature = "wgpu"))]
 fn word_products(p: &[u32; NTT_MAX_PRIMES], cnt: usize) -> [[u32; 5]; NTT_MAX_PRIMES] {
     let mut words = [[0u32; 5]; NTT_MAX_PRIMES];
     let mut prod = [1u32, 0, 0, 0, 0, 0];
@@ -343,6 +343,43 @@ impl ScaledCrt32 {
                 assemble(self, digits(self, r))
             }
         }
+    }
+}
+
+// What the GPU's CRT takes (`gpu.wgsl`'s `Crt`), in one block of words: prime j at [j], `k[j][i]` at
+// [6 + j (j + 1) / 2 + i] with its second word for Shoup's multiply 21 further on (this target's
+// policy may hold the rounded one), and the product of the primes before j in 32-bit words at [48 +
+// 5 j + t].
+// Where `ScaledCrt32::device_words` lays out its parts, which the device's CRT reads by (`gpu.rs`):
+// prime j at [j], k[j][i] at [CRT_K + j (j + 1) / 2 + i], its second word at [CRT_K_SHOUP + j (j + 1)
+// / 2 + i], and the product of the primes before j, five words, at [CRT_PRODUCTS + 5 j].
+#[cfg(feature = "wgpu")]
+pub(crate) const CRT_K: usize = NTT_MAX_PRIMES;
+#[cfg(feature = "wgpu")]
+pub(crate) const CRT_K_SHOUP: usize = CRT_K + NTT_MAX_PRIMES * (NTT_MAX_PRIMES + 1) / 2;
+#[cfg(feature = "wgpu")]
+pub(crate) const CRT_PRODUCTS: usize = CRT_K_SHOUP + NTT_MAX_PRIMES * (NTT_MAX_PRIMES + 1) / 2;
+
+#[cfg(feature = "wgpu")]
+impl ScaledCrt32 {
+    // Padded to whole vec4s, as the device's uniform holds them.
+    pub(crate) fn device_words(&self) -> [u32; 80] {
+        let mut c = [0u32; 80];
+        let words = word_products(&self.p, self.cnt);
+        for j in 0..self.cnt {
+            c[j] = self.p[j];
+            let tri = j * (j + 1) / 2;
+            for i in 0..=j {
+                c[CRT_K + tri + i] = self.k[j][i].w;
+                c[CRT_K_SHOUP + tri + i] = super::field::shoup_pre(self.k[j][i].w, self.p[j]);
+            }
+            c[CRT_PRODUCTS + 5 * j..CRT_PRODUCTS + 5 * j + 5].copy_from_slice(&words[j]);
+        }
+        c
+    }
+
+    pub(crate) fn primes(&self) -> usize {
+        self.cnt
     }
 }
 
