@@ -740,7 +740,8 @@ impl Tuner {
         self.threshold(t, "pool_from64", self.tie, true, ladder(sizes(&NTT_ODD_PARTS64, 9, 19), |n| 3 * n, work));
     }
 
-    // Where a product changes tier, and whether the 60-bit tier's passes go two a trip.
+    // Where a product changes tier, and whether the 60-bit tier's passes go two a trip (two core
+    // passes, or two radix-3 stages).
     fn tiers(&self, t: &mut Tuning) {
         println!("\n-- tiers ({} threads)", rayon::current_num_threads());
         // Operands of 2^k and 3 2^(k - 1) limbs: both counts of layers on the 60-bit side.
@@ -753,6 +754,10 @@ impl Tuner {
         if rayon::current_num_threads() > 1 {
             let words: Vec<usize> = (20..=24).map(|k| 1usize << k).filter(|&n| n / 2 <= 2 * self.max_limbs).collect();
             self.sweep(t, "trip", &[1 << 18, 1 << 20, 1 << 22, 1 << 24, usize::MAX], words.into_iter().map(Figure::conv64).collect(), false);
+            // Two radix-3 stages a trip: the sizes that have them, as the whole transform's (9,
+            // 27) and under radix 5 (45, 135).
+            let nines: Vec<usize> = [9usize << 16, 9 << 19, 27 << 15, 45 << 14, 45 << 17, 135 << 12, 135 << 15].into_iter().filter(|&n| n / 2 <= 2 * self.max_limbs).collect();
+            self.sweep(t, "trip9", &[1 << 13, 1 << 16, 1 << 19, 1 << 22, usize::MAX], nines.into_iter().map(Figure::conv64).collect(), false);
         }
     }
 }

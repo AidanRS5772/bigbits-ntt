@@ -357,12 +357,14 @@ fn caller_transforms_match<P: NTTPrime32>(seed: u64) {
 // `reorder` both ways and `NttSpectrum` against `spectrum_order`: every size to 2,000 points, and
 // sizes for each path (bit reversal in place to 2^13 and by tiles past it, with even and odd
 // middles; a mixed size through the stack to 3,840 points and cut into chunks once and twice; seven
-// rows cut once). In turn and on the pool, on both tiers' words.
+// rows cut once; 21, 25, 27, 45 and 135 rows through the stack and cut once, and 135 twice). In turn
+// and on the pool, on both tiers' words.
 #[test]
 fn test_points_go_to_their_frequencies() {
     let large = [
         1usize << 12, 1 << 13, 1 << 14, 1 << 15, 1 << 18, 3 << 10, 5 << 9, 9 << 8, 15 << 7, 15 << 8, 3 << 14, 15 << 11,
-        3 << 17, 5 << 16, 15 << 14, 9 << 17, 7 << 10,
+        3 << 17, 5 << 16, 15 << 14, 9 << 17, 7 << 10, 21 << 7, 21 << 8, 25 << 7, 25 << 8, 27 << 7, 27 << 8, 45 << 6,
+        45 << 7, 135 << 4, 135 << 5, 135 << 13,
     ];
     for n in sizes64(2000).into_iter().chain(large) {
         let order = spectrum_order(n);
@@ -977,6 +979,9 @@ pub(crate) const SERIAL: Tuning = Tuning::FLOOR
     .with_cut_last(Cut { least: 1 << 15, count: 8 });
 pub(crate) const ON_POOL: Tuning = SERIAL.with_pool_from(0).with_pool_from64(0).with_split_from(0);
 pub(crate) const SPLIT: Tuning = ON_POOL.pooled();
+// `SPLIT` with a radix stage's legs cut from 256 points: the 60-bit composites' nested stages in
+// stretches at sizes a debug build can afford.
+const FINE: Tuning = SPLIT.with_cut_stage(Cut { least: 1 << 8, count: 4 });
 
 // A convolution's coefficients times its size, mod P, from what it leaves: a point times 2^32
 // is that, and the points are anywhere in [0, 4p).
@@ -1599,8 +1604,8 @@ fn is_prime64(n: u64) -> bool {
     })
 }
 
-// Every size of the 60-bit tier to `max` points (1, 3, 5, 7, 9 or 15 times a power of two): its
-// primes have them all.
+// Every size of the 60-bit tier to `max` points (1, 3, 5, 7, 9, 15, 21, 25, 27, 45 or 135 times a
+// power of two): its primes have them all.
 fn sizes64(max: usize) -> Vec<usize> {
     all_sizes64().into_iter().filter(|&n| n <= max).collect()
 }
@@ -1624,7 +1629,7 @@ fn prime64_is_sound<Q: NTTPrime64>(seed: u64) {
     assert_eq!(Q::R as u128, (1u128 << 64) % p as u128);
 
     // A root asked for has the order asked for: one to it, and not one to it over a prime.
-    for den in [1u64, 2, 3, 5, 7, 9, 15, 1 << 20, 9 << 30, 7 << 45, 15 << 45] {
+    for den in [1u64, 2, 3, 5, 7, 9, 15, 21, 25, 27, 45, 135, 1 << 20, 9 << 30, 1 << 41, 7 << 41, 135 << 41, 4725 << 41] {
         let w = root64::<Q>(1, den);
         assert_eq!(mod_pow64(w, den, p), 1);
         for q in [2, 3, 5, 7] {
@@ -1633,13 +1638,15 @@ fn prime64_is_sound<Q: NTTPrime64>(seed: u64) {
     }
     // A root goes with its second word, floor(w 2^64 / p).
     let pair = |w: u64| [w, (((w as u128) << 64) / p as u128) as u64];
-    for i in 0..15 {
-        assert_eq!(Q::W15[i], pair(root64::<Q>(i as u64, 15)));
-        assert_eq!(unit_root64::<Q>(i, 15), Q::W15[i]);
-        assert_eq!(unit_root64::<Q>(i % 9, 9), pair(root64::<Q>(i as u64 % 9, 9)));
-        assert_eq!(unit_root64::<Q>(i % 3, 3), Q::W15[5 * (i % 3)]);
-        assert_eq!(unit_root64::<Q>(i % 5, 5), Q::W15[3 * (i % 5)]);
-        assert_eq!(unit_root64::<Q>(i, 7), pair(root64::<Q>(i as u64 % 7, 7)));
+    // Every table's roots, and each root a twist asks for of every odd part's divisors.
+    for (table, den) in [(&Q::W135[..], 135u64), (&Q::W25[..], 25), (&Q::W21[..], 21)] {
+        assert!(table.iter().enumerate().all(|(i, &w)| w == pair(root64::<Q>(i as u64, den))), "the {den}th roots");
+    }
+    let dens = NTT_ODD_PARTS64.iter().flat_map(|&odd| (1..=odd).filter(move |den| odd % den == 0));
+    for den in dens {
+        for num in 0..2 * den {
+            assert_eq!(unit_root64::<Q>(num, den), pair(root64::<Q>(num as u64, den as u64)), "w_{den}^{num}");
+        }
     }
 
     // The quotient step keeps the residue and leaves under 65/64 p, at every multiple of p a word
@@ -1747,7 +1754,12 @@ fn lazy64_matches_reduced<Q: NTTPrime64>(seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed ^ Q::P);
     let p = Q::P;
     let large = [1usize << 13, 1 << 14, 3 << 13, 3 << 14, 5 << 12, 5 << 13, 7 << 12, 7 << 13, 9 << 12, 9 << 13, 15 << 12, 15 << 13];
-    for n in sizes64(600).into_iter().chain(large) {
+    // The composites' blocks past a leaf of 64 points, with odd and even counts of layers: their
+    // own sizes past a leaf of the usual length take too long in a debug build.
+    const SHORT_LEAF: Tuning = SERIAL.with_leaf64(1 << 6);
+    let short = [21usize << 7, 21 << 8, 25 << 7, 25 << 8, 27 << 7, 27 << 8, 45 << 7, 45 << 8, 135 << 7, 135 << 8];
+    let sizes = sizes64(600).into_iter().chain(large).map(|n| (n, &SERIAL)).chain(short.map(|n| (n, &SHORT_LEAF)));
+    for (n, gates) in sizes {
         let tw = dyn_ntt_table64::<Q>(n);
         for case in 0..2 {
             // Forward as a caller runs it, forward from a loaded operand's range (4p for a power of
@@ -1757,10 +1769,10 @@ fn lazy64_matches_reduced<Q: NTTPrime64>(seed: u64) {
                 let x: Vec<u64> = (0..n).map(|_| if case == 0 { takes * p - 1 } else { word(&mut rng, takes * p) }).collect();
                 let (mut got, mut want): (Vec<u64>, Vec<u64>) = (x.clone(), x.iter().map(|&x| x % p).collect());
                 if inverse {
-                    transform64::<Q, NTTBackward>(&mut got, &tw, &SERIAL, 16);
+                    transform64::<Q, NTTBackward>(&mut got, &tw, gates, 16);
                     ntt64_reduced::<Q, NTTBackward>(&mut want, &tw);
                 } else {
-                    transform64::<Q, NTTForward>(&mut got, &tw, &SERIAL, takes);
+                    transform64::<Q, NTTForward>(&mut got, &tw, gates, takes);
                     ntt64_reduced::<Q, NTTForward>(&mut want, &tw);
                 }
                 assert!(got.iter().all(|&g| g < leaves * p), "at {n} points, backward {inverse}: past {leaves}p");
@@ -1811,6 +1823,54 @@ fn test_split_transforms64_match() {
         let mut tripped = x.clone();
         transform64::<Q1, NTTBackward>(&mut tripped, &tw, &TRIP, 16);
         assert!(tripped == got, "backward at {n} points, two passes a trip");
+    }
+    // The composites cut `FINE`: each nested stage in stretches, its blocks side by side, down to
+    // cores split into quarters.
+    for n in [21usize << 12, 25 << 12, 27 << 11, 45 << 11, 135 << 10] {
+        // The innermost stage's legs are as long as a core.
+        let core = 1 << n.trailing_zeros();
+        assert!(FINE.cut_stage.grain(core, true) < core && core_splits(core, &FINE), "{n} points no longer cut fine");
+        let tw = dyn_ntt_table64::<Q1>(n);
+        for inverse in [false, true] {
+            let x: Vec<u64> = (0..n).map(|_| word(&mut rng, if inverse { 4 } else { 16 } * p)).collect();
+            let (mut got, mut want): (Vec<u64>, Vec<u64>) = (x.clone(), x.iter().map(|&x| x % p).collect());
+            if inverse {
+                transform64::<Q1, NTTBackward>(&mut got, &tw, &FINE, 16);
+                ntt64_reduced::<Q1, NTTBackward>(&mut want, &tw);
+            } else {
+                transform64::<Q1, NTTForward>(&mut got, &tw, &FINE, 16);
+                ntt64_reduced::<Q1, NTTForward>(&mut want, &tw);
+            }
+            assert!(got.iter().zip(&want).all(|(&g, &w)| g < 16 * p && g % p == w), "at {n} points, backward {inverse}, cut fine");
+        }
+    }
+}
+
+// Two radix-3 stages in one trip (`trip9`) leave the words a trip each leaves: forward from 16p
+// and from a loaded operand's range, and backward, on one thread and with every gate open (blocks
+// side by side, stretches cut from 256 points), at sizes with two radix-3 stages in turn as the
+// whole transform's (9), with one more under them (27), under radix 5 (45) and both (135).
+#[test]
+fn test_radix9_trips_leave_the_same_words() {
+    let mut rng = StdRng::seed_from_u64(0x99);
+    let p = Q3::P;
+    for n in [9usize, 18, 9 << 6, 9 << 13, 27, 27 << 5, 27 << 12, 45, 45 << 4, 45 << 11, 135, 135 << 3, 135 << 9] {
+        let tw = dyn_ntt_table64::<Q3>(n);
+        for plain in [SERIAL, FINE] {
+            let tripped = plain.with_trip9(9);
+            for (inverse, takes) in [(false, 16), (false, loaded_under(n)), (true, 4)] {
+                let x: Vec<u64> = (0..n).map(|_| word(&mut rng, takes * p)).collect();
+                let (mut want, mut got) = (x.clone(), x);
+                if inverse {
+                    transform64::<Q3, NTTBackward>(&mut want, &tw, &plain, 16);
+                    transform64::<Q3, NTTBackward>(&mut got, &tw, &tripped, 16);
+                } else {
+                    transform64::<Q3, NTTForward>(&mut want, &tw, &plain, takes);
+                    transform64::<Q3, NTTForward>(&mut got, &tw, &tripped, takes);
+                }
+                assert!(got == want, "{n} points, backward {inverse}, from {takes}p, {plain:?}: one trip for two stages");
+            }
+        }
     }
 }
 
@@ -1864,13 +1924,19 @@ fn test_convolutions64_match_the_cyclic_sum() {
     assert!(pool_grain(1 << 18, &SPLIT) != usize::MAX, "2^18 points no longer cut a load");
     let mut rng = StdRng::seed_from_u64(0x651);
     // With every gate open and a load long enough to cut, the first pass loads tile by tile: every
-    // kind of first pass (top pass of even and odd layer counts, radix 3, 5 and 7), with operands
+    // kind of first pass (top pass of even and odd layer counts, radix 3, 5, 7 and two radix-3
+    // stages in turn), with operands
     // that fill the transform or end in either half.
-    let filled = [1usize << 18, 1 << 19, 3 << 17, 5 << 16, 7 << 16];
+    let filled = [1usize << 18, 1 << 19, 3 << 17, 5 << 16, 7 << 16, 9 << 15];
     for n in filled {
         assert!(fills64(n, &SPLIT) && !fills64(n, &SERIAL) && !fills64(n / 8, &SPLIT), "{n} points no longer fill as they go");
     }
-    let sizes = [(1usize << 14, &SERIAL), (15 << 12, &SERIAL), (15 << 13, &SPLIT), (7 << 13, &SERIAL)].into_iter().chain(filled.map(|n| (n, &SPLIT)));
+    // And the whole transform's two radix-3 stages in one trip, as it loads (`trip9`).
+    const TRIP9: Tuning = SPLIT.with_trip9(9);
+    let sizes = [(1usize << 14, &SERIAL), (15 << 12, &SERIAL), (15 << 13, &SPLIT), (7 << 13, &SERIAL)]
+        .into_iter()
+        .chain(filled.map(|n| (n, &SPLIT)))
+        .chain([(9 << 15, &TRIP9), (27 << 14, &TRIP9)]);
     for (round, (n, gates)) in sizes.enumerate() {
         let (la, lb) = [(n, n), (n / 2 + 5, n / 2), (n / 3, n), (n - 7, 3 * n / 4)][round % 4];
         let a: Vec<u64> = (0..la).map(|_| rng.gen()).collect();
@@ -1892,7 +1958,7 @@ fn test_crt64_returns_the_coefficient() {
     let mut rng = StdRng::seed_from_u64(0x64d);
     let p = NTT_PRIMES64;
     for round in 0..20_000 {
-        let n = [1usize, 15, 9 << 7, 1 << 20, 5 << 18, 3 << 12, 7 << 10][round % 7];
+        let n = [1usize, 15, 9 << 7, 1 << 20, 5 << 18, 3 << 12, 7 << 10, 21 << 9, 25 << 10, 27 << 9, 45 << 7, 135 << 8][round % 12];
         let crt = CRT64.scaled(n);
         let x: Vec<u64> = p.iter().map(|&p| word(&mut rng, p)).collect();
         let want = (0..3).rev().fold([0u64; 3], |c, j| mul_add_192(c, p[j], x[j]));
@@ -1960,8 +2026,10 @@ fn test_products64_match_schoolbook_and_the_tier_below() {
         assert_eq!(ntt_product64(&a, None, gates), schoolbook(&a, &a), "{la} limbs squared");
     }
     // 2^12, 3 2^11, 5 2^10, 9 2^9, 15 2^8 points, past a leaf at 2^14, an odd layer count at 2^13
-    // (top three in one trip), then 7 2^9 and 7 2^11, on one thread and every gate open.
-    for (round, len) in [4096usize, 6144, 5120, 4608, 3840, 16384, 8192, 8192, 3584, 14336].into_iter().enumerate() {
+    // (top three in one trip), then 7 2^9 and 7 2^11, 135 2^5, 21 2^8, 45 2^7, 25 2^8 and 27 2^8,
+    // on one thread and every gate open.
+    let lens = [4096usize, 6144, 5120, 4608, 3840, 16384, 8192, 8192, 3584, 14336, 4320, 5376, 5760, 6400, 6912];
+    for (round, len) in lens.into_iter().enumerate() {
         let la = len / 2 + round;
         let (a, b) = (limbs(&mut rng, la, round == 3), limbs(&mut rng, len + 1 - la, round == 3));
         assert_eq!(ntt_size64(a.len() + b.len() - 1, b.len()), Ok(len));
@@ -2072,7 +2140,7 @@ fn works(t: &Tuning, seed: u64) -> Vec<Vec<u64>> {
         out.push(read32::<P2>(&res));
     }
     // The 60-bit tier the same.
-    for n in [2usize, 4, 8, 16, 32, 64, 2048, 4096, 8192, 3 << 10, 5 << 9, 7 << 9, 9 << 8, 15 << 8] {
+    for n in [2usize, 4, 8, 16, 32, 64, 2048, 4096, 8192, 3 << 10, 5 << 9, 7 << 9, 9 << 8, 15 << 8, 21 << 8, 25 << 8, 27 << 8, 45 << 7, 135 << 5] {
         let tw = dyn_ntt_table64::<Q2>(n);
         let x: Vec<u64> = (0..n).map(|_| word(&mut rng, Q2::P)).collect();
         let mut y = x.clone();
@@ -2114,6 +2182,7 @@ fn test_any_tuning_gives_the_same_results() {
         ("split_from", &[0, 100, 1000, M]),
         ("wide", &[0, 1, 600, 1500]),
         ("trip", &[0, 16, 256, 4096]),
+        ("trip9", &[0, 9, 81, 4096, M]),
         ("cut_light.least", &[0, 16, 1 << 20]),
         ("cut_light.count", &[0, 1, 64]),
         ("cut_stage.least", &[0, 16, 1 << 20]),
@@ -2145,6 +2214,7 @@ fn test_any_tuning_gives_the_same_results() {
         ("cut_light.least", &[16]),
         ("cut_core.least", &[1]),
         ("trip", &[16]),
+        ("trip9", &[9]),
         ("wide", &[0]),
     ];
     let want = works(&SERIAL, 0x7a11);

@@ -248,7 +248,8 @@ pub(crate) const NTT_MAX_TERMS64: u64 = {
 };
 
 /// The 60-bit tier's size for a product of n coefficients of at most `terms` limb products: the
-/// least there is, of 1, 3, 5, 7, 9 or 15 times a power of two (its primes share their sizes).
+/// least there is, of 1, 3, 5, 7, 9, 15, 21, 25, 27, 45 or 135 times a power of two (its primes
+/// share their sizes).
 pub fn ntt_size64(n: usize, terms: usize) -> Result<usize, NttTooLarge> {
     let least = NTT_ODD_PARTS64
         .iter()

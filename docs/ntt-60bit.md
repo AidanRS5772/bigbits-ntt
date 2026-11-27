@@ -1,6 +1,6 @@
 # BigBits NTT, tier 2: three 60-bit primes and lazy Montgomery
 
-Status: built on the CPU 2026-11-24, in the crate's existing modules with every item suffixed `64`; section 11 records what differs from this design and what was measured. The primes of section 3 were changed on 2026-11-25 for a radix-7 stage (11.9); the table there is the primes as they are now. What follows that sentence is the design as agreed 2026-11-19/20, before it was built. Operation counts are derived by hand, prime searches were run by script with deterministic Miller-Rabin, and the Rust code is an untested sketch. The GPU part of this design moved to `ntt-gpu.md` on 2026-11-23; this document is the tier on the CPU.
+Status: built on the CPU 2026-11-24, in the crate's existing modules with every item suffixed `64`; section 11 records what differs from this design and what was measured. The primes of section 3 were changed on 2026-11-25 for a radix-7 stage (11.9), and twice on 2026-11-26, for a radix-11 stage and composite odd parts (11.10) and then for the odd parts that won (11.11); the table there is the primes as they are now. What follows that sentence is the design as agreed 2026-11-19/20, before it was built. Operation counts are derived by hand, prime searches were run by script with deterministic Miller-Rabin, and the Rust code is an untested sketch. The GPU part of this design moved to `ntt-gpu.md` on 2026-11-23; this document is the tier on the CPU.
 
 Companion documents: `ntt-30bit-simd.md` covers the tier below this one, and `ntt-gpu.md` covers running either tier on a GPU.
 
@@ -19,18 +19,18 @@ Companion documents: `ntt-30bit-simd.md` covers the tier below this one, and `nt
 
 ## 3. The primes
 
-All three satisfy 315 * 2^45 | p - 1, lie between 2^59 and 2^60, and are 1 mod 2^32. The last property is for the GPU, where it takes a multiply out of each word of the reduction (`ntt-gpu.md` 4.2); nothing on the CPU uses it.
+All three satisfy 4725 * 2^41 | p - 1 (4725 = 3^3 * 5^2 * 7, the least common multiple of the odd parts), lie between 2^59 and 2^60, and are 1 mod 2^32. The last property is for the GPU, where it takes a multiply out of each word of the reduction (`ntt-gpu.md` 4.2); nothing on the CPU uses it.
 
 | Prime | p - 1 | log2 |
 |---|---|---|
-| 1086141566382243841 | 2^46 * 3^2 * 5 * 7^3 | 59.91 |
-| 809064636182691841 | 73 * 2^45 * 3^2 * 5 * 7 | 59.49 |
-| 964227717094440961 | 29 * 2^45 * 3^3 * 5 * 7 | 59.74 |
+| 654594247596441601 | 4725 * 63 * 2^41 = 2^41 * 3^5 * 5^2 * 7^2 | 59.18 |
+| 758498096421273601 | 4725 * 73 * 2^41 = 2^41 * 3^3 * 5^2 * 7 * 73 | 59.40 |
+| 924744254541004801 | 4725 * 89 * 2^41 = 2^41 * 3^3 * 5^2 * 7 * 89 | 59.68 |
 
-- Product is about 2^179.1, so the smaller operand can be about 2^51 limbs (roughly 16 petabytes). A terabyte is 2^37 limbs.
-- Transform lengths `a * 2^k` with `a` in {1, 3, 5, 7, 9, 15} are supported by all three, up to 15 * 2^45. (315 would allow 21, 35, 45, 63, 105 and 315 as well; only 7 was added, 11.9.)
+- Product is about 2^178.3, so the smaller operand can be about 2^50.26 limbs (roughly 10 petabytes). A terabyte is 2^37 limbs. A word holds 19.95p of the largest, so the schedule's 16p is all there is to spare.
+- Transform lengths `a * 2^k` with `a` in {1, 3, 5, 7, 9, 15, 21, 25, 27, 45, 135} are supported by all three, up to 135 * 2^41 (11.10, 11.11). 4725 would allow 35, 63, 75, 105, 175, 189, 225, 315 and more as well, none tried; 11 was built and timed under the primes before these and lost to padding.
 - All three share the same supported lengths, so per-prime padding is optional in this tier.
-- The three this replaced, as designed and first built: 861313428734607361, 937311672446484481 and 1076641785918259201, with 45 * 2^48 | p - 1 and lengths to 15 * 2^48.
+- The three this replaced (2026-11-26, 11.10): 814346415164620801, 842919973591449601 and 871493532018278401, with 51975 * 2^38 | p - 1 (51975 = 3^3 * 5^2 * 7 * 11). The three before them (2026-11-25 to 26, 11.9): 1086141566382243841, 809064636182691841 and 964227717094440961, with 315 * 2^45 | p - 1 and lengths to 15 * 2^45. The three before those, as designed and first built: 861313428734607361, 937311672446484481 and 1076641785918259201, with 45 * 2^48 | p - 1 and lengths to 15 * 2^48.
 
 ### Why 60 bits and not 62 or 63
 
@@ -389,3 +389,58 @@ On four threads the same from 458,752 limbs is 1.05 to 1.13 and 1.07 to 1.14, an
 Together, start against end in paired runs on one thread: a convolution at 7 2^k 1.010 to 1.013x faster (level at one size of five), a whole product 1.010 to 1.017x, a backward transform 1.012 to 1.025x. On two, four and eight threads nothing that can be told from the pool's noise; the forward change does not reach the tile-filled first pass the pool takes. The figures are in that directory's `final.md`. Not built: the stage and its blocks' top pass in one trip on the pool, whose nearest precedent (two passes a trip) did not pay under the presets on this machine.
 
 **Left.** 21 and 35, which need the twisted stage above and a way to bring its first leg under 4p on the way in; whether they would pay is not measured. The stage has not been timed on x86-64 or in WebAssembly's lanes, where it has run and agrees with a word at a time.
+
+### 11.10 Radix 11 and the composite odd parts (2026-11-26)
+
+The primes of section 3 were changed again, to the user's 51975 · {57, 59, 61} · 2^38 + 1, for a radix-11 stage and five odd parts: 11, 21 = 7 · 3, 25 = 5 · 5, 45 = 5 · 3 · 3 and 135 = 5 · 3 · 3 · 3. Each composite runs the radices it is made of in turn, the largest prime first, so 7 stays the outermost stage wherever it is (21 is 7 and then a twisted 3, which answers 11.9's "left": no twisted radix 7 is needed). The size rule is unchanged: the least odd · 2^k at or above n. The question was the user's: does less padding pay for a dearer point? Of the five, **21, 25, 45 and 135 are sizes now, and 11 is not.**
+
+**The primes alone** moved nothing that can be measured: against the three before, odd parts unchanged, one thread, paired runs, the CRT 1.001, convolutions 1.000 to 1.002, products 0.999 to 1.001. The longest size is 135 · 2^38 points, the terms a coefficient may sum about 2^50.6, and a word holds 21p of the largest prime (17p before; the schedule still goes by 16p). The 11 in p - 1 is unused once radix 11 is gone.
+
+**The network** takes up to four outer stages now (`blocks64`, a recursion where there were two fixed levels). A block under the stages twists by the root of its *frequency*, not its place; the two agree under one stage and part at the third. The core tables are cached by the block's twist in lowest terms, which is 173 kinds for this list where there were 27.
+
+**The radix-11 butterfly** was built and is recorded in `.prof-opt/2026-11-26-radix11/` (`radix11.rs.txt`, and `dft11_model.py`, which checks it against the transform and tracks every word's range):
+
+- With w the eleventh root and the legs paired over the squares mod 11 by powers of 3 (m_u = 3^u: 1, 3, 9, 5, 4), a_u = t_m + t_-m and b_u = t_m - t_-m. Outputs m and 11 - m are x_0 + G ± H, with G_v = sum a_u C(m_u m_v) and H_v = sum b_u S(m_u m_v): two 5 by 5 circulants, as radix 7 has two of three.
+- Each circulant is its mean on the inputs' sum, one product, and a remainder whose constants sum to nothing. That remainder is unmoved by taking the fifth input from all of them, so its first four outputs are a 4 by 4 matrix on four differences and the fifth is minus their sum. Turned about, the 4 by 4 matrix is Toeplitz, [[A, B], [C, A]], which Karatsuba's transpose does in nine products: [A (x + y) + (B - A) y; A (x + y) + (C - A) x], and each 2 by 2 block the same way. Every output is a sum of four products and no differences; no 1/5 appears anywhere.
+- Twenty products for eleven points, Winograd's count. Every word stays under 16p, with eighteen conditional subtracts forward (outputs under x_0's bound plus 12p, as radix 7's).
+- **1.60 ns a point forward and 1.78 backward** on one thread, in the cache and over 64 MB alike, against radix 7's 0.81 for 2.8 layers. With its constants as the butterfly's words the loop is 269 instructions (60 multiplies, 41 loads, 117 adds, 37 compares and selects). As code constants it was 414 and 1.98 ns, and a flag-setting conditional subtract made it 279. On eight threads it is 0.38, still bound by its arithmetic where every other pass waits on memory (0.25 to 0.29).
+- A zero-sum 5 by 5 remainder cannot do with fewer than four products an output (its rows span four dimensions), so its sums have to be folded: the adds and folds are what this algorithm costs, not something left over.
+
+**The twisted radix-5 stage**, which 25's second stage is the first size to run, carries its constants and p's multiples as words, as radix 7's untwisted stage does: forward 0.991 to 0.964 ns a point (96 instructions to 71), backward 1.130 to 1.017 (102 to 87). The untwisted forms keep code constants, which as words read 5% and 2.5% slower.
+
+**The sizes** (`profile_sizes64`, raw figures and the full table in that directory's `results.md`): a product of operands that just fit the part's size, timed at it and at each larger size up to the next size the list had, as time there over time at its own. Operands from about 17,000 limbs to 6.5 million; one thread in three runs agreeing within a point or two; every gate open on two, four and eight threads; and the eight-thread preset.
+
+| Part | Against (more points) | One thread | Two threads | Four | Eight | Eight, preset |
+|---|---|---:|---:|---:|---:|---:|
+| 25 | 7 2^(k+2) (12%) | 1.05 to 1.15 | 1.01 to 1.14 | 1.04 to 1.18 | 1.03 to 1.14 | 0.96 to 1.24 |
+| 21 | 3 2^(k+3) (14%) | 1.04 to 1.10 | 1.02 to 1.14 | 1.01 to 1.21 | 1.05 to 1.26 | 1.15 to 1.61 |
+| 11 | 3 2^(k+2) (9%) | 0.89 to 0.95 | 0.88 to 0.93 | 0.83 to 1.06 | 0.82 to 1.04 | 0.94 to 1.30 |
+| 11 | 45 2^(k-2) (2%) | 0.90 to 0.95 | 0.86 to 0.97 | 0.86 to 1.07 | 0.88 to 1.01 | 0.95 to 1.10 |
+| 45 | 3 2^(k+4) (6.7%) | 0.98 to 1.03 | 0.91 to 0.99 | 0.97 to 1.06 | 0.95 to 1.11 | 0.92 to 1.24 |
+| 135 | 9 2^(k+4) (6.7%) | 0.95 to 1.03 | 0.94 to 1.01 | 0.97 to 1.08 | 0.89 to 1.11 | 0.91 to 1.16 |
+
+- 25 and 21 are the cheapest sizes for what just fits them at every length and width (25 under the eight-thread preset only from 200,000 limbs), so they joined the list.
+- 11 is slower than the size above it on one and two threads at every length, and against 45 on every width, so it left the list, and its code went with it (the user's rule for a losing candidate).
+- 45 and 135 are level on one thread (2 to 5% behind under about 300,000 limbs), behind on two threads, and ahead on four and eight from 280,000 to 1.4 million limbs (45: 1.04 to 1.11 from 740,000 on eight; 135: 1.05 to 1.11 from 280,000). The user kept both, for the lengths where `ntt_product` takes this tier, millions of limbs, where they are level on one thread and faster on the pool.
+- What makes a point of 45 or 135 dear is its twisted radix-3 stages: 0.55 ns a point forward and 0.73 backward, each standing for 1.58 layers, where the core does two layers a pass for 0.24 to 0.32. Two radix-3 stages fused into one trip over the buffer, as the core fuses two layers, is what would move them, and is not built.
+
+**Left.** The radix-11 stage has not been timed on x86-64, where a product costs more against an add than here; neither have the composites. The `wide` boundaries of the M1's preset rows were settled against the old sizes and may move now that the tier pads less. Divisors of 51975 in the upper half of an octave (27 at 1.69, 105 at 1.64, 55 at 1.72, 99 at 1.55) were not tried; 27 = 3 · 3 · 3 would split the widest gap left (25 2^k to 7 2^(k+2), 12%) with the stages that exist.
+
+### 11.11 The primes of 4725, the radix-9 trip, and 27 (2026-11-26)
+
+With radix 11 gone (11.10), the user gave primes made of the kept odd parts alone: 4725 · {63, 73, 89} · 2^41 + 1, 4725 = 3^3 · 5^2 · 7 being the least common multiple of 3, 5, 7, 9, 15, 21, 25, 45 and 135. They have three more twos than the primes before (the longest size is 135 · 2^41) and the terms a coefficient may sum fall to about 2^50.26, which the test's 2^50 still holds. Against the primes before, odd parts unchanged, one thread, paired: the CRT 1.001, convolutions 0.997 to 1.001, products 0.999 to 1.000. Nothing moved. The user then asked for a fused radix-3 stage, a radix-9 stage, to cheapen the parts that run two radix-3 stages in turn (9, 45, 135), and for 27 to be tested with it. Figures in `.prof-opt/2026-11-26-radix9/results.md`.
+
+**The radix-9 trip.** Where a block's radix is 3 and its thirds' too, the two stages run as one trip over the block, a tile of its ninths at a time, as `double64` runs the core's two passes: the block's stage on ninths (j, 3 + j, 6 + j), then each third's on (3j, 3j + 1, 3j + 2), backward the other way about. The steps and the words are the two passes' (a test holds them equal word for word), so nothing else about a size changes. A Winograd 9-point butterfly would save no products: untwisted it is about ten, which the trip is too (the multiply by one of the first third is what brings its legs under 2p, and costs what the fold it stands for would), and twisted eighteen either way. So what the trip can save is a trip over the buffer, which is what a pass on the pool waits for (11.7), and nothing on one thread.
+
+- As first written its radix-3 butterflies read their `unit` and `fold` flags from fields. A pass's single loop is split on them by the compiler; the trip's six loops in one closure were not, so every loop tested them a point (36 instructions where a pass's loop is 30) and the trip took 13 to 35% longer than two passes on one thread. With the flags as types (`Stage3FwdAs<FOLD, UNIT>`, dispatched once a trip) it is level: 0.943 against 0.934 ns a point for the whole transform's two stages forward in the cache, 1.128 against 1.129 backward over 64 MB.
+- On eight threads over 64 MB it is 0.30 to 0.37 ns a point where the two passes take 0.51 to 0.55: 1.47 to 1.71 times as fast.
+- Whole calls, the trip on every block against off, paired: one thread 1.002 to 1.016 (about 1% slower); two and four threads level within the noise; eight threads 0.92 to 0.99 from about 4M points (a product at 9 · 2^19 points 0.932, at 45 · 2^17 0.977, at 135 · 2^15 0.990) and up to 1.11 slower on blocks under about 150,000 points. Two passes of a dozen are a small part of a call, even halved.
+- It is a tuning field, `trip9`: the least block that takes it. The user chose to keep it on every width, and the M1's rows have it from blocks of 2^19 points, under which eight threads lost.
+
+**27** = 3 · 3 · 3 (a trip, then a pass) splits the widest gap the list had, 25 · 2^k to 7 · 2^(k+2), at 1.6875 of the octave. Its competitor has only 3.7% more points, so a product that just fits it gains little: on one thread 0.93 to 1.01 to 110,592 limbs an operand and 1.013 to 1.026 from 221,184 to 7M (three runs agreeing); on two threads 1.02 to 1.03 from 221,184; on four 1.00 to 1.08; on eight with the trip 1.02 to 1.08 from 442,368; under the eight-thread preset 1.03 to 1.09 from 221,184. The user added it. 25 stays the cheapest for what fits it with 27 above it: 1.05 to 1.14 on one thread, 1.00 to 1.18 on the pool. It needs no tables of its own: its blocks' twists are 135th roots.
+
+**45 and 135 with the trip.** On one thread the trip moves neither (45 against 3 · 2^(k+4): 0.96 to 1.02; 135 against 9 · 2^(k+4): 0.92 to 1.02, as before). On eight threads 45 still gains (1.06 to 1.11 from 737,280 limbs), but 135 no longer does (0.92 to 1.02, where without the trip it was 1.05 to 1.11): the trip gains more at 9 · 2^k, where it is the whole transform's and loads its operand as it goes, than at 135 · 2^k, where it is a block's. 135 still gains 1.03 to 1.04 on four threads, and the user kept it.
+
+**A profiling pass over the day's changes** (`.prof-opt/2026-11-26-uncommitted/`, the report and `final.md` there). Against HEAD the sizes HEAD has read level on one thread but 9 2^17, 0.8% slower for the trip, and level on eight threads (a first reading of 2 to 3% did not survive nine pairs and a bisect over the day's snapshots). A one-thread product's samples put the composites' outer stages at a fifth to a third of it (135 2^14: radix 3 21.9%, radix 5 8.6%), every one bound by its instructions. Two changes were kept, each measured against the build before it: radix 3 and radix 5 backward take their legs under 4p as they come (`WIDE`, as radix 7's does since 11.9), so only what adds to leg 0 is brought into range. A twisted radix-3 stage backward 0.740 to 0.647 ns a point and radix 5's 1.017 to 0.926, its untwisted one 0.769 to 0.683; radix 3's untwisted last step kept its folds, which as fewer instructions read 9 to 16% slower. A caller's backward transform is 1.011 to 1.031x faster at every size with a 3 or a 5, a product 1.003 to 1.012x on one thread, level on eight.
+
+**Left.** Neither the trip nor 27 has been timed on x86-64. The `wide` boundaries of the M1's rows were settled before any of 11.10 and 11.11. A trip of a block's radix-5 stage and its thirds' (45, 135) or of a radix-7 or radix-5 stage and a power of two's top pass is the same idea one level over and is not built.

@@ -4,11 +4,11 @@
 //! The lazy networks (`transform32`, `transform64`) are what convolutions run; `ntt32` and `ntt64`
 //! add a pass that leaves residues and makes backward the inverse.
 use super::field::{
-    ahead, by_arch, mul_shoup, on_lanes64, shoup_of64, shoup_on, shoup_pre, shoup_under, splat2, Kernel64, Lanes, Lanes64,
+    ahead, by_arch, mul_shoup, on_lanes64, shoup_of64, shoup_on, shoup_pre, shoup_under, splat2, splat4, Kernel64, Lanes, Lanes64,
     MAX_LANES, Modulus, Montgomery, mul_shoup64, NTTPrime32, NTTPrime64, Red, Reduce, size_parts64, unit_root64,
     NTT_ODD_PARTS64,
 };
-use super::twiddles::{stages, NTTDir, NTTForward, NTTTwidles32, NTTTwidles64};
+use super::twiddles::{NTTDir, NTTForward, NTTTwidles32, NTTTwidles64};
 use super::{join, join_if, placed, Cut, Tuning};
 
 /// The transform of `buf` in place mod P, forward or backward by `D`, residues under p in and out.
@@ -67,8 +67,8 @@ const fn reorder_work(n: usize) -> usize {
 /// `x[j] w^(j k)`.
 pub struct NttSpectrum<'a, T> {
     points: &'a [T],
-    // The points are `odd` blocks of 2^bits.
-    odd: usize,
+    // The points are blocks of 2^bits, as many as the odd part at `part` of `NTT_ODD_PARTS64`.
+    part: usize,
     bits: u32,
 }
 
@@ -76,17 +76,17 @@ impl<'a, T> NttSpectrum<'a, T> {
     /// Over a forward transform's points. Panics on a length no transform has.
     pub fn new(points: &'a [T]) -> Self {
         let n = points.len();
-        assert!(n == 0 || size_parts64(n).is_some(), "{n} points are no transform's");
-        let bits = if n == 0 { 0 } else { n.trailing_zeros() };
-        NttSpectrum { points, odd: n >> bits, bits }
+        let Some((part, bits)) = size_parts64(n.max(1)) else { panic!("{n} points are no transform's") };
+        NttSpectrum { points, part, bits: bits as u32 }
     }
 
     /// Where among the points the sum for frequency `k` lies.
     pub fn slot(&self, k: usize) -> usize {
         assert!(k < self.points.len(), "a transform of {} points has no frequency {k}", self.points.len());
         // Frequency a q + e is in the block holding e mod a, at q with its bits turned.
-        let block = RESIDUE_BLOCKS[self.odd][k % self.odd];
-        (block << self.bits) + turned_bits(k / self.odd, self.bits)
+        let odd = NTT_ODD_PARTS64[self.part];
+        let block = RESIDUE_BLOCKS[self.part][k % odd] as usize;
+        (block << self.bits) + turned_bits(k / odd, self.bits)
     }
 }
 
@@ -121,8 +121,8 @@ pub(crate) fn reorder<T: Copy + Send>(buf: &mut [T], back: bool, par: bool, t: &
     if n < 2 {
         return;
     }
-    assert!(size_parts64(n).is_some(), "{n} points are no transform's");
-    let block = 1 << n.trailing_zeros();
+    let Some((part, twos)) = size_parts64(n) else { panic!("{n} points are no transform's") };
+    let block = 1 << twos;
     let odd = n / block;
     let short = odd > 1 && n <= INTERLEAVE_HELD;
     let blocks = |buf: &mut [T]| {
@@ -134,24 +134,25 @@ pub(crate) fn reorder<T: Copy + Send>(buf: &mut [T], back: bool, par: bool, t: &
         blocks(buf);
     }
     if odd > 1 {
-        interleave(buf, odd, &BLOCK_RESIDUES[odd], (short, back), par);
+        interleave(buf, odd, &BLOCK_RESIDUES[part], (short, back), par);
     }
     if back {
         blocks(buf);
     }
 }
 
-// For each odd part, the frequencies mod it that a transform's blocks hold in turn.
-const BLOCK_RESIDUES: [[usize; ODD_MAX]; ODD_MAX + 1] = {
-    let mut residues = [[0; ODD_MAX]; ODD_MAX + 1];
-    let mut odd = 1;
-    while odd <= ODD_MAX {
-        let mut d = 0;
+// For each odd part (by its place in `NTT_ODD_PARTS64`), the frequencies mod it that a transform's
+// blocks hold in turn.
+const BLOCK_RESIDUES: [[u8; ODD_MAX]; NTT_ODD_PARTS64.len()] = {
+    let mut residues = [[0; ODD_MAX]; NTT_ODD_PARTS64.len()];
+    let mut part = 0;
+    while part < NTT_ODD_PARTS64.len() {
+        let (odd, mut d) = (NTT_ODD_PARTS64[part], 0);
         while d < odd {
-            residues[odd][d] = frequency(odd, d);
+            residues[part][d] = frequency(odd, d) as u8;
             d += 1;
         }
-        odd += 2;
+        part += 1;
     }
     residues
 };
@@ -162,13 +163,13 @@ const fn turned_bits(q: usize, bits: u32) -> usize {
 }
 
 // The other way: for each odd part, the block that holds each residue.
-const RESIDUE_BLOCKS: [[usize; ODD_MAX]; ODD_MAX + 1] = {
-    let mut blocks = [[0; ODD_MAX]; ODD_MAX + 1];
+const RESIDUE_BLOCKS: [[u8; ODD_MAX]; NTT_ODD_PARTS64.len()] = {
+    let mut blocks = [[0; ODD_MAX]; NTT_ODD_PARTS64.len()];
     let mut part = 0;
     while part < NTT_ODD_PARTS64.len() {
         let (odd, mut d) = (NTT_ODD_PARTS64[part], 0);
         while d < odd {
-            blocks[odd][BLOCK_RESIDUES[odd][d]] = d;
+            blocks[part][BLOCK_RESIDUES[part][d] as usize] = d as u8;
             d += 1;
         }
         part += 1;
@@ -176,8 +177,18 @@ const RESIDUE_BLOCKS: [[usize; ODD_MAX]; ODD_MAX + 1] = {
     blocks
 };
 
-// The greatest odd part a size has.
-const ODD_MAX: usize = 15;
+// The greatest odd part a size has, which a block's index in a byte holds.
+const ODD_MAX: usize = {
+    let (mut most, mut part) = (0, 0);
+    while part < NTT_ODD_PARTS64.len() {
+        if NTT_ODD_PARTS64[part] > most {
+            most = NTT_ODD_PARTS64[part];
+        }
+        part += 1;
+    }
+    assert!(most <= 256);
+    most
+};
 
 // A bit reversal's tile side in bits (4,096 points through the stack), and the tiles a pool task
 // takes.
@@ -275,16 +286,16 @@ fn tiles<T: Copy + Send>(x: Shared<T>, (side, mid): (u32, u32), turned: &[usize;
     }
 }
 
-// The most points of a matrix that go through the stack, and the most chunks its rows are cut into
-// past that.
-const INTERLEAVE_HELD: usize = ODD_MAX * 256;
+// The most points of a matrix that go through the stack (30 KB of words), and the most chunks its
+// rows are cut into past that.
+const INTERLEAVE_HELD: usize = 3840;
 const INTERLEAVE_CHUNKS: usize = 256;
 
 // `rows` rows of one length to their columns in turn: point q of row d goes to q rows + to[d] (or
 // back, with `back`). A short matrix goes through the stack (with `turn`, to the column of q
 // turned). A longer one has its rows cut into chunks, moved whole along their permutation's cycles,
 // and the smaller matrices left done the same way.
-fn interleave<T: Copy + Send>(x: &mut [T], rows: usize, to: &[usize; ODD_MAX], (turn, back): (bool, bool), par: bool) {
+fn interleave<T: Copy + Send>(x: &mut [T], rows: usize, to: &[u8; ODD_MAX], (turn, back): (bool, bool), par: bool) {
     let len = x.len() / rows;
     if x.len() <= INTERLEAVE_HELD {
         let bits = len.trailing_zeros();
@@ -297,7 +308,7 @@ fn interleave<T: Copy + Send>(x: &mut [T], rows: usize, to: &[usize; ODD_MAX], (
         for d in 0..rows {
             for q in 0..len {
                 let column = if turn { turned_bits(q, bits) } else { q };
-                let (in_rows, in_columns) = (d * len + q, column * rows + to[d]);
+                let (in_rows, in_columns) = (d * len + q, column * rows + to[d] as usize);
                 if back {
                     x[in_rows] = held[in_columns];
                 } else {
@@ -415,7 +426,8 @@ impl<'a> Tables<'a> {
     }
 }
 
-// The outermost stage's radix: 7 (the 60-bit tier's only), then 5, then 3, then the core.
+// The outermost stage's radix: the largest prime first, 7 (the 60-bit tier's only), then 5, then 3,
+// then the core. A size's stages run in that order, and so do any first few of them.
 pub(crate) const fn ntt_radix(n: usize) -> usize {
     if n % 7 == 0 {
         7
@@ -1376,66 +1388,179 @@ pub(crate) fn transform64_of<Q: NTTPrime64, F: Fill64>(buf: &mut [u64], tw: &imp
 // cut for the pool.
 #[inline]
 pub(crate) fn fills64(n: usize, t: &Tuning) -> bool {
-    pool_grain(n, t) != usize::MAX && {
-        let ([(first, _), _], _) = stages(n);
-        match first {
+    pool_grain(n, t) != usize::MAX
+        && match ntt_radix(n) {
             // A power of two's top pass fills, but not the lone layer of a short odd count.
-            0 => n.trailing_zeros() % 2 == 0 || n >= t.top8_min,
+            2 => n.trailing_zeros() % 2 == 0 || n >= t.top8_min,
             _ => t.splits(n),
+        }
+}
+
+fn network64<Q: NTTPrime64, D: NTTDir, F: Fill64>(buf: &mut [u64], tw: &impl NTTTwidles64<Q>, t: &Tuning, takes: u64, fill: Option<&F>) {
+    debug_assert!(fill.is_none() || !D::INV);
+    if buf.len() >= 2 {
+        blocks64::<Q, D, F>(buf, tw, t, (1, 0), takes, fill);
+    }
+}
+
+// A block of a transform, at `at` of the `blocks` the stages above it leave (the whole transform is
+// block 0 of 1): its own stage, twisted by its frequency's root, then each of its blocks, down to a
+// core. Forward from values under `bound` p's (each step adds to it along the points it does not
+// multiply, which come back down where it would pass 16p, `grows`); only the whole transform's
+// first pass fills.
+fn blocks64<Q: NTTPrime64, D: NTTDir, F: Fill64>(x: &mut [u64], tw: &impl NTTTwidles64<Q>, t: &Tuning, (blocks, at): (usize, usize), mut bound: u64, fill: Option<&F>) {
+    let (len, whole) = (x.len(), blocks == 1);
+    let radix = ntt_radix(len);
+    // A core with no stage above it is the whole transform, mod z^n - 1.
+    if radix == 2 {
+        return if D::INV { core64_bwd::<Q>(x, tw.core(at), t, whole) } else { core64_fwd::<Q, F>(x, tw.core(at), bound, t, whole, fill) };
+    }
+    if nines64(len, t) {
+        return trip9_64::<Q, D, F>(x, tw, t, (blocks, at), bound, fill);
+    }
+    let (freq, grain) = (frequency(blocks, at), stage_grain(radix, len, t));
+    // The whole transform's legs are twisted by one, so forward skips the twist where they come
+    // under 2p.
+    if !D::INV {
+        let unit = whole && bound <= 2;
+        let fold = grows(&mut bound, stage_adds(radix));
+        match fill {
+            Some(fill) => first_stage64::<Q, F>(x, radix, (fold, unit), grain, fill, t),
+            None => stage64::<Q, D>(x, radix, blocks, freq, (fold, unit), grain, t),
+        }
+    }
+    each_block(x, len / radix, t.splits(len), at * radix, &|at, x| blocks64::<Q, D, fn(usize, &mut [u64])>(x, tw, t, (blocks * radix, at), bound, None));
+    // Backward the whole transform's stage is last: no twist, nothing to keep in range.
+    if D::INV {
+        stage64::<Q, D>(x, radix, blocks, freq, (false, whole), grain, t);
+    }
+}
+
+// Whether a block's radix-3 stage and its thirds' share one trip: where both are radix 3, from
+// `trip9`.
+#[inline(always)]
+fn nines64(len: usize, t: &Tuning) -> bool {
+    len >= t.trip9 && ntt_radix(len) == 3 && ntt_radix(len / 3) == 3
+}
+
+// A block's radix-3 stage and its thirds' in one trip (`nine64`), then each of its ninths: the steps
+// `blocks64` takes a level at a time, with the same folds. The whole transform's block (one of
+// one) is `unit` where its legs come under 2p, and backward is the last step.
+fn trip9_64<Q: NTTPrime64, D: NTTDir, F: Fill64>(
+    x: &mut [u64],
+    tw: &impl NTTTwidles64<Q>,
+    t: &Tuning,
+    (blocks, at): (usize, usize),
+    mut bound: u64,
+    fill: Option<&F>,
+) {
+    let len = x.len();
+    let (whole, grain, roots) = (blocks == 1, stage_grain(9, len, t), roots9::<Q>(blocks, at));
+    if !D::INV {
+        let unit = whole && bound <= 2;
+        let (fold, folds) = (grows(&mut bound, stage_adds(3)), grows(&mut bound, stage_adds(3)));
+        // A fold leaves the bound at 12p, so the second stage does not fold too; legs under 2p fold
+        // at neither.
+        debug_assert!(!(fold && folds) && !(unit && (fold || folds)));
+        match (fold, unit, folds) {
+            (true, ..) => nine_fwd::<Q, F, true, false, false>(x, grain, roots, fill, t),
+            (_, true, _) => nine_fwd::<Q, F, false, true, false>(x, grain, roots, fill, t),
+            (_, _, true) => nine_fwd::<Q, F, false, false, true>(x, grain, roots, fill, t),
+            _ => nine_fwd::<Q, F, false, false, false>(x, grain, roots, fill, t),
+        }
+    }
+    each_block(x, len / 9, t.splits(len), at * 9, &|at, x| blocks64::<Q, D, fn(usize, &mut [u64])>(x, tw, t, (blocks * 9, at), bound, None));
+    if D::INV {
+        if whole {
+            nine_bwd::<Q, true>(x, grain, roots, t)
+        } else {
+            nine_bwd::<Q, false>(x, grain, roots, t)
         }
     }
 }
 
-fn network64<Q: NTTPrime64, D: NTTDir, F: Fill64>(buf: &mut [u64], tw: &impl NTTTwidles64<Q>, t: &Tuning, takes: u64, fill: Option<&F>) {
-    let n = buf.len();
-    debug_assert!(fill.is_none() || !D::INV);
-    if n < 2 {
-        return;
+// A radix-3 stage whose flags are its type's, as a pass's `FOLD` is: where several passes share a
+// trip, their loops are too many for the compiler to split each on a field, and as fields the
+// fused trip ran 36 instructions a butterfly where a pass runs 30.
+#[derive(Clone, Copy)]
+struct Stage3FwdAs<const FOLD: bool, const UNIT: bool>([[u64; 2]; 2]);
+
+impl<const FOLD: bool, const UNIT: bool> Butterfly64<3> for Stage3FwdAs<FOLD, UNIT> {
+    #[inline(always)]
+    fn on<V: Lanes64, Q: NTTPrime64>(self, x: [V; 3]) -> [V; 3] {
+        Stage3Fwd { rho: self.0, fold: FOLD, unit: UNIT }.on::<V, Q>(x)
     }
-    let (outer, core) = stages(n);
-    let [(first, _), (second, _)] = outer;
-    let (blocks, sub) = (first.max(1), second.max(1));
-    let len = n / blocks;
-    let splits = |radix: usize, len: usize| radix != 0 && t.splits(len);
-    let grain = |radix: usize, len: usize| t.cut_stage.grain(len / radix.max(1), splits(radix, len));
-    // The bound in p's: each step adds to it along the points it does not multiply, which come back
-    // down where it would pass 16p (`grows`).
-    let mut bound = takes;
-    // With no outer stage the core's first block is the whole transform, mod z^n - 1.
-    let whole = first == 0;
-    // The outermost stage's legs are twisted by one, so forward skips the twist where they come
-    // under 2p.
-    if !D::INV && first != 0 {
-        let unit = bound <= 2;
-        let fold = grows(&mut bound, stage_adds(first));
-        match fill {
-            Some(fill) => first_stage64::<Q, F>(buf, first, (fold, unit), grain(first, n), fill, t),
-            None => stage64::<Q, D>(buf, first, 1, 0, (fold, unit), grain(first, n), t),
-        }
+}
+
+#[derive(Clone, Copy)]
+struct Stage3BwdAs<const UNIT: bool>([[u64; 2]; 2]);
+
+impl<const UNIT: bool> Butterfly64<3> for Stage3BwdAs<UNIT> {
+    #[inline(always)]
+    fn on<V: Lanes64, Q: NTTPrime64>(self, x: [V; 3]) -> [V; 3] {
+        Stage3Bwd { rho: self.0, unit: UNIT }.on::<V, Q>(x)
     }
-    // With no outer stage, the core's first pass is the transform's and the one that fills.
-    let fill = fill.filter(|_| whole);
-    each_block(buf, len, splits(first, n), 0, &|at, x| {
-        let mut bound = bound;
-        if !D::INV && second != 0 {
-            let fold = grows(&mut bound, stage_adds(second));
-            stage64::<Q, D>(x, second, first, at, (fold, false), grain(second, len), t);
+}
+
+// The block's twists and its thirds'.
+type Roots9 = ([[u64; 2]; 2], [[[u64; 2]; 2]; 3]);
+
+// The twists of a radix-3 stage of block `at` of `blocks`, and of its thirds'.
+fn roots9<Q: NTTPrime64>(blocks: usize, at: usize) -> Roots9 {
+    let twists = |blocks: usize, freq: usize| [unit_root64::<Q>(freq, blocks * 3), unit_root64::<Q>(2 * freq, blocks * 3)];
+    (twists(blocks, frequency(blocks, at)), [0, 1, 2].map(|j| twists(blocks * 3, frequency(blocks * 3, at * 3 + j))))
+}
+
+// The trip forward: the block's stage folding as `FOLD` says (`UNIT`: untwisted, legs under 2p),
+// its thirds' as `FOLDS`.
+fn nine_fwd<Q: NTTPrime64, F: Fill64, const FOLD: bool, const UNIT: bool, const FOLDS: bool>(x: &mut [u64], grain: usize, (first, thirds): Roots9, fill: Option<&F>, t: &Tuning) {
+    nine64::<Q, _, _, F>(x, grain, (Stage3FwdAs::<FOLD, UNIT>(first), thirds.map(Stage3FwdAs::<FOLDS, false>)), false, fill, t)
+}
+
+// The trip backward: the thirds' stages, then the block's (`UNIT`: the last step, untwisted).
+fn nine_bwd<Q: NTTPrime64, const UNIT: bool>(x: &mut [u64], grain: usize, (first, thirds): Roots9, t: &Tuning) {
+    nine64::<Q, _, _, fn(usize, &mut [u64])>(x, grain, (Stage3BwdAs::<UNIT>(first), thirds.map(Stage3BwdAs::<false>)), true, None, t)
+}
+
+// A block's radix-3 stage (`first`) and its thirds' (`thirds`) in one trip, a tile of its ninths at
+// a time: the same steps in the same order as a trip each. Forward the block's stage first, filling
+// each tile first where `fill` says; backward its thirds' first.
+fn nine64<Q: NTTPrime64, A: Butterfly64<3> + Sync, B: Butterfly64<3> + Sync, F: Fill64>(
+    x: &mut [u64],
+    grain: usize,
+    (first, thirds): (A, [B; 3]),
+    inv: bool,
+    fill: Option<&F>,
+    t: &Tuning,
+) {
+    let leg = x.len() / 9;
+    tiles64(legs64::<9>(x), grain, t.tile64, &|at, mut tile| {
+        if let Some(fill) = fill {
+            tile.iter_mut().enumerate().for_each(|(k, part)| fill(k * leg + at, part));
         }
-        each_block(x, core, splits(second, len), at * sub, &|block, x| {
-            if D::INV {
-                core64_bwd::<Q>(x, tw.core(block), t, whole)
-            } else {
-                core64_fwd::<Q, F>(x, tw.core(block), bound, t, whole, fill)
-            }
-        });
-        if D::INV && second != 0 {
-            stage64::<Q, D>(x, second, first, at, (false, false), grain(second, len), t);
+        let [x0, x1, x2, x3, x4, x5, x6, x7, x8] = tile;
+        if inv {
+            sweep64::<Q, 3>([&mut *x0, &mut *x1, &mut *x2], thirds[0], t);
+            sweep64::<Q, 3>([&mut *x3, &mut *x4, &mut *x5], thirds[1], t);
+            sweep64::<Q, 3>([&mut *x6, &mut *x7, &mut *x8], thirds[2], t);
+        }
+        // The block's stage: leg i of it is ninths 3 i to 3 i + 2, so its butterflies meet ninths
+        // j, 3 + j and 6 + j.
+        sweep64::<Q, 3>([&mut *x0, &mut *x3, &mut *x6], first, t);
+        sweep64::<Q, 3>([&mut *x1, &mut *x4, &mut *x7], first, t);
+        sweep64::<Q, 3>([&mut *x2, &mut *x5, &mut *x8], first, t);
+        if !inv {
+            sweep64::<Q, 3>([x0, x1, x2], thirds[0], t);
+            sweep64::<Q, 3>([x3, x4, x5], thirds[1], t);
+            sweep64::<Q, 3>([x6, x7, x8], thirds[2], t);
         }
     });
-    // Backward the outermost stage is last: no twist, nothing to keep in range.
-    if D::INV && first != 0 {
-        stage64::<Q, D>(buf, first, 1, 0, (false, true), grain(first, n), t);
-    }
+}
+
+// The stretches a radix stage's legs are cut into across the pool, where its blocks split.
+#[inline(always)]
+fn stage_grain(radix: usize, len: usize, t: &Tuning) -> usize {
+    t.cut_stage.grain(len / radix, t.splits(len))
 }
 
 // Whether the points a step does not multiply come down before a step adding `by` p's (to 8p, or 4p
@@ -1607,25 +1732,34 @@ unsafe fn mirror_lanes<V: Lanes64, Q: NTTPrime64>(front: *mut u64, back: *mut u6
 }
 
 // The length-3 transform across the legs: x0 under B and t1, t2 under 2p, to values under B + 4p.
+// With `WIDE` the t come under 4p, as backward has them, and the values are under B + 8p: the
+// product takes any word, so nothing needs bringing into range first.
 #[inline(always)]
-fn dft3<V: Lanes64, Q: NTTPrime64>(x0: V, t1: V, t2: V) -> [V; 3] {
+fn dft3<V: Lanes64, Q: NTTPrime64, const WIDE: bool>(x0: V, t1: V, t2: V) -> [V; 3] {
     let [p, p2, p4, _] = multiples::<V, Q>();
-    debug_assert!(x0.top() < 12 * Q::P && t1.top() < 2 * Q::P && t2.top() < 2 * Q::P);
-    let m = mul(t1.vadd(p2).vsub(t2), Q::W15[5], p);
-    [x0.vadd(t1).vadd(t2), x0.vadd(p2).vsub(t2).vadd(m), x0.vadd(p4).vsub(t1).vsub(m)]
+    // What a t is under, and what a t and a product are under together.
+    let (one, both) = if WIDE { (p4, V::splat(6 * Q::P)) } else { (p2, p4) };
+    debug_assert!(x0.top() < if WIDE { 8 } else { 12 } * Q::P && t1.top().max(t2.top()) < if WIDE { 4 } else { 2 } * Q::P);
+    // The primitive cube root, w_135^45.
+    let m = mul(t1.vadd(one).vsub(t2), Q::W135[45], p);
+    [x0.vadd(t1).vadd(t2), x0.vadd(one).vsub(t2).vadd(m), x0.vadd(both).vsub(t1).vsub(m)]
 }
 
 // The length-5 transform across the legs (`K5`): x0 under B and four t under 2p, to values under B
-// + 8p.
+// + 8p. The constants and p's multiples come as the butterfly's words (`k`, `m`): as constants of
+// the code the twisted loops, short of registers, built them again every turn.
+// With `WIDE` the t come under 4p, as backward has them: a product takes any word, so only the
+// sums' total, which leg 0's output takes, is brought back under 8p, one fold for four.
 #[inline(always)]
-fn dft5<V: Lanes64, Q: NTTPrime64>(x0: V, [t1, t2, t3, t4]: [V; 4]) -> [V; 5] {
-    let ([p, p2, p4, _], k) = (multiples::<V, Q>(), &Q::K5);
-    debug_assert!(x0.top() < 8 * Q::P && t1.top().max(t2.top()).max(t3.top()).max(t4.top()) < 2 * Q::P);
+fn dft5<V: Lanes64, Q: NTTPrime64, const WIDE: bool>(x0: V, [t1, t2, t3, t4]: [V; 4], k: &[[u64; 2]; 5], [p, p2, p4, p8]: [V; 4]) -> [V; 5] {
+    // What a t is under, and a sum or a difference of two.
+    let (one, two) = if WIDE { (p4, p8) } else { (p2, p4) };
+    debug_assert!(x0.top() < 8 * Q::P && t1.top().max(t2.top()).max(t3.top()).max(t4.top()) < if WIDE { 4 } else { 2 } * Q::P);
     let (a1, a2) = (t1.vadd(t4), t2.vadd(t3));
-    let (b1, b2) = (t1.vadd(p2).vsub(t4), t2.vadd(p2).vsub(t3));
-    let s = a1.vadd(a2);
+    let (b1, b2) = (t1.vadd(one).vsub(t4), t2.vadd(one).vsub(t3));
+    let s = if WIDE { a1.vadd(a2).under(p8) } else { a1.vadd(a2) };
     let u = x0.vadd(mul(s, k[0], p));
-    let e = mul(a1.vadd(p4).vsub(a2), k[1], p);
+    let e = mul(a1.vadd(two).vsub(a2), k[1], p);
     let (v1, v2) = (u.vadd(e), u.vadd(p2).vsub(e));
     let g = mul(b1.vadd(b2), k[2], p);
     let (h1, h2) = (mul(b1, k[3], p), mul(b2, k[4], p));
@@ -1691,16 +1825,18 @@ impl Butterfly64<3> for Stage3Fwd {
     #[inline(always)]
     fn on<V: Lanes64, Q: NTTPrime64>(self, [x0, x1, x2]: [V; 3]) -> [V; 3] {
         if self.unit {
-            return dft3::<V, Q>(x0, x1, x2);
+            return dft3::<V, Q, false>(x0, x1, x2);
         }
         let [p, _, _, p8] = multiples::<V, Q>();
         let leg0 = if self.fold { x0.under(p8) } else { x0 };
-        dft3::<V, Q>(leg0, mul(x1, self.rho[0], p), mul(x2, self.rho[1], p))
+        dft3::<V, Q, false>(leg0, mul(x1, self.rho[0], p), mul(x2, self.rho[1], p))
     }
 }
 
-// Its transpose: legs under 4p in; after the transform they are twisted and leg 0 brought under 4p.
-// `unit` is the last step: no twist, legs left under 8p.
+// Its transpose: legs under 4p in, taken as they come (`dft3`'s `WIDE`); after the transform they
+// are twisted and leg 0, under 12p, brought under 4p. `unit` is the last step: no twist, its legs
+// brought under 2p first and left under 8p (taken as they come, that loop read 9 to 16% slower for
+// six instructions fewer).
 #[derive(Clone, Copy)]
 struct Stage3Bwd {
     rho: [[u64; 2]; 2],
@@ -1710,53 +1846,76 @@ struct Stage3Bwd {
 impl Butterfly64<3> for Stage3Bwd {
     #[inline(always)]
     fn on<V: Lanes64, Q: NTTPrime64>(self, [x0, x1, x2]: [V; 3]) -> [V; 3] {
-        let [p, p2, p4, _] = multiples::<V, Q>();
+        let [p, p2, p4, p8] = multiples::<V, Q>();
         debug_assert!(x0.top().max(x1.top()).max(x2.top()) < 4 * Q::P);
-        let [z0, z1, z2] = dft3::<V, Q>(x0, x1.under(p2), x2.under(p2));
         if self.unit {
-            return [z0, z1, z2];
+            return dft3::<V, Q, false>(x0, x1.under(p2), x2.under(p2));
         }
-        [z0.under(p4), mul(z1, self.rho[0], p), mul(z2, self.rho[1], p)]
+        let [z0, z1, z2] = dft3::<V, Q, true>(x0, x1, x2);
+        [z0.under(p8).under(p4), mul(z1, self.rho[0], p), mul(z2, self.rho[1], p)]
     }
 }
 
-// The same of radix 5, on the block's root to the first four powers.
+// The same of radix 5, on the block's root to the first four powers. `k` is `K5` and `m` p, 2p, 4p
+// and 8p, as words (`dft5`).
 #[derive(Clone, Copy)]
 struct Stage5Fwd {
     rho: [[u64; 2]; 4],
+    k: [[u64; 2]; 5],
+    m: [u64; 4],
     fold: bool,
     unit: bool,
+}
+
+impl Stage5Fwd {
+    fn of<Q: NTTPrime64>(rho: [[u64; 2]; 4], fold: bool, unit: bool) -> Self {
+        Stage5Fwd { rho, k: Q::K5, m: multiples::<u64, Q>(), fold, unit }
+    }
 }
 
 impl Butterfly64<5> for Stage5Fwd {
     #[inline(always)]
     fn on<V: Lanes64, Q: NTTPrime64>(self, [x0, x1, x2, x3, x4]: [V; 5]) -> [V; 5] {
+        // The outermost stage keeps them as code constants: as words that loop read 5% slower.
         if self.unit {
-            return dft5::<V, Q>(x0, [x1, x2, x3, x4]);
+            return dft5::<V, Q, false>(x0, [x1, x2, x3, x4], &Q::K5, multiples::<V, Q>());
         }
-        let ([p, _, _, p8], rho) = (multiples::<V, Q>(), &self.rho);
+        let m = splat4::<V>(self.m);
+        let ([p, _, _, p8], rho) = (m, &self.rho);
         let leg0 = if self.fold { x0.under(p8) } else { x0 };
         let t = [mul(x1, rho[0], p), mul(x2, rho[1], p), mul(x3, rho[2], p), mul(x4, rho[3], p)];
-        dft5::<V, Q>(leg0, t)
+        dft5::<V, Q, false>(leg0, t, &self.k, m)
     }
 }
 
-// Its transpose: the four product legs come under 2p, leg 0 stays under 4p, the sums under 12p.
+// Its transpose: legs under 4p in, taken as they come (`dft5`'s `WIDE`); after the transform leg 0,
+// under 12p, comes back under 4p and the four others are twisted. `unit` is the last step, every
+// leg left under 12p.
 #[derive(Clone, Copy)]
 struct Stage5Bwd {
     rho: [[u64; 2]; 4],
+    k: [[u64; 2]; 5],
+    m: [u64; 4],
     unit: bool,
+}
+
+impl Stage5Bwd {
+    fn of<Q: NTTPrime64>(rho: [[u64; 2]; 4], unit: bool) -> Self {
+        Stage5Bwd { rho, k: Q::K5, m: multiples::<u64, Q>(), unit }
+    }
 }
 
 impl Butterfly64<5> for Stage5Bwd {
     #[inline(always)]
     fn on<V: Lanes64, Q: NTTPrime64>(self, [x0, x1, x2, x3, x4]: [V; 5]) -> [V; 5] {
-        let ([p, p2, p4, p8], rho) = (multiples::<V, Q>(), &self.rho);
         debug_assert!(x0.top().max(x1.top()).max(x2.top()).max(x3.top()).max(x4.top()) < 4 * Q::P);
-        let z = dft5::<V, Q>(x0, [x1.under(p2), x2.under(p2), x3.under(p2), x4.under(p2)]);
         if self.unit {
-            return z;
+            let m = multiples::<V, Q>();
+            return dft5::<V, Q, true>(x0, [x1, x2, x3, x4], &Q::K5, m);
         }
+        let (m, rho) = (splat4::<V>(self.m), &self.rho);
+        let [p, _, p4, p8] = m;
+        let z = dft5::<V, Q, true>(x0, [x1, x2, x3, x4], &self.k, m);
         [
             z[0].under(p8).under(p4),
             mul(z[1], rho[0], p),
@@ -1819,9 +1978,10 @@ impl Butterfly64<7> for Stage7Bwd {
     }
 }
 
-// One block's outer stage: block `block` of the `blocks` its stage finds, rooted at w^block.
-fn stage64<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], radix: usize, blocks: usize, block: usize, (fold, unit): (bool, bool), grain: usize, t: &Tuning) {
-    let rho = |i: usize| unit_root64::<Q>(block * i, blocks * radix);
+// One block's outer stage: a block of the `blocks` the stages above leave, mod z^m - w_blocks^freq,
+// so its legs are twisted by the powers of w_(blocks radix)^freq.
+fn stage64<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], radix: usize, blocks: usize, freq: usize, (fold, unit): (bool, bool), grain: usize, t: &Tuning) {
+    let rho = |i: usize| unit_root64::<Q>(freq * i, blocks * radix);
     // Radix 7 is only the whole transform's stage.
     debug_assert!(radix != 7 || (blocks == 1 && (unit || !D::INV)));
     match (radix, D::INV) {
@@ -1829,8 +1989,8 @@ fn stage64<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], radix: usize, blocks: usize,
         (3, true) => pass64::<Q, 3>(x, grain, Stage3Bwd { rho: [rho(1), rho(2)], unit }, t),
         (7, false) => pass64::<Q, 7>(x, grain, Stage7Fwd::of::<Q>(fold, unit), t),
         (7, true) => pass64::<Q, 7>(x, grain, Stage7Bwd::of::<Q>(), t),
-        (_, false) => pass64::<Q, 5>(x, grain, Stage5Fwd { rho: [rho(1), rho(2), rho(3), rho(4)], fold, unit }, t),
-        (_, true) => pass64::<Q, 5>(x, grain, Stage5Bwd { rho: [rho(1), rho(2), rho(3), rho(4)], unit }, t),
+        (_, false) => pass64::<Q, 5>(x, grain, Stage5Fwd::of::<Q>([rho(1), rho(2), rho(3), rho(4)], fold, unit), t),
+        (_, true) => pass64::<Q, 5>(x, grain, Stage5Bwd::of::<Q>([rho(1), rho(2), rho(3), rho(4)], unit), t),
     }
 }
 
@@ -1840,7 +2000,7 @@ fn first_stage64<Q: NTTPrime64, F: Fill64>(x: &mut [u64], radix: usize, (fold, u
     match radix {
         3 => filled_pass64::<Q, F, 3>(x, grain, Stage3Fwd { rho: [one; 2], fold, unit }, fill, t),
         7 => filled_pass64::<Q, F, 7>(x, grain, Stage7Fwd::of::<Q>(fold, unit), fill, t),
-        _ => filled_pass64::<Q, F, 5>(x, grain, Stage5Fwd { rho: [one; 4], fold, unit }, fill, t),
+        _ => filled_pass64::<Q, F, 5>(x, grain, Stage5Fwd::of::<Q>([one; 4], fold, unit), fill, t),
     }
 }
 
@@ -2377,38 +2537,28 @@ fn block64_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], m: usize, i: us
 /// against.
 #[doc(hidden)]
 pub fn ntt64_reduced<Q: NTTPrime64, D: NTTDir>(buf: &mut [u64], tw: &impl NTTTwidles64<Q>) {
-    let n = buf.len();
-    if n < 2 {
-        return;
+    if buf.len() >= 2 {
+        reduced64::<Q, D>(buf, tw, (1, 0));
     }
-    let (outer, core) = stages(n);
-    let cores = |buf: &mut [u64]| {
-        for (block, x) in buf.chunks_exact_mut(core).enumerate() {
-            core64_reduced::<Q, D>(x, tw.core(block));
-        }
-    };
-    let stage = |buf: &mut [u64], radix: usize, blocks: usize| {
-        for (block, x) in buf.chunks_exact_mut(n / blocks).enumerate() {
-            stage64_reduced::<Q, D>(x, radix, blocks, block);
-        }
-    };
-    let [(first, _), (second, _)] = outer;
+}
+
+// The block at `at` of `blocks`: its stage, twisted by its frequency's root, then its blocks; a
+// core where there is no stage. Backward the other way about.
+fn reduced64<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], tw: &impl NTTTwidles64<Q>, (blocks, at): (usize, usize)) {
+    let len = x.len();
+    let radix = ntt_radix(len);
+    if radix == 2 {
+        return core64_reduced::<Q, D>(x, tw.core(at));
+    }
+    let freq = frequency(blocks, at);
     if !D::INV {
-        if first != 0 {
-            stage(buf, first, 1);
-        }
-        if second != 0 {
-            stage(buf, second, first);
-        }
-        cores(buf);
-    } else {
-        cores(buf);
-        if second != 0 {
-            stage(buf, second, first);
-        }
-        if first != 0 {
-            stage(buf, first, 1);
-        }
+        stage64_reduced::<Q, D>(x, radix, blocks, freq);
+    }
+    for (i, block) in x.chunks_exact_mut(len / radix).enumerate() {
+        reduced64::<Q, D>(block, tw, (blocks * radix, at * radix + i));
+    }
+    if D::INV {
+        stage64_reduced::<Q, D>(x, radix, blocks, freq);
     }
 }
 
@@ -2424,11 +2574,11 @@ fn sub64(a: u64, b: u64, p: u64) -> u64 {
 }
 
 // One block's radix stage on residues: forward twists leg i by rho^i (rho the root of the block's
-// c), then transforms across the legs; backward is the transpose.
-fn stage64_reduced<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], radix: usize, blocks: usize, block: usize) {
+// c, which is w_blocks^freq), then transforms across the legs; backward is the transpose.
+fn stage64_reduced<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], radix: usize, blocks: usize, freq: usize) {
     let leg = x.len() / radix;
     let mul = |a: u64, w: [u64; 2]| under(mul_shoup64(a, w, Q::P), Q::P);
-    let twist = |i: usize| unit_root64::<Q>(block * i, blocks * radix);
+    let twist = |i: usize| unit_root64::<Q>(freq * i, blocks * radix);
     for j in 0..leg {
         let mut t = [0u64; 7];
         for (i, t) in t.iter_mut().enumerate().take(radix) {
@@ -2487,12 +2637,26 @@ pub(crate) fn probe_pass64<Q: NTTPrime64>(kind: &str, x: &mut [u64], roots: &[[u
         "stage3_fwd_unit" => pass64::<Q, 3>(x, grain, Stage3Fwd { rho: [rho(1), rho(2)], fold: false, unit: true }, t),
         "stage3_fwd" => pass64::<Q, 3>(x, grain, Stage3Fwd { rho: [rho(1), rho(2)], fold: false, unit: false }, t),
         "stage3_bwd" => pass64::<Q, 3>(x, grain, Stage3Bwd { rho: [rho(1), rho(2)], unit: false }, t),
-        "stage5_fwd_unit" => pass64::<Q, 5>(x, grain, Stage5Fwd { rho: [rho(1), rho(2), rho(3), rho(4)], fold: false, unit: true }, t),
-        "stage5_fwd" => pass64::<Q, 5>(x, grain, Stage5Fwd { rho: [rho(1), rho(2), rho(3), rho(4)], fold: false, unit: false }, t),
-        "stage5_bwd" => pass64::<Q, 5>(x, grain, Stage5Bwd { rho: [rho(1), rho(2), rho(3), rho(4)], unit: false }, t),
+        "stage5_fwd_unit" => pass64::<Q, 5>(x, grain, Stage5Fwd::of::<Q>([rho(1), rho(2), rho(3), rho(4)], false, true), t),
+        "stage5_fwd" => pass64::<Q, 5>(x, grain, Stage5Fwd::of::<Q>([rho(1), rho(2), rho(3), rho(4)], false, false), t),
+        "stage5_bwd" => pass64::<Q, 5>(x, grain, Stage5Bwd::of::<Q>([rho(1), rho(2), rho(3), rho(4)], false), t),
+        "stage5_bwd_unit" => pass64::<Q, 5>(x, grain, Stage5Bwd::of::<Q>([rho(1), rho(2), rho(3), rho(4)], true), t),
+        "stage3_bwd_unit" => pass64::<Q, 3>(x, grain, Stage3Bwd { rho: [rho(1), rho(2)], unit: true }, t),
         "stage7_fwd_unit" => pass64::<Q, 7>(x, grain, Stage7Fwd::of::<Q>(false, true), t),
         "stage7_fwd" => pass64::<Q, 7>(x, grain, Stage7Fwd::of::<Q>(true, false), t),
         "stage7_bwd" => pass64::<Q, 7>(x, grain, Stage7Bwd::of::<Q>(), t),
+        // Two radix-3 stages in one trip: the whole transform's, and block 1 of five's (45's).
+        "stage9_fwd_unit" | "stage9_fwd" | "stage9_bwd_unit" | "stage9_bwd" => {
+            let (unit, inv) = (kind.ends_with("unit"), kind.contains("bwd"));
+            let roots = if unit { roots9::<Q>(1, 0) } else { roots9::<Q>(5, 1) };
+            let none: Option<&fn(usize, &mut [u64])> = None;
+            match (inv, unit) {
+                (false, true) => nine_fwd::<Q, _, false, true, false>(x, grain, roots, none, t),
+                (false, false) => nine_fwd::<Q, _, false, false, false>(x, grain, roots, none, t),
+                (true, true) => nine_bwd::<Q, true>(x, grain, roots, t),
+                (true, false) => nine_bwd::<Q, false>(x, grain, roots, t),
+            }
+        }
         "reduced" => pass64::<Q, 1>(x, grain, Reduced, t),
         other => panic!("{other:?} names no pass"),
     }

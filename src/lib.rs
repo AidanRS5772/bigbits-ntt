@@ -245,6 +245,10 @@ tuning! {
     /// The least block of the 60-bit core whose two-layer pass and its quarters' passes share one
     /// trip where the core splits. `usize::MAX`: never. At least 16.
     trip, with_trip: usize = |v| within(v, 16, usize::MAX);
+    /// The least block of the 60-bit tier whose radix-3 stage and its thirds' share one trip over
+    /// it, a tile at a time (a radix-9 trip: the same steps as a trip each). `usize::MAX`: never.
+    /// At least 9.
+    trip9, with_trip9: usize = |v| within(v, 9, usize::MAX);
     /// How a load or a pointwise product is cut for the pool.
     cut_light, with_cut_light: Cut = |v| cut(v);
     /// How a radix stage's butterflies are cut for the pool.
@@ -332,6 +336,7 @@ impl Tuning {
         split_from: usize::MAX,
         wide: usize::MAX,
         trip: usize::MAX,
+        trip9: usize::MAX,
         cut_light: Cut { least: 1, count: 1 },
         cut_stage: Cut { least: 1, count: 1 },
         cut_core: Cut { least: 1, count: 1 },

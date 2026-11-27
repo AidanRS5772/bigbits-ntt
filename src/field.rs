@@ -9,8 +9,9 @@ pub(crate) const NTT_RADIX: [usize; NTT_RADIX_CNT] = [2, 3, 5];
 /// Odd parts of the pool's transform lengths: a length is one of these times a power of two.
 pub const NTT_ODD_PARTS: [usize; 5] = [1, 3, 5, 9, 15];
 
-/// The 60-bit tier's odd parts: the pool's and 7.
-pub const NTT_ODD_PARTS64: [usize; 6] = [1, 3, 5, 7, 9, 15];
+/// The 60-bit tier's odd parts: the pool's, 7, and the composites its radices make in turn, the
+/// largest prime first (21 = 7 3, 25 = 5 5, 27 = 3 3 3, 45 = 5 3 3, 135 = 5 3 3 3).
+pub const NTT_ODD_PARTS64: [usize; 11] = [1, 3, 5, 7, 9, 15, 21, 25, 27, 45, 135];
 
 // The pool's sizes are a subset of the 60-bit tier's.
 const _: () = {
@@ -1216,7 +1217,8 @@ impl<P: NTTPrime32> Montgomery<P> {
 
     pub(super) const HALF: Self = Self::to((P::P as u64 + 1) / 2);
 
-    pub(super) const G: Self = Self::to(generator(P::P as u64, &NTT_ODD_PARTS));
+    // The pool's odd parts are made of 3 and 5.
+    pub(super) const G: Self = Self::to(generator(P::P as u64, &[3, 5]));
 
     // A primitive cube root of one, where P - 1 has a 3.
     pub(super) const G3: Self = Self::G.pow((P::P as u64 - 1) / 3);
@@ -1397,9 +1399,12 @@ pub(crate) const fn mul_shoup64(x: u64, [w, wq]: [u64; 2], p: u64) -> u64 {
     x.wrapping_mul(w).wrapping_sub(mul_hi64(x, wq).wrapping_mul(p))
 }
 
-// The least g past 1 whose order holds every 2 of p - 1 and every one of these odd parts' (a
-// composite part adds nothing its primes do not): each root a transform uses is a power of it.
-const fn generator(p: u64, odds: &[usize]) -> u64 {
+// The odd parts' primes: a root of any odd part made of them is a power of the generator.
+const ROOT_PRIMES64: [u64; 3] = [3, 5, 7];
+
+// The least g past 1 whose order holds every 2 of p - 1 and every one of these primes': each root a
+// transform uses is a power of it.
+const fn generator(p: u64, primes: &[u64]) -> u64 {
     // Whether g's order holds the q's of p - 1.
     const fn holds(g: u64, q: u64, p: u64) -> bool {
         (p - 1) % q != 0 || mod_pow64(g, (p - 1) / q, p) != 1
@@ -1407,10 +1412,9 @@ const fn generator(p: u64, odds: &[usize]) -> u64 {
     let mut g = 2;
     loop {
         let mut found = holds(g, 2, p);
-        // Past the odd part 1.
-        let mut idx = 1;
-        while idx < odds.len() {
-            found &= holds(g, odds[idx] as u64, p);
+        let mut idx = 0;
+        while idx < primes.len() {
+            found &= holds(g, primes[idx], p);
             idx += 1;
         }
         if found {
@@ -1433,19 +1437,19 @@ pub trait Prime64: Sized + 'static {
     // p's positive inverse mod 2^64, as `mont_mul_lazy64` takes it.
     const P_INV: u64 = inv_mod_2_64(Self::PRIME);
     const R: u64 = ((1u128 << 64) % Self::PRIME as u128) as u64;
-    const G: u64 = generator(Self::PRIME, &NTT_ODD_PARTS64);
+    const G: u64 = generator(Self::PRIME, &ROOT_PRIMES64);
     // floor(2^123 / p), from which a root's second word is made with no division.
     const F: u64 = ((1u128 << 123) / Self::PRIME as u128) as u64;
     // floor(2^72 / p), for `quotient_step64`.
     const M52: u64 = ((1u128 << 72) / Self::PRIME as u128) as u64;
-    // 15th and 9th roots of one, w^i at [i] with second words: outer stages' constants and blocks'
-    // twiddles.
-    const W15: [[u64; 2]; 15] = unit_roots64::<Self, 15>();
-    const W9: [[u64; 2]; 9] = unit_roots64::<Self, 9>();
+    // The 135th, 25th and 21st roots of one, w^i at [i] with second words: outer stages' constants
+    // and blocks' twists (`unit_root64`). Every odd part divides one of them.
+    const W135: [[u64; 2]; 135] = unit_roots64::<Self, 135>();
+    const W25: [[u64; 2]; 25] = unit_roots64::<Self, 25>();
+    const W21: [[u64; 2]; 21] = unit_roots64::<Self, 21>();
     // The radix-5 butterfly's constants (`dft5`), with second words.
     const K5: [[u64; 2]; 5] = radix5_constants64::<Self>();
-    // The 7th roots of one, and the radix-7 butterfly's eight constants (`dft7`).
-    const W7: [[u64; 2]; 7] = unit_roots64::<Self, 7>();
+    // The radix-7 butterfly's eight constants (`dft7`).
     const K7: [[u64; 2]; 8] = radix7_constants64::<Self>();
 
     fn cache() -> &'static DynNTTCache64<Self>
@@ -1525,7 +1529,7 @@ const fn radix7_constants64<Q: Prime64>() -> [[u64; 2]; 8] {
     // (w^m + w^-m) / 2, or with `odd` (w^m - w^-m) / 2.
     const fn part<Q: Prime64>(m: usize, odd: bool, half: u64) -> u64 {
         let p = Q::PRIME;
-        let (up, down) = (Q::W7[m][0], Q::W7[7 - m][0]);
+        let (up, down) = (root64::<Q>(m as u64, 7), root64::<Q>(7 - m as u64, 7));
         mod_mul64((up + if odd { p - down } else { down }) % p, half, p)
     }
     let s = [part::<Q>(1, true, half), part::<Q>(2, true, half), part::<Q>(4, true, half)];
@@ -1542,25 +1546,28 @@ const fn radix7_constants64<Q: Prime64>() -> [[u64; 2]; 8] {
     k
 }
 
-/// w^num with its second word, for w the primitive den-th root, den one of 1, 3, 5, 7, 9, 15.
+/// w^num with its second word, for w the primitive den-th root, den dividing 135, 25 or 21.
 #[inline(always)]
 pub(crate) fn unit_root64<Q: NTTPrime64>(num: usize, den: usize) -> [u64; 2] {
-    debug_assert!(matches!(den, 7 | 9) || 15 % den == 0, "no table holds the {den}th roots");
-    match den {
-        7 => Q::W7[num % 7],
-        9 => Q::W9[num % 9],
-        _ => Q::W15[num * (15 / den) % 15],
+    if 135 % den == 0 {
+        Q::W135[num % den * (135 / den)]
+    } else if 25 % den == 0 {
+        Q::W25[num % den * (25 / den)]
+    } else {
+        assert!(21 % den == 0, "no table holds the {den}th roots");
+        Q::W21[num % den * (21 / den)]
     }
 }
 
-// The 60-bit primes: index, type, table cache, value. All in (2^59, 2^60), with 315 2^45 dividing p
-// - 1, and 1 mod 2^32 (for a GPU reduction).
+// The 60-bit primes: index, type, table cache, value. All in (2^59, 2^60), with 4725 2^41 dividing
+// p - 1 (4725 = 3^3 5^2 7, the least common multiple of the odd parts), and 1 mod 2^32 (for a GPU
+// reduction).
 macro_rules! ntt_primes64 {
     ($m:ident) => {
         $m! {
-            0 Q1 DYN_NTT_CACHE_Q1 1086141566382243841; // 2^46 * 3^2 * 5 * 7^3 + 1
-            1 Q2 DYN_NTT_CACHE_Q2 809064636182691841;  // 73 * 2^45 * 3^2 * 5 * 7 + 1
-            2 Q3 DYN_NTT_CACHE_Q3 964227717094440961;  // 29 * 2^45 * 3^3 * 5 * 7 + 1
+            0 Q1 DYN_NTT_CACHE_Q1 654594247596441601; // 4725 * 63 * 2^41 + 1
+            1 Q2 DYN_NTT_CACHE_Q2 758498096421273601; // 4725 * 73 * 2^41 + 1
+            2 Q3 DYN_NTT_CACHE_Q3 924744254541004801; // 4725 * 89 * 2^41 + 1
         }
     };
 }
@@ -1579,7 +1586,7 @@ macro_rules! primes64 {
             impl NTTPrime64 for $name {
                 const IDX: usize = $idx;
             }
-            const _: () = assert!($p > 1u64 << 59 && $p < 1u64 << 60 && ($p - 1) % (315u64 << 45) == 0 && $p % (1u64 << 32) == 1);
+            const _: () = assert!($p > 1u64 << 59 && $p < 1u64 << 60 && ($p - 1) % (4725u64 << 41) == 0 && $p % (1u64 << 32) == 1);
         )*
 
         /// The 60-bit tier's primes by index.
@@ -1670,6 +1677,12 @@ pub(crate) fn shoup_on<V: Lanes64>(x: V, [w, wq]: [V; 2], p: V) -> V {
 #[inline(always)]
 pub(crate) fn splat2<V: Lanes64>([w, wq]: [u64; 2]) -> [V; 2] {
     [V::splat(w), V::splat(wq)]
+}
+
+// Four words in every lane (a butterfly's p, 2p, 4p and 8p).
+#[inline(always)]
+pub(crate) fn splat4<V: Lanes64>([a, b, c, d]: [u64; 4]) -> [V; 4] {
+    [V::splat(a), V::splat(b), V::splat(c), V::splat(d)]
 }
 
 impl Lanes64 for u64 {

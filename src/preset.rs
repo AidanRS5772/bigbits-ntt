@@ -33,6 +33,10 @@ mod m1 {
         .with_leaf64(1 << 12)
         .with_tile64(1 << 9)
         .with_top8_min(1 << 11)
+        // Two radix-3 stages in one trip from blocks of 2^19 points, on every row (the user's
+        // choice, 2026-11-26): on eight threads it gains 2 to 8% from about 4M points and lost on
+        // smaller blocks; on one thread it reads about 1% slower.
+        .with_trip9(1 << 19)
         // NEON has no 64-bit multiply: no lanes to take.
         .with_lanes64(usize::MAX)
         .with_cut_light(Cut { least: 1 << 15, count: 8 })
@@ -46,7 +50,8 @@ mod m1 {
     // tuner's ladders (`--only pool`, `--only pool64`): the least work at which each tier's calls
     // gain both back to back and 200 us apart. The cuts are its sweeps on the worse of those two
     // readings, then read against their neighbours all four ways. Rows 4 and 8 differ in their
-    // floors and one count: four of the eight cores are slow. No row has `trip`.
+    // floors and one count: four of the eight cores are slow. No row has `trip`; every row has
+    // `trip9` from `BASE`.
     pub(crate) const PRESETS: &[(usize, Tuning)] = &[
         (1, BASE.with_wide(16777215)),
         (2, BASE.with_pool_from(30720).with_pool_from64(13824).with_wide(12582911).with_cut_light(Cut { least: 1 << 10, count: 8 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 10, count: 8 })),

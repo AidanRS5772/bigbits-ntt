@@ -11,8 +11,8 @@ The README states the calling contract and has a worked example. The design is
 `docs/ntt-30bit-simd.md`.
 
 Above the pool's reach there is a second tier in the same modules, every item of it suffixed
-`64`: three primes under 2^60 on whole 64-bit limbs, at the pool's sizes and at 7 times a power
-of two, a word at a time on AArch64 and in vectors of 64-bit lanes on x86-64 and WebAssembly
+`64`: three primes under 2^60 on whole 64-bit limbs, at the pool's sizes and at 7, 21, 25, 27,
+45 and 135 times a power of two, a word at a time on AArch64 and in vectors of 64-bit lanes on x86-64 and WebAssembly
 (`docs/ntt-60bit.md`, built on the CPU; see "The 60-bit tier" below). `docs/ntt-gpu.md` is the plan for running either tier on a
 GPU, and is not built.
 
@@ -562,24 +562,46 @@ reach the 60-bit tier at small sizes.
 
 ## The 60-bit tier
 
-`Q1`, `Q2`, `Q3` (`NTTPrime64`), all between 2^59 and 2^60, with 315·2^45 dividing p − 1 and
-all 1 mod 2^32. A product runs all three at **one size** (they share their sizes), on whole
-limbs as coefficients, for a shorter operand of up to `NTT_MAX_TERMS64` limbs (about 2^51). It
-shares no kernel with the 30-bit tier. What it reuses is the size rule (`stages`,
-`ntt_radix`), the tests of what splits (`Tuning::splits`, `core_splits`, `Cut`), the cache's
-shape and the tests' references.
+`Q1`, `Q2`, `Q3` (`NTTPrime64`): 4725·{63, 73, 89}·2^41 + 1 (4725 = 3^3·5^2·7, the least
+common multiple of the odd parts), all between 2^59 and 2^60 and 1 mod 2^32, the user's primes
+of 2026-11-26. A product runs all three at **one size** (they share their sizes), on whole limbs
+as coefficients, for a shorter operand of up to `NTT_MAX_TERMS64` limbs (about 2^50.26; the
+test asks for more than 2^50). It shares no kernel with the 30-bit tier. What
+it reuses is the size rule (`ntt_radix`, `frequency`), the tests of what splits
+(`Tuning::splits`, `core_splits`, `Cut`), the cache's shape and the tests' references.
 
-- **Its sizes are the pool's and 7 times a power of two** (`NTT_ODD_PARTS64`: 1, 3, 5, 7, 9,
-  15; `size_parts64`), to 15·2^45 points. The primes were changed for the 7 on 2026-11-25
-  (the three before had 45·2^48), and **7 is the only odd part added**, the user's choice:
-  315 would also give 21, 35, 45, 63, 105 and 315, none of which is a size. The pool's list
-  (`NTT_ODD_PARTS`, `size_parts`) is its own and has no 7, though P2 − 1 and P7 − 1 hold
-  one. What takes either tier's word (the reordering, `NttSpectrum`) goes by the wider list.
+- **Its sizes are 1, 3, 5, 7, 9, 15, 21, 25, 27, 45 and 135 times a power of two**
+  (`NTT_ODD_PARTS64`, `size_parts64`), to 135·2^41 points. A composite runs the radices it is
+  made of in turn, the largest prime first (21 = 7 then 3, 25 = 5 then 5, 27 = 3, 3, 3, 45 = 5,
+  3, 3 and 135 = 5, 3, 3, 3), so 7 is only ever the outermost stage; two radix-3 stages in turn
+  may share one trip over the buffer (`trip9`, "The radix-9 trip"). The pool's list
+  (`NTT_ODD_PARTS`, `size_parts`) is its own and has none of 7, 21, 25, 27, 45, 135, though some
+  pool primes hold them. What takes either tier's word (the reordering, `NttSpectrum`) goes by the wider list.
+  - **How the list was settled** (2026-11-26, the user's question: is less padding worth a
+    dearer point?): the primes were chosen for a radix-11 stage and the odd parts 11, 21,
+    25, 45 and 135, each of which was built and timed against padding to the sizes above it.
+    21 and 25 won everywhere, 45 and 135 won on the pool and were kept for it (see "Sizes"),
+    and **11 lost and was removed**, with its butterfly (see "Radix 11, built and dropped").
+    The user then gave primes of 4725 = the kept parts' least common multiple, with 2^41, and
+    asked for the radix-9 trip and 27 (`.prof-opt/2026-11-26-radix9/results.md`): 27 gains
+    1 to 3% on one thread from about 220,000 limbs and 2 to 8% on the pool, and was added.
+  - The primes before: 814346415164620801, 842919973591449601 and 871493532018278401
+    (51975·{57, 59, 61}·2^38 + 1, for radix 11, the morning of 2026-11-26); before them
+    1086141566382243841, 809064636182691841 and 964227717094440961 (315·2^45 | p − 1, the odd
+    parts of 2026-11-25: 1, 3, 5, 7, 9, 15); and before those three with 45·2^48. Neither change
+    moved anything that can be measured on one thread (`raw/primes_vs_*_1t.txt` in each of the
+    two `.prof-opt/2026-11-26-*` directories: the CRT, convolutions and products within 0.3%).
 - **The primes must stay above 2^59**, which the list asserts. Three things rest on it and
   none of them says so where it fails: `F` = floor(2^123 / p) must fit a word (under 2^59 it
   wraps, and every second word made at run time is wrong), a limb must be under 32p for the
   load's subtracts from 16p to reach, and the quotient step's bound (65/64 p). A first set of
-  primes for the 7, under 2^59, was dropped for these.
+  primes for the 7, under 2^59, was dropped for these. A word holds 19.95p of these primes'
+  largest (924744254541004801), so 16p, which the lazy schedule goes by, is all there is to
+  spare: a radix that needed more (radix 11 kept to 16p too) has no room.
+- **The generator** (`Prime64::G`) is the least g whose order holds all of p − 1's twos and
+  its 3s, 5s and 7s (`ROOT_PRIMES64`), so every root of every size is a power of it. A
+  composite part adds nothing to check, but a prime must be listed: a 25th root is primitive
+  only because 5's whole power is in g's order.
 
 - **Arithmetic.** A product by a root is Shoup's: a root is a pair `[w, wq]`, wq =
   floor(w 2^64 / p), and `mul_shoup64(x, [w, wq])` = x·w − hi(x·wq)·p is in [0, 2p) for *any*
@@ -596,12 +618,48 @@ shape and the tests' references.
   three operations each. Every form on a target does the one. The load keeps the
   subtracts everywhere: its loop runs them in NEON's lanes, and the step there was slower.
 - **A twiddle a block, not a butterfly.** A block of m points is a polynomial mod z^m − c. It
-  starts as the whole buffer with c = 1, and each stage splits a block by c's roots: radix 7
-  or 5, then 3 (twist leg i by rho^i, then a length-r transform on constants), then the core's
-  halvings ((x, y) → (x + s·y, x − s·y) for s = √c). A wide layer reads one root for a whole
-  block. Backward is the transpose on the same roots, so backward after forward is n·x[−j]
-  and a convolution loads limb j at slot (n − j) mod n, as the tier below does. The
+  starts as the whole buffer with c = 1, and each stage splits a block by c's roots: up to
+  four outer stages (twist leg i by rho^i, then a length-r transform on constants), then the
+  core's halvings ((x, y) → (x + s·y, x − s·y) for s = √c). A wide layer reads one root for a
+  whole block. Backward is the transpose on the same roots, so backward after forward is
+  n·x[−j] and a convolution loads limb j at slot (n − j) mod n, as the tier below does. The
   spectrum's order is the tier below's (`spectrum_order` in the tests).
+  - **The stages are a recursion** (`network64` for the outermost, `blocks64` under it, and
+    `reduced64` in the reference): a block at place `at` of the `blocks` the stages above it
+    leave runs its own stage, then each of its blocks at `at·radix + i`, down to a core that
+    reads `tw.core(at)`. Its c is w_blocks^f with f = `frequency(blocks, at)`, not `at`:
+    the two agree under one stage, which is all there was before 45 and 135, and differ from
+    the third (a test that twists by `at` fails only at 45 and 135). `frequency` of a prefix
+    of the stages is right because `ntt_radix` takes the largest prime first, so the first
+    few stages of a size are the stages of their product.
+  - `twiddles::stages` (at most two) is the pool's alone now; the 60-bit tier never calls it.
+- **The radix-9 trip** (`trip9_64`, `nine64`; the user's ask of 2026-11-26, a fused radix-3
+  stage): where a block's radix is 3, its thirds' is 3 too and the block has at least the
+  tuning's `trip9` points, its stage and its thirds' run as one trip over it, a tile of its
+  ninths at a time (`tiles64`, as `double64` does the core's two passes). The block's stage
+  meets ninths (j, 3 + j, 6 + j) and each third's meets (3j, 3j + 1, 3j + 2); backward the
+  thirds' go first. **The steps and the words are the two passes'**, folds included (two
+  `grows` in turn), so `test_radix9_trips_leave_the_same_words` holds them equal word for
+  word, and nothing else about a size changes (its order, its kinds of table, its spectrum).
+  Pairs fuse from the outermost: 9 is one trip, 27 a trip and a pass, 45 a pass and a trip,
+  135 a pass, a trip and a pass. A Winograd 9-point would save no products: untwisted it is
+  about 10, as the trip is (the multiply by one of the first third is what brings its legs
+  under 2p), and twisted 18 either way.
+  - **Its radix-3 butterflies carry their flags as types** (`Stage3FwdAs<FOLD, UNIT>`,
+    `Stage3BwdAs<UNIT>`, dispatched once a trip by `nine_fwd`/`nine_bwd`). A pass's one loop
+    is split by the compiler on `unit` and `fold`; six loops in one tile's closure are not, and
+    as fields every loop tested them a point: 36 instructions where a pass's loop is 30, and
+    the trip 13 to 35% slower than two passes on one thread.
+  - Measured on the M1 (`.prof-opt/2026-11-26-radix9/results.md`), ns a point: on one thread
+    the trip is level with two passes (0.94 against 0.93 for the whole transform's forward in
+    the cache, 1.13 against 1.13 over 64 MB backward); on eight threads over 64 MB it is 0.30
+    to 0.37 against 0.51 to 0.55, a trip saved where a pass waits on memory. Whole calls with
+    it from every block against without: one thread 1.002 to 1.016 (about 1% slower), two and
+    four threads level within the noise, eight threads 0.92 to 0.99 from about 4M points
+    (a product at 9·2^19 points 0.932, 45·2^17 0.977, 135·2^15 0.990) and up to 1.11 on blocks
+    under about 150,000 points. **`BASE` has it from blocks of 2^19 points**, so every row runs
+    it on large blocks (the user's choice: keep it on every width) and none on the blocks where
+    eight threads lost.
 - **The radix-7 stage** (`dft7`, `Stage7Fwd`, `Stage7Bwd`) is the length-7 transform across
   seven legs in **eight products by constants** (`Prime64::K7`), where radix 5 takes five.
   The six legs' sums by pairs meet three constants as a 3 by 3 circulant, and so do their
@@ -609,8 +667,8 @@ shape and the tests' references.
   differences of its inputs, since the constants less their mean sum to nothing. Nothing is
   brought back into range inside: from leg 0 under 4p and the others under 2p every output
   is under 16p (leg 0's bound and 12p).
-  - **It is only ever the outermost stage** (7 is the one odd part with a 7), on the whole
-    buffer mod z^n − 1, so its legs are never twisted and it carries no roots: forward on a
+  - **It is only ever the outermost stage** (7 and 21 are the odd parts with a 7, and the
+    largest prime goes first), on the whole buffer mod z^n − 1, so its legs are never twisted and it carries no roots: forward on a
     loaded operand it is `dft7` alone, 8 products in 7 points, and backward it is the last
     step. From values under 16p (`takes` of 16: tests and the lazy profiles) the six legs
     are brought under 2p (`settled`) and leg 0 under 4p, which is `grows`' fold for a step
@@ -624,9 +682,9 @@ shape and the tests' references.
     so a fold left out fails the tests in a release build too.
   - `ntt_radix` takes 7 before 5 before 3: the outermost stage is the one that is not
     twisted, so the dearest radix goes there.
-  - **A twisted form is not written**, because nothing would reach it. A size of 21 or 35
-    needs one (a `rho` of six roots, as `Stage5Fwd` has four), a way to bring leg 0 under 4p
-    on the way in, and the 21st or 35th roots' core tables.
+  - **A twisted form is not written**, because nothing would reach it: 21 runs 7 first and
+    then a twisted 3. A part with a 7 under another stage (35, 105) would need one (a `rho` of
+    six roots, as `Stage5Fwd` has four, and a way to bring leg 0 under 4p on the way in).
   - **Its constants are the butterfly's own words** (`Stage7Fwd::k`, a copy of `K7`), not
     `Q::K7` named where they are used. A word at a time the loop has sixteen constant words
     and seven pointers for some twenty-eight registers, and as constants of the code LLVM
@@ -642,10 +700,31 @@ shape and the tests' references.
     same done to the primes in `ScaledCrt64` made the CRT 13% slower, because a prime here
     is a few set bits and the compiler multiplies by it more cheaply as a constant than as
     a word. Roots, their second words and multiples that are only added have no such
-    shape. (The twisted radix-5 loops build theirs again too, 33 instructions in 99, but no
-    size runs them outside the tests, and the core's loops build none: 41 instructions, 12
-    of them multiplies.) **Look for it by counting `mov` and `movk` inside a hot loop's
-    assembly**, which is how each of these was found.
+    shape. (The core's loops build none: 41 instructions, 12 of them multiplies.) **Look for
+    it by counting `mov` and `movk` inside a hot loop's assembly**, which is how each of
+    these was found (`.prof-opt/2026-11-26-radix11/loops.py` counts a kernel's loops in a
+    test binary built with `-C symbol-mangling-version=v0`, which keeps the generic
+    arguments in the names).
+  - **The twisted radix-5 stage carries its constants as words too** (`Stage5Fwd::k`, `::m`:
+    `K5` and p, 2p, 4p, 8p). 25's second stage is the first size to run it. Forward its loop
+    went from 96 instructions to 71 and 0.991 to 0.964 ns a point, backward from 102 (12 of
+    them `movk`) to 87 and 1.130 to 1.017. **The untwisted forms keep code constants**
+    (`unit` takes `&Q::K5` and `multiples`): as words the untwisted forward read 0.626 to
+    0.658 and the untwisted backward 0.769 to 0.788. The twisted radix-3 loops build nothing
+    again (30 and 36 instructions).
+  - **Radix 3 and radix 5 backward take their legs under 4p as they come** (`dft3` and
+    `dft5`'s `WIDE`, as `dft7`'s; the prof-opt pass of 2026-11-26,
+    `.prof-opt/2026-11-26-uncommitted/`). A product takes any word, so only what adds to leg
+    0 needs range. Radix 3: from x0 under 4p every output is under 12p, so a twisted stage
+    brings leg 0 back by two folds where it was three, 36 instructions to 33 and 0.740 to
+    0.647 ns a point (0.743 to 0.668 over 64 MB; the trip's backward 1.502 to 1.344). **Its
+    untwisted last step keeps its folds**: without them it was 21 instructions for 27 and read
+    9 to 16% slower, as fast as the untwisted forward loop of the same 21. Radix 5: the pair
+    sums' total is folded once to 8p for leg 0, one fold where there were four, in both forms
+    (84 to 75 instructions, 1.017 to 0.926 twisted; 63 to 57, 0.769 to 0.683 untwisted). A
+    caller's backward transform is 1.011 to 1.031x faster at every size with a 3 or a 5, a
+    convolution 1.002 to 1.012x, a product 1.003 to 1.012x (one thread; level on eight). Both
+    sets of bounds sit at the edge: a fold left out fails the release tests.
   - Measured on the M1 (`profile_passes64`), ns a point: on one thread 0.81 forward and 0.89
     backward, in the cache and over 64 MB alike, where radix 5 untwisted is 0.63, a power of
     two's top two layers 0.24 to 0.32 and its top three in one trip 0.53 to 0.62. So on one
@@ -654,6 +733,22 @@ shape and the tests' references.
     In a one-thread product at 7·2^20 points the stage was 12.7% of the time before those
     two changes (a sampling profile, `.prof-opt/2026-11-25-radix7/`), the CRT 9.1% and the
     core the rest.
+- **Radix 11, built and dropped** (2026-11-26; the code is in
+  `.prof-opt/2026-11-26-radix11/radix11.rs.txt`, its derivation and bounds in
+  `dft11_model.py` there). Twenty products for eleven points, Winograd's count: the legs paired
+  over the squares mod 11 (m_u = 3^u), so outputs m and 11 − m are x_0 + G ± H with G and H
+  5 by 5 circulants of the C's and S's. Each was its mean (one product) and a zero-sum
+  remainder in nine, the first four inputs less the fifth into a 4 by 4 Toeplitz matrix done
+  by Karatsuba's transpose, so each output was a sum of four products with no differences
+  (and the fifth minus their sum). Every word stayed under 16p, eighteen conditional
+  subtracts forward. As the butterfly's words its loop was 269 instructions (60 multiplies)
+  and **1.60 ns a point forward, 1.78 backward** (1.98 with code constants, 414 instructions),
+  against radix 7's 0.81 for 2.8 layers; on eight threads 0.38, still bound by its
+  arithmetic where other passes wait on memory. Products at 11·2^k took 1.05 to 1.12 times
+  their time at 3·2^(k+2) on one thread and 45·2^(k−2) on every width, so 11 left the list
+  and the code went (the user's rule: a candidate that loses is removed). Each output of a
+  zero-sum 5 by 5 remainder needs four products (its rows span four dimensions), so the
+  folds are not what to cut; a flag-setting conditional subtract made the loop longer (279).
 - **Roots of one are not multiplied by.** The whole transform's block is mod z^n − 1, so the
   top pass of a power of two has one product in four points (`Pass4FwdUnit` and its
   transpose), and the outermost radix stage does not twist its legs (`unit`). With an odd
@@ -666,15 +761,18 @@ shape and the tests' references.
   in range: `forward64` loads a limb under 4p for a power of two and under 2p for a mixed
   size, and `transform64` is told what its input is under (`takes`): 16 where nothing is
   known, and what a loaded operand's would be from `ntt64`, whose input is residues.
-- **Tables.** An outer stage's twiddles are constants (`W15`, `W9`, `W7`, `K5`, `K7`, pairs). The core's
-  are `T[m + i]` = the root of block i of the layer with m blocks: the roots in bit-reversed
-  order, one table a prime for every power of two, the table for 2^k being the front of the
-  table for 2^(k+1). Under an outer stage each block has a c of its own, so its table is T
-  times a root of that c a layer (`fill_core64`, whose step roots are worked out once a
-  table). They are cached by kind of block (`core_kind`: 27 kinds, the 15th roots of one, the
-  9th roots that are no 3rd roots and the 7th roots that are not one), and `frequency` says
-  which kind a block is. Two
-  words a root, so about 2n words a prime. There are no lent tables.
+- **Tables.** An outer stage's twiddles are constants (`W135`, `W25`, `W21`, `K5`, `K7`,
+  pairs; every odd part divides one of the first three, and `unit_root64` reads whichever).
+  The core's are `T[m + i]` = the root of block i of the layer with m blocks: the roots in
+  bit-reversed order, one table a prime for every power of two, the table for 2^k being the
+  front of the table for 2^(k+1). Under an outer stage each block has a c of its own, so its
+  table is T times a root of that c a layer (`fill_core64`, whose step roots are worked out
+  once a table). They are cached by kind of block, a `BTreeMap` keyed by the block's twist in
+  lowest terms (`core_kind(odd, frequency(odd, block))` = (num, den)), so blocks of
+  different sizes with one twist share a table: 173 kinds in all (the 135th, 25th and 21st
+  roots of one together), 135 of them under 135·2^k. Two words a root, so about 2n words a
+  prime for one size; a process that runs many sizes keeps a table a kind at the longest
+  core that kind has run. There are no lent tables.
 - **The lazy schedule** (the doc's section 5). A word holds sixteen of a prime. Forward
   (Cooley-Tukey) takes and leaves [0, 16p): a step adds to the bound of the points it does
   not multiply (2p a layer, 4p a radix-3 stage, 8p a radix-5 one, 12p a radix-7 one:
@@ -764,6 +862,41 @@ shape and the tests' references.
     for the next), where 15·2^k pays its lone layer a block at a time (1.3 and 0.8, still).
   - Under 2^16 limbs padding is the faster on one thread, but the tier below is the one to
     run there (61 ns a limb against 110 at 65,536), so `ntt_size64` has no threshold for it.
+  - **21, 25, 45 and 135** (2026-11-26; `.prof-opt/2026-11-26-radix11/results.md`, by
+    `profile_sizes64` with `NTT_OCTAVE=128,135,144,160,168,176,180,192,200,224,240,256
+    NTT_FITS=135,168,176,180,200 NTT_STOPS=144,160,192,224,240,256`, k = 8 to 16): a product
+    of operands that just fit the part's size, at each larger size up to the next size the
+    list had, as time there over time at its own.
+    - **25·2^k against 7·2^(k+2)** (12% more points): one thread 1.05 to 1.15 at every length
+      from 25,600 limbs to 6.5M, three runs agreeing; every gate open 1.01 to 1.18 on two,
+      four and eight threads; the eight-thread preset 0.96 to 0.99 under 200,000 limbs and
+      1.10 to 1.24 above.
+    - **21·2^k against 3·2^(k+3)** (14% more): one thread 1.04 to 1.10, and 1.06 to 1.11
+      against 45·2^(k−1), the size above it now; the pool 1.01 to 1.26, the preset to 1.6.
+    - **45·2^k against 3·2^(k+4)** (6.7% more): one thread level (0.975 to 1.028, 2% behind
+      under 200,000 limbs); two threads 0.91 to 0.99; four 1.05 to 1.06 from 1.4M limbs;
+      eight 1.04 to 1.11 from 740,000; the preset 1.12 to 1.24 from 370,000.
+    - **135·2^k against 9·2^(k+4)** (6.7% more): one thread 0.95 to 0.98 under 300,000 limbs
+      and level above (to 1.03 at 4.4M); two threads 0.94 to 1.01; four 1.03 to 1.08 from
+      550,000; eight 1.05 to 1.11 from 280,000; the preset 1.14 to 1.16 from 550,000.
+    - **45 and 135 are kept for the pool**, the user's decision on the split: where
+      `ntt_product` takes this tier (millions of limbs) they are level on one thread and
+      faster on four and eight. Their cost a point is the twisted radix-3 stages (0.55 ns
+      forward, 0.73 backward, against two core layers in a pass at 0.24 to 0.32). The radix-9
+      trip built for them saves trips, not arithmetic, so on one thread it moved neither
+      (45: 0.96 to 1.02 against 3·2^(k+4); 135: 0.92 to 1.02 against 9·2^(k+4)).
+    - **With the trip on eight threads, 135 lost its lead there** (0.92 to 1.02 against
+      9·2^(k+4), where without the trip it was 1.05 to 1.11): the trip gains more at 9·2^k,
+      whose trip is the whole transform's and loads as it goes. On four threads (no trip
+      measured) it gained 1.03 to 1.04 from 550,000 limbs. The user kept it. 45 still gains
+      1.06 to 1.11 on eight threads from 737,280 limbs, the trip on both sides.
+  - **27·2^k against 7·2^(k+2)** (2026-11-26, 3.7% more points; `.prof-opt/2026-11-26-radix9/`,
+    `profile_sizes64` with 216 in the octave on 128): one thread 0.93 to 1.01 to 110,592 limbs
+    an operand and 1.013 to 1.026 from 221,184 to 7M, three runs agreeing; two threads 1.02 to
+    1.03 from 221,184; four 1.00 to 1.08; eight with the trip 1.02 to 1.08 from 442,368; the
+    preset 1.03 to 1.09 from 221,184. Added, the user's decision on a small gain where the
+    tier runs. **25 stays the cheapest for what fits it** with 27 above it: 1.05 to 1.14 on one
+    thread, 1.00 to 1.18 on the pool.
   - **7·2^k is the cheapest size for what just fits it**, so the least-size rule holds with 7
     in the list (2026-11-25, `NTT_OCTAVE=12,14,15,16`; a product of operands that just fit
     7·2^(k+1) points, at 2^(k+4) and at 15·2^k, as time over its own):
@@ -835,9 +968,9 @@ cleanly** (8 GB): one of the tuner's readings there was 35% out, with nothing ch
 ## Tuning
 
 **Every number that changes speed and nothing else is a field of `Tuning`** (`lib.rs`), which
-every call takes by reference, 22 of them: whether a call uses the pool and how small a piece
+every call takes by reference, 23 of them: whether a call uses the pool and how small a piece
 of it is split there (`pool_from`, `pool_from64`, `split_from`), where a product changes tier
-(`wide`), the two-pass trip (`trip`), how a pass is cut for the pool (`cut_*`, five), and the
+(`wide`), the two-pass trip (`trip`) and the radix-9 one (`trip9`), how a pass is cut for the pool (`cut_*`, five), and the
 sizes the kernels
 go by (`leaf_log`, `load_top_from`, the prefetch distances, `crt_block`, `leaf64`, `tile64`,
 `top8_min`, `lanes64`, the reordering's three). The user asked for this shape on 2026-11-24,
@@ -1192,6 +1325,20 @@ schoolbook products, a 192-bit CRT reference) and against the one-lane form.
   stage's fold from 16p is held by `dft7`'s assertion alone: random values almost never
   reach its bound, so a release build passes with the fold left at 8p and a debug build
   does not.
+  **The composites (21, 25, 27, 45, 135) are in the same lists**, and by hand: past a leaf of
+  64 points in `lazy64_matches_reduced` (`SHORT_LEAF`: their own sizes past the usual leaf are
+  too slow in a debug build), every nested stage cut into stretches and its blocks side by
+  side in `test_split_transforms64_match` (`FINE`, stages cut from 256 points), the
+  reordering's 21 to 135 rows through the stack and in chunks (135 twice), a product length
+  each against the tier below, the CRT and `works()`. Twisting a block by its place rather
+  than its frequency fails seven tests, which is what reaches the third stage.
+  **The radix-9 trip is held to the two passes word for word**
+  (`test_radix9_trips_leave_the_same_words`: 9, 27, 45 and 135 sizes, forward from 16p and
+  from a loaded operand's range, backward, on one thread and with every gate open and stages
+  cut fine), and it loads as it goes at 9·2^15 and 27·2^14 in the convolutions' `filled`
+  sizes (`TRIP9`). `SERIAL` and `SPLIT` leave it off, so the other tests run the passes; the
+  any-tuning test takes `trip9` at its ends and at random. Swapping two thirds' twists inside
+  the trip fails three tests, the cyclic sum among them.
 - **The 60-bit tier's lanes.** `lanes64_agree_with` holds every operation of a `Lanes64` form
   to a word's (and the two products the kernels are made of to their scalar forms), for each
   form the machine can run. The kernels have no one-lane entry of their own, so

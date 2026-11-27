@@ -768,13 +768,16 @@ fn profile_costs() {
 }
 
 // Whole products on the 60-bit tier by size: operands that just fit each size of an octave, at that
-// size and at each above it, on one thread and with every gate open.
+// size and at each above it, on one thread and with every gate open. `NTT_FITS` names the sizes
+// whose rows run (all of the octave's by default), and a row stops at the first size above it that
+// `NTT_STOPS` names (none by default).
 #[test]
 #[ignore]
 fn profile_sizes64() {
     use super::convolution::{product_on, Plan};
     let (from, to, rounds) = (env_or("NTT_FROM", 6usize), env_or("NTT_TO", 18usize), env_or("NTT_ROUNDS", 9usize));
     let octave = env_list("NTT_OCTAVE", &[8, 9, 10, 12, 14, 15, 16]);
+    let (fits_only, stops) = (env_list("NTT_FITS", &octave), env_list("NTT_STOPS", &[]));
     control();
     println!("\n== the 60-bit tier's products by size ({} threads in the pool), {} lanes", rayon::current_num_threads(), ntt_lanes64());
     for k in from..=to {
@@ -782,10 +785,11 @@ fn profile_sizes64() {
         let (a, b) = (limbs(top / 2, 1), limbs(top / 2, 2));
         let mut scratch = vec![0u64; 6 * top];
         let (mut lo, mut mid, mut hi) = (vec![0u64; top], vec![0u64; top], vec![0u64; top]);
-        for (i, &fits) in octave.iter().enumerate() {
+        for (i, &fits) in octave.iter().enumerate().filter(|(_, fits)| fits_only.contains(fits)) {
             let l = (fits << k) / 2;
             let len = 2 * l - 1;
-            let at = &octave[i..];
+            let end = octave[i + 1..].iter().position(|m| stops.contains(m)).map_or(octave.len(), |j| i + j + 2);
+            let at = &octave[i..end];
             for (name, gates) in [("one thread", &SERIAL), ("gates open", &OPEN)] {
                 let (mut least, mut reps) = (vec![f64::INFINITY; at.len()], vec![0usize; at.len()]);
                 for round in 0..rounds {
@@ -829,14 +833,15 @@ fn profile_passes64() {
         };
         for kind in [
             "top8_fwd", "pass4_fwd_unit", "pass2_fwd", "pass4_fwd", "pass4_fwd_fold", "top8_bwd", "pass4_bwd_unit",
-            "pass2_bwd", "pass4_bwd", "stage3_fwd_unit", "stage3_fwd", "stage3_bwd", "stage5_fwd_unit", "stage5_fwd", "stage5_bwd",
-            "stage7_fwd_unit", "stage7_fwd", "stage7_bwd", "reduced",
+            "pass2_bwd", "pass4_bwd", "stage3_fwd_unit", "stage3_fwd", "stage3_bwd", "stage3_bwd_unit", "stage5_fwd_unit", "stage5_fwd", "stage5_bwd", "stage5_bwd_unit",
+            "stage7_fwd_unit", "stage7_fwd", "stage7_bwd", "stage9_fwd_unit", "stage9_fwd", "stage9_bwd_unit", "stage9_bwd", "reduced",
         ] {
             // A radix stage's legs are a third, a fifth or a seventh of what the buffer holds of them.
             let radix = match kind.get(..6) {
                 Some("stage3") => 3,
                 Some("stage5") => 5,
                 Some("stage7") => 7,
+                Some("stage9") => 9,
                 _ => 1,
             };
             let x = &mut x[..n / radix * radix];

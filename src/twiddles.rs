@@ -11,6 +11,7 @@ use super::field::{
     NTTPrime64, Red, Reduce,
 };
 use super::transform::{frequency, ntt_radix};
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::sync::{Arc, RwLock};
 
@@ -215,7 +216,7 @@ pub(crate) fn stages(mut n: usize) -> ([(usize, usize); 2], usize) {
         cnt += 1;
         n /= radix;
     }
-    debug_assert!(n.is_power_of_two(), "a size is 1, 3, 5, 7, 9 or 15 times a power of two");
+    debug_assert!(n.is_power_of_two(), "a pool size is 1, 3, 5, 9 or 15 times a power of two");
     (outer, n)
 }
 
@@ -409,20 +410,15 @@ pub trait Tables64<Q: NTTPrime64>: Send + Sync {
     fn core(&self, block: usize) -> &[[u64; 2]];
 }
 
-// A core table's kind by its block's twist: its place in the cache and the root as w_den^num. The
-// 15th roots take the first fifteen places, the 9th roots that are no 3rd roots the six after, the
-// 7th roots that are not one the six after those.
-fn core_kind(odd: usize, freq: usize) -> (usize, u64, u64) {
-    if odd == 9 && freq % 3 != 0 {
-        (15 + freq - freq / 3 - 1, freq as u64, 9)
-    } else if odd == 7 && freq != 0 {
-        (20 + freq, freq as u64, 7)
-    } else {
-        let num = freq * 15 / odd;
-        (num, num as u64, 15)
+// A core table's kind: its blocks' twist w_odd^freq as w_den^num in lowest terms, which is its key
+// in the cache. Blocks of different odd parts with one twist share a table.
+fn core_kind(odd: usize, freq: usize) -> (u64, u64) {
+    let (mut a, mut b) = (freq, odd);
+    while b != 0 {
+        (a, b) = (b, a % b);
     }
+    ((freq / a) as u64, (odd / a) as u64)
 }
-const CORE_KINDS: usize = 27;
 
 // A core table past its first `have` entries, for blocks twisted by w_den^num. Layer [m, 2m): its
 // first block's root is a 2m-th root of the twist, and block i + l has block i's root times the
@@ -454,42 +450,40 @@ pub(crate) fn fill_core64<Q: NTTPrime64>((num, den): (u64, u64), have: usize, ta
 
 // A prime's tables for the process: each kind of core as far as a transform has needed.
 pub struct DynNTTTables64<Q: NTTPrime64> {
-    cores: [Option<Arc<Vec<[u64; 2]>>>; CORE_KINDS],
+    cores: BTreeMap<(u64, u64), Arc<Vec<[u64; 2]>>>,
     _phantom: PhantomData<Q>,
 }
 
 impl<Q: NTTPrime64> DynNTTTables64<Q> {
     const fn new() -> Self {
-        DynNTTTables64 { cores: [const { None }; CORE_KINDS], _phantom: PhantomData }
+        DynNTTTables64 { cores: BTreeMap::new(), _phantom: PhantomData }
     }
 
     // Handles on the tables of a transform of `odd` blocks of `core` points, where all are built.
     fn handles(&self, odd: usize, core: usize) -> Option<DynNTTTwidles64<Q>> {
-        let mut cores = [const { None }; 15];
-        for (block, slot) in cores.iter_mut().enumerate().take(odd) {
-            let (kind, ..) = core_kind(odd, frequency(odd, block));
-            *slot = Some(Arc::clone(self.cores[kind].as_ref().filter(|table| table.len() >= core)?));
-        }
+        let table = |block| self.cores.get(&core_kind(odd, frequency(odd, block))).filter(|table| table.len() >= core).cloned();
+        let cores = (0..odd).map(table).collect::<Option<Vec<_>>>()?;
         Some(DynNTTTwidles64 { cores, _phantom: PhantomData })
     }
 
     // One kind's table grown to `core` points' layers.
-    fn ensure(&mut self, (kind, num, den): (usize, u64, u64), core: usize) {
-        let have = self.cores[kind].as_ref().map_or(0, |table| table.len());
+    fn ensure(&mut self, kind: (u64, u64), core: usize) {
+        let have = self.cores.get(&kind).map_or(0, |table| table.len());
         if core <= have {
             return;
         }
         let mut grown = vec![[0u64; 2]; core];
-        if let Some(table) = &self.cores[kind] {
+        if let Some(table) = self.cores.get(&kind) {
             grown[..have].copy_from_slice(table);
         }
-        fill_core64::<Q>((num, den), have, &mut grown);
-        self.cores[kind] = Some(Arc::new(grown));
+        fill_core64::<Q>(kind, have, &mut grown);
+        self.cores.insert(kind, Arc::new(grown));
     }
 }
 
 pub struct DynNTTTwidles64<Q: NTTPrime64> {
-    cores: [Option<Arc<Vec<[u64; 2]>>>; 15],
+    // Each outer block's core table, by the block's place.
+    cores: Vec<Arc<Vec<[u64; 2]>>>,
     _phantom: PhantomData<Q>,
 }
 
@@ -503,10 +497,7 @@ impl<Q: NTTPrime64> NTTTwidles64<Q> for DynNTTTwidles64<Q> {}
 
 impl<Q: NTTPrime64> Tables64<Q> for DynNTTTwidles64<Q> {
     fn core(&self, block: usize) -> &[[u64; 2]] {
-        match &self.cores[block] {
-            Some(table) => table,
-            None => unreachable!("the transform has no outer block {block}"),
-        }
+        &self.cores[block]
     }
 }
 
@@ -521,8 +512,9 @@ ntt_primes64!(caches64);
 
 /// The 60-bit tier's tables for a transform of n points, from the prime's cache, as handles.
 pub fn dyn_ntt_table64<Q: NTTPrime64>(n: usize) -> DynNTTTwidles64<Q> {
-    let (_, core) = stages(n);
-    let odd = n / core;
+    debug_assert!(size_parts64(n.max(1)).is_some(), "{n} points are no transform's");
+    let core = 1 << n.max(1).trailing_zeros();
+    let odd = n.max(1) / core;
     let found = Q::cache().read().unwrap_or_else(|e| e.into_inner()).handles(odd, core);
     if let Some(tw) = found {
         return tw;
