@@ -14,6 +14,9 @@ over the target's table, then rerun `pool_search`, as the pool depends on the co
 import re
 import sys
 
+# The pool's odd parts (`NTT_ODD_PARTS`), a row each.
+ODD = [1, 3, 5, 9, 15, 27]
+
 
 def rising(row):
     """The nearest sequence to `row` that never falls (pooling the neighbours that do)."""
@@ -34,10 +37,10 @@ def main(paths):
             for line in open(path)
             if line.startswith("costs") and "[" in line
         ]
-        if len(rows) != 5 or any(len(row) != 25 for row in rows):
+        if len(rows) != len(ODD) or any(len(row) != 25 for row in rows):
             sys.exit(f"{path}: not the output of profile_costs")
         runs.append(rows)
-    for i, odd in enumerate([1, 3, 5, 9, 15]):
+    for i, odd in enumerate(ODD):
         row = [min(run[i][k] for run in runs) for k in range(25)]
         least = row.index(min(row))
         fall = rising(row[: least + 1][::-1])[::-1]

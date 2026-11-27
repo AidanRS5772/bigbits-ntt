@@ -1,14 +1,14 @@
 //! Twiddle tables: for each stage of a transform, the powers of a root of unity with each one's
 //! second word (`factor`), in the order the stage reads them.
 //!
-//! A transform of n = a 2^k points has up to two outer stages (radix 5, then 3), each with its own
-//! table, and a power-of-two core whose layers are one table for every length: at `[h + j]`, w^j
+//! A transform of n = a 2^k points has up to three outer stages (radix 5, then 3, as 27 has three
+//! 3s), each with its own table, and a power-of-two core whose layers are one table for every length: at `[h + j]`, w^j
 //! for w a primitive 2h-th root. Every root is a power of one generator, and backward is forward's
 //! transpose on the same tables: there is no inverse table.
 use super::field::{
     by_arch, factor, mod_mul32, mul_shoup, mul_shoup64, ntt_pool, ntt_primes64, root64, rounded_from,
     shoup_of64, shoup_pre, shoup_under, size_parts, size_parts64, Lanes, Montgomery, NTTPrime32,
-    NTTPrime64, Red, Reduce,
+    NTTPrime64, Red, Reduce, NTT_ODD_PARTS,
 };
 use super::transform::{frequency, ntt_radix};
 use std::collections::BTreeMap;
@@ -205,10 +205,13 @@ fn legs(radix: usize, len: usize) -> usize {
     (radix - 1) * (len / radix)
 }
 
+// The most outer stages a pool size has: 27 2^k's three radix-3 stages.
+pub(crate) const MAX_STAGES32: usize = 3;
+
 // A transform's outer stages, outermost first (radix, 0 for none, and length), and its core's
 // length.
-pub(crate) fn stages(mut n: usize) -> ([(usize, usize); 2], usize) {
-    let mut outer = [(0, 0); 2];
+pub(crate) fn stages(mut n: usize) -> ([(usize, usize); MAX_STAGES32], usize) {
+    let mut outer = [(0, 0); MAX_STAGES32];
     let mut cnt = 0;
     while n > 1 && ntt_radix(n) != 2 {
         let radix = ntt_radix(n);
@@ -216,7 +219,7 @@ pub(crate) fn stages(mut n: usize) -> ([(usize, usize); 2], usize) {
         cnt += 1;
         n /= radix;
     }
-    debug_assert!(n.is_power_of_two(), "a pool size is 1, 3, 5, 9 or 15 times a power of two");
+    debug_assert!(n.is_power_of_two(), "a pool size is 1, 3, 5, 9, 15 or 27 times a power of two");
     (outer, n)
 }
 
@@ -225,7 +228,7 @@ pub struct SliceNTTTwidles<'t, P: NTTPrime32> {
     // Each outer stage's w and w', outermost first, then the core's.
     tw: &'t [u32],
     // Each outer stage's radix (0 for none), length and place in `tw`; the core's place and length.
-    outer: [(usize, usize, usize); 2],
+    outer: [(usize, usize, usize); MAX_STAGES32],
     core: (usize, usize),
     _phantom: PhantomData<P>,
 }
@@ -237,7 +240,7 @@ impl<'t, P: NTTPrime32> SliceNTTTwidles<'t, P> {
         // SAFETY: a u64's bytes are two u32s', and its alignment is at least theirs.
         let tw = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u32, 2 * n) };
         let (stages, core) = stages(n);
-        let mut outer = [(0, 0, 0); 2];
+        let mut outer = [(0, 0, 0); MAX_STAGES32];
         let mut at = 0;
         for (slot, (radix, len)) in outer.iter_mut().zip(stages) {
             if radix != 0 {
@@ -280,11 +283,11 @@ pub struct DynNTTTables32<P: NTTPrime32> {
     // The core's w and w', each half of the vector.
     core: Option<Arc<Vec<u32>>>,
     // By a stage's odd part and the twos in its length: its w and w', each half.
-    stages: [[Option<Arc<Vec<u32>>>; 32]; 4],
+    stages: [[Option<Arc<Vec<u32>>>; 32]; NTT_ODD_PARTS.len() - 1],
     _phantom: PhantomData<P>,
 }
 
-// A stage's place in `stages`, by its length's odd part (3, 5, 9 or 15) and twos.
+// A stage's place in `stages`, by its length's odd part (3, 5, 9, 15 or 27) and twos.
 fn stage_slot(len: usize) -> (usize, usize) {
     match size_parts(len) {
         Some((part, twos)) if part > 0 => (part - 1, twos),
@@ -294,13 +297,13 @@ fn stage_slot(len: usize) -> (usize, usize) {
 
 impl<P: NTTPrime32> DynNTTTables32<P> {
     const fn new() -> Self {
-        DynNTTTables32 { core: None, stages: [const { [const { None }; 32] }; 4], _phantom: PhantomData }
+        DynNTTTables32 { core: None, stages: [const { [const { None }; 32] }; NTT_ODD_PARTS.len() - 1], _phantom: PhantomData }
     }
 
     // Handles on a transform's tables, where all of them are built.
-    fn handles(&self, outer: [(usize, usize); 2], core: usize) -> Option<DynNTTTwidles32<P>> {
+    fn handles(&self, outer: [(usize, usize); MAX_STAGES32], core: usize) -> Option<DynNTTTwidles32<P>> {
         let table = self.core.as_ref().filter(|table| table.len() / 2 >= core)?;
-        let mut found = [None, None];
+        let mut found = [const { None }; MAX_STAGES32];
         for (slot, (radix, len)) in found.iter_mut().zip(outer) {
             if radix != 0 {
                 let (kind, twos) = stage_slot(len);
@@ -341,7 +344,7 @@ impl<P: NTTPrime32> DynNTTTables32<P> {
 // Shared tables: a handle survives the cache growing its core.
 pub struct DynNTTTwidles32<P: NTTPrime32> {
     core: Arc<Vec<u32>>,
-    outer: [Option<((usize, usize), Arc<Vec<u32>>)>; 2],
+    outer: [Option<((usize, usize), Arc<Vec<u32>>)>; MAX_STAGES32],
     _phantom: PhantomData<P>,
 }
 

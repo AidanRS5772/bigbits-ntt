@@ -8,7 +8,7 @@ use super::field::{
     MAX_LANES, Modulus, Montgomery, mul_shoup64, NTTPrime32, NTTPrime64, Red, Reduce, size_parts64, unit_root64,
     NTT_ODD_PARTS64,
 };
-use super::twiddles::{NTTDir, NTTForward, NTTTwidles32, NTTTwidles64};
+use super::twiddles::{NTTDir, NTTForward, NTTTwidles32, NTTTwidles64, MAX_STAGES32};
 use super::{join, join_if, placed, Cut, Tuning};
 
 /// The transform of `buf` in place mod P, forward or backward by `D`, residues under p in and out.
@@ -406,14 +406,14 @@ pub(crate) fn core_splits(n: usize, t: &Tuning) -> bool {
 // A transform's tables: each outer stage's radix (0 for none), w and w', then the core's.
 #[derive(Clone, Copy)]
 struct Tables<'a> {
-    outer: [(usize, &'a [u32], &'a [u32]); 2],
+    outer: [(usize, &'a [u32], &'a [u32]); MAX_STAGES32],
     core: (&'a [u32], &'a [u32]),
 }
 
 impl<'a> Tables<'a> {
     // `twiddles::stages`' walk, written out: through it a 60-point transform is 2% slower.
     fn of<P: NTTPrime32>(mut n: usize, tw: &'a impl NTTTwidles32<P>) -> Self {
-        let mut outer: [(usize, &[u32], &[u32]); 2] = [(0, &[], &[]); 2];
+        let mut outer: [(usize, &[u32], &[u32]); MAX_STAGES32] = [(0, &[], &[]); MAX_STAGES32];
         let mut at = 0;
         while n > 1 && ntt_radix(n) != 2 {
             let radix = ntt_radix(n);
@@ -1035,9 +1035,15 @@ unsafe fn cores_on<V: Lanes, P: NTTPrime32, D: NTTDir>(
 #[inline(always)]
 unsafe fn ntt_on<V: Lanes, P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tables: &Tables, k: Knobs32) {
     let (x, n) = (buf.as_mut_ptr(), buf.len());
-    let [(r0, ..), (r1, ..)] = tables.outer;
-    let lens = [n, if r0 == 0 { n } else { n / r0 }];
-    let core = if r1 == 0 { lens[1] } else { lens[1] / r1 };
+    // lens[i]: the blocks stage i runs over; the last, the core's.
+    let mut lens = [n; MAX_STAGES32 + 1];
+    let mut i = 0;
+    while i < MAX_STAGES32 {
+        let radix = tables.outer[i].0;
+        lens[i + 1] = if radix == 0 { lens[i] } else { lens[i] / radix };
+        i += 1;
+    }
+    let core = lens[MAX_STAGES32];
     let tw = (tables.core.0.as_ptr(), tables.core.1.as_ptr());
     debug_assert!(core.is_power_of_two() && (core < 2 || tables.core.0.len() >= core));
 
@@ -1045,8 +1051,8 @@ unsafe fn ntt_on<V: Lanes, P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tables: &T
         cores_on::<V, P, D>(x, n, core, tw, k);
     }
     let mut step = 0;
-    while step < 2 {
-        let at = if D::INV { 1 - step } else { step };
+    while step < MAX_STAGES32 {
+        let at = if D::INV { MAX_STAGES32 - 1 - step } else { step };
         let (radix, w, wp) = tables.outer[at];
         if radix != 0 {
             let mut block = 0;

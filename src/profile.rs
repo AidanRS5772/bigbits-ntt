@@ -743,10 +743,10 @@ fn profile_costs() {
             for k in (0..TWOS).filter(|&k| timed(i, k)) {
                 let n = odd << k;
                 let (a, b) = (&a[..(n / 2).max(1)], &b[..(n / 2).max(1)]);
-                let tw = dyn_ntt_table32::<P1>(n);
                 let (res, second) = (&mut res[..n], &mut second[..n]);
-                let mut run = || ntt_convolution32::<P1>(black_box(a), b, res, &tw, second, &SERIAL);
-                least[i][k] = least[i][k].min(self::round(&mut run, round == 0, &mut reps[i][k], 1e6) / n as f64);
+                // P1 has every odd part but 27, which P8 has to 27 2^21.
+                let time = if odd == 27 { cost_round::<P8> } else { cost_round::<P1> };
+                least[i][k] = least[i][k].min(time(a, b, res, second, round == 0, &mut reps[i][k]) / n as f64);
             }
         }
     }
@@ -765,6 +765,13 @@ fn profile_costs() {
         let row: Vec<String> = row.iter().map(|c| format!("{c:.0}")).collect();
         println!("costs     [{}], // {odd} 2^k", row.join(", "));
     }
+}
+
+// One sample of a convolution of res.len() points mod P, for `profile_costs`.
+fn cost_round<P: NTTPrime32>(a: &[u64], b: &[u64], res: &mut [u32], second: &mut [u32], first: bool, reps: &mut usize) -> f64 {
+    let tw = dyn_ntt_table32::<P>(res.len());
+    let mut run = || ntt_convolution32::<P>(black_box(a), b, res, &tw, second, &SERIAL);
+    round(&mut run, first, reps, 1e6)
 }
 
 // Whole products on the 60-bit tier by size: operands that just fit each size of an octave, at that

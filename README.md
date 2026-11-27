@@ -25,10 +25,11 @@ and BigBits does not build against it yet. It is not on crates.io.
 
   A product runs on five or six of them. They are the fewest that give every product up to
   2^23 coefficients (two operands of 32 MB) that many transforms, each costing within a
-  quarter of the cheapest size there is for it: `examples/pool_search.rs` finds them and
-  proves no seven do.
-- **Transforms of 1, 3, 5, 9 or 15 times a power of two points** (`ntt32`): radix 3 and 5 as the
-  outer stages, a power-of-two core under them, all in place and with no scratch. Multiplying
+  quarter of the cheapest size of 1, 3, 5, 9 or 15 times a power of two: `examples/pool_search.rs`
+  finds them and proves no seven do. `P6` and `P8` also run 27 times a power of two, where it is
+  the cheapest.
+- **Transforms of 1, 3, 5, 9, 15 or 27 times a power of two points** (`ntt32`): radix 3 and 5 as the
+  outer stages (up to three of them), a power-of-two core under them, all in place and with no scratch. Multiplying
   by a twiddle is Shoup's method (one high multiply), or on AArch64 a rounded form of it that
   NEON has an instruction for, and the butterflies are Harvey's lazy ones, which keep values
   under 4p and correct once where full reduction corrects three times. A caller's transform

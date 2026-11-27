@@ -48,6 +48,7 @@ Keeping 64-bit coefficients with five primes is about optimal. Splitting to 32-b
 - Multipliers within an octave: 1, 1.125, 1.25, 1.5, 1.875. Worst-case padding is 25%.
 - 15 is required: without it nothing lies between 1.5 and 2, and some sizes have no length within 25%.
 - Each prime is padded independently to its own length, so the primes used for one multiplication need not support the same `a`.
+- **27 was added later** (2026-11-26), as three radix-3 stages: 27·2^k lies between 3·2^(k+3) and 15·2^(k+1), 10 to 16% fewer points than the sizes above it, and its point costs little more than 9's. Only `P6` and `P8` have 3^3 in p − 1, so a product runs at most two of its transforms there. CLAUDE.md ("27 on the pool") has what it was measured to give and why no other odd part followed it.
 
 ## 5. Shoup multiplication
 

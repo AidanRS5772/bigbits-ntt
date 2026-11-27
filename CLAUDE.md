@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `bigbits-ntt` is the transform core of BigBits (a big-integer library), split out as its own
 crate: number-theoretic transforms mod a pool of eight primes under 2^30, in SIMD lanes, at 1, 3,
-5, 9 or 15 times a power of two points, one prime's cyclic convolution, the choice of primes and
+5, 9, 15 or 27 times a power of two points, one prime's cyclic convolution, the choice of primes and
 sizes for a product, and the CRT that turns five or six residues into three limbs. It carries
 nothing of a big integer (no carries between coefficients, no thresholds, no scratch of its own).
 The README states the calling contract and has a worked example. The design is
@@ -198,7 +198,7 @@ arrays, and `narrow_tail` names each half-size a vector can be wider than.
 
 **Twiddles (`twiddles.rs`).** SIMD loads cannot stride, so tables are contiguous per stage, as
 parallel arrays of w and its second word (`factor`). A transform of n = a·2^k points has up to
-two outer stages (radix 5, then 3) and the power-of-two core. Each outer stage has its own
+three outer stages (radix 5, then 3s: 27 has three, `MAX_STAGES32`) and the power-of-two core. Each outer stage has its own
 table, keyed by (radix, length). The core's layers are one table shared by every length:
 `[h + j]` holds w^j for w a primitive 2h-th root, so the table for 2^k is the front of the table
 for 2^(k+1).
@@ -459,8 +459,9 @@ The lazy networks' (a caller's `ntt32` takes and leaves [0, p), with no scale):
 `CRT32::scaled` folds each prime's n and the 2^32 into its first constant. Anything reading a
 convolution's result without the CRT has to undo both (see `read` in `tests.rs`).
 
-**Sizes (`size.rs`).** A size is a·2^k with a in {1, 3, 5, 9, 15}, within the powers dividing
-P − 1 (so 25, 27 and 45 are never sizes, nor is 7 on the pool, which is the 60-bit tier's). **Sizes and primes are chosen by cost, not length.**
+**Sizes (`size.rs`).** A size is a·2^k with a in {1, 3, 5, 9, 15, 27}, within the powers dividing
+P − 1 (so 25 and 45 are never sizes, nor is 7 on the pool, which is the 60-bit tier's; 27 is
+P6's and P8's alone, "27 on the pool" below). **Sizes and primes are chosen by cost, not length.**
 `NTT_COSTS` is a measured table of what a convolution costs a point at each size, and
 `ntt_cost(size)` reads it. The least size at or above a target is often not the cheapest: a
 radix-3 or radix-5 stage costs more a point than the core's layers it stands in for (15·2^k
@@ -473,8 +474,9 @@ above it.
   five if their product holds a coefficient of `terms` limb products. Where it does not, the
   least in all of every five that do hold it and the cheapest six: a sixth transform is often
   more than a dearer size or two. It is worked out at each call, about 150 ns.
-- `NTT_MAX_LEN` (2^23) is how far the pool's guarantee goes. Its reach ends at 9·2^21
-  coefficients, the longest size six of its primes have. Past that `ntt_sizes32` returns
+- `NTT_MAX_LEN` (2^23) is how far the pool's guarantee goes. A balanced product's reach ends at
+  9·2^21 coefficients, the longest size six of its primes have; one of few terms, which five
+  primes hold, goes on to 15·2^21, the longest five have (P8's 27·2^20 the fifth). Past that `ntt_sizes32` returns
   `Err(NttTooLarge)` carrying the request, and so does `find_ntt_size::<P>`: the product is
   the 60-bit tier's. **The two tiers stay separate
   calls.** A name the tiers share carries `32` or `64` (`ntt32`/`ntt64`,
@@ -498,7 +500,9 @@ the table, and the tests, which hold for any table but for the search's two figu
 
 **The pool.** Eight primes is the minimum for this guarantee: at every length to 2^23, the five
 primes whose sizes cost the least (six where those five do not hold a balanced product's
-coefficient) each cost within a quarter of the cheapest size there is. `ntt_sizes32` never
+coefficient) each cost within a quarter of the cheapest size there is. (So it was, when the
+search chose them. With 27 a size, the cheapest is a 27 where only P6 and P8 have one, and the
+pool reads 1.2599 against it on the M1, so the test's bound there is 63/50: "27 on the pool".) `ntt_sizes32` never
 chooses anything dearer than those together. `examples/pool_search.rs` proves the minimum by
 exhaustion and ranks the pools of eight by the work `ntt_sizes32` would choose from them; the
 crate's is the cheapest (1.1% over five transforms of the least cost, on average over the
@@ -575,7 +579,7 @@ it reuses is the size rule (`ntt_radix`, `frequency`), the tests of what splits
   made of in turn, the largest prime first (21 = 7 then 3, 25 = 5 then 5, 27 = 3, 3, 3, 45 = 5,
   3, 3 and 135 = 5, 3, 3, 3), so 7 is only ever the outermost stage; two radix-3 stages in turn
   may share one trip over the buffer (`trip9`, "The radix-9 trip"). The pool's list
-  (`NTT_ODD_PARTS`, `size_parts`) is its own and has none of 7, 21, 25, 27, 45, 135, though some
+  (`NTT_ODD_PARTS`, `size_parts`) is its own and has 27 but none of 7, 21, 25, 45, 135, though some
   pool primes hold them. What takes either tier's word (the reordering, `NttSpectrum`) goes by the wider list.
   - **How the list was settled** (2026-11-26, the user's question: is less padding worth a
     dearer point?): the primes were chosen for a radix-11 stage and the odd parts 11, 21,

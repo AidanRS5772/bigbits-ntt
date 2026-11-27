@@ -7,7 +7,7 @@ pub(crate) const NTT_RADIX_CNT: usize = 3;
 pub(crate) const NTT_RADIX: [usize; NTT_RADIX_CNT] = [2, 3, 5];
 
 /// Odd parts of the pool's transform lengths: a length is one of these times a power of two.
-pub const NTT_ODD_PARTS: [usize; 5] = [1, 3, 5, 9, 15];
+pub const NTT_ODD_PARTS: [usize; 6] = [1, 3, 5, 9, 15, 27];
 
 /// The 60-bit tier's odd parts: the pool's, 7, and the composites its radices make in turn, the
 /// largest prime first (21 = 7 3, 25 = 5 5, 27 = 3 3 3, 45 = 5 3 3, 135 = 5 3 3 3).
@@ -50,6 +50,7 @@ pub const fn odd_part_fits(odd: usize, exp: [usize; NTT_RADIX_CNT]) -> bool {
         5 => exp[2] >= 1,
         9 => exp[1] >= 2,
         15 => exp[1] >= 1 && exp[2] >= 1,
+        27 => exp[1] >= 3,
         _ => false,
     }
 }

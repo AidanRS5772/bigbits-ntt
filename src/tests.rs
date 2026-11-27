@@ -234,7 +234,7 @@ fn test_lazy_forms_hold_their_values_and_ranges() {
     each_prime32!(both, u64, 0x90f1);
 }
 
-// Every size P has up to `max` points: 1, 3, 5, 9 or 15 times a power of two, as P - 1 allows.
+// Every size P has up to `max` points: 1, 3, 5, 9, 15 or 27 times a power of two, as P - 1 allows.
 fn sizes32<P: NTTPrime32>(max: usize) -> Vec<usize> {
     let mut sizes = Vec::new();
     for odd in NTT_ODD_PARTS {
@@ -750,8 +750,9 @@ fn stage_stretches_agree<P: NTTPrime32, D: NTTDir>(x: &[u32], radix: usize, w: &
 fn kernels_agree<P: NTTPrime32>(seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed ^ P::P as u64);
     let p = P::P;
-    let mut sizes = sizes32::<P>(1 << 14);
-    sizes.retain(|&n| n <= 64 || (n >= 1 << 11 && n <= 1 << 13) || n == 1 << 14);
+    // 27 2^13 past a leaf, under its three radix-3 stages, where the prime has it.
+    let mut sizes = sizes32::<P>(27 << 13);
+    sizes.retain(|&n| n <= 64 || (n >= 1 << 11 && n <= 1 << 13) || n == 1 << 14 || n == 27 << 13);
     for n in sizes {
         let mut table = vec![0u64; n];
         let tw = SliceNTTTwidles::<P>::build(&mut table);
@@ -1072,6 +1073,12 @@ fn test_large_convolutions_match_the_cyclic_sum() {
     for n in [1usize << 13, 1 << 16, 1 << 17, 15 << 13, 15 << 14, 1 << 18] {
         dense_convolution_matches::<P1>(n, &dyn_ntt_table32::<P1>(n), &mut rng, &SPLIT);
     }
+    // 27 2^k's three radix-3 stages: past a leaf on one thread, and each stage cut into
+    // stretches (its third's legs are 2^14 points) with its blocks side by side.
+    assert!(SPLIT.cut_stage.grain(1 << 14, true) != usize::MAX, "27 2^14 points no longer cut their third radix-3 stage");
+    for (n, gates) in [(27usize << 13, &SERIAL), (27 << 14, &SPLIT)] {
+        dense_convolution_matches::<P8>(n, &dyn_ntt_table32::<P8>(n), &mut rng, gates);
+    }
     // The fused load in stretches, and its halves side by side.
     for n in [1usize << 13, 1 << 18] {
         half_convolution_matches::<P1>(n, &dyn_ntt_table32::<P1>(n), &mut rng, &SPLIT);
@@ -1291,9 +1298,10 @@ fn size_is_cheapest<P: NTTPrime32>(_: ()) {
 #[test]
 fn test_ntt_sizes() {
     each_prime32!(size_is_cheapest);
-    // 45 and 25 are not sizes, though P3 - 1 holds both, nor is 27, which P8 - 1 holds. P2 - 1
-    // has one 3, so no size of nine, and P7 - 1 no 5.
-    assert!(!is_size_of::<P3>(45) && !is_size_of::<P3>(25) && !is_size_of::<P8>(27));
+    // 45 and 25 are not sizes, though P3 - 1 holds both. 27 is where p - 1 has three 3s (P8 to
+    // 27 2^21) and not where it has two (P7). P2 - 1 has one 3, so no size of nine, and P7 - 1
+    // no 5.
+    assert!(!is_size_of::<P3>(45) && !is_size_of::<P3>(25) && is_size_of::<P8>(27 << 21) && !is_size_of::<P7>(27));
     assert!(!is_size_of::<P2>(9) && !is_size_of::<P7>(5) && is_size_of::<P1>(15 << 24));
     // Nor is 7 a size of the pool's, though P2 - 1 and P7 - 1 hold one: it is the 60-bit tier's.
     assert!(!is_size_of::<P2>(7) && !is_size_of::<P7>(7 << 10) && size_parts64(7 << 10).is_some());
@@ -1318,12 +1326,17 @@ fn test_ntt_sizes() {
     // Five primes while they hold the coefficient, six past that, none past the pool's reach.
     assert_eq!(ntt_sizes32(1 << 10, 1 << 9).unwrap().cnt, 5);
     assert_eq!(ntt_sizes32(1 << 23, 1 << 22).unwrap().cnt, 6);
-    // The pool reaches 9 2^21 coefficients, the longest size six of its primes have. Past it
-    // the answer is the error, which says what was asked: such a product is the 60-bit tier's.
+    // A balanced product reaches 9 2^21 coefficients, the longest size six of the pool's primes
+    // have; one of few terms, which five primes hold, reaches 15 2^21, the longest five have (P8's
+    // 27 2^20 the fifth). Past either the answer is the error, which says what was asked: such a
+    // product is the 60-bit tier's.
     assert!(ntt_sizes32(9 << 21, 9 << 20).is_ok());
-    assert_eq!(ntt_sizes32((9 << 21) + 1, 3), Err(NttTooLarge { coefficients: (9 << 21) + 1, terms: 3 }));
+    let past = (9 << 21) + 1;
+    assert_eq!(ntt_sizes32(past, past / 2), Err(NttTooLarge { coefficients: past, terms: past / 2 }));
+    assert!(ntt_sizes32(15 << 21, 3).is_ok());
+    assert_eq!(ntt_sizes32((15 << 21) + 1, 3), Err(NttTooLarge { coefficients: (15 << 21) + 1, terms: 3 }));
     assert!(ntt_sizes32(1 << 27, 1).is_err());
-    assert!(find_ntt_size::<P6>(9 << 19).is_ok() && find_ntt_size::<P6>((9 << 19) + 1).is_err());
+    assert!(find_ntt_size::<P6>(27 << 19).is_ok() && find_ntt_size::<P6>((27 << 19) + 1).is_err());
 
     // The choice costs the least of every five and six pool primes that hold the coefficient, five
     // on a tie: past each size from a million points, at a balanced product's terms and fewer.
