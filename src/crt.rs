@@ -477,6 +477,13 @@ impl ScaledCrt64 {
         [c0 as u64, c1 as u64, c2 as u64]
     }
 
+    /// Its constants as a GPU's CRT takes them (`gpu.rs`, `crt_kernel64`): k[j][i] with their second
+    /// words, and p0 p1's low and high limbs.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn parts(&self) -> ([[[u64; 2]; 3]; 3], (u64, u64)) {
+        (self.k, self.two)
+    }
+
     /// A coefficient's three limbs, low first, from its residues, each any 64-bit value.
     #[inline(always)]
     pub fn limbs(&self, r: [u64; 3]) -> [u64; 3] {

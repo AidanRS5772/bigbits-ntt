@@ -375,12 +375,16 @@ tuning do not check, and a field is not public for that reason.
 | `pool_from64` | The same for the 60-bit tier's calls (`ntt64`, its convolutions, a product on that tier), in its points. A 60-bit point is three times the work, so this is the lower of the two. |
 | `split_from` | In a call that is on the pool, the points from which a block of one transform is split into pieces that run side by side: a radix stage's sub-transforms, the core's quarters. (Whole transforms need no number: on the pool a product's primes run side by side, and so do a convolution's two forward transforms.) |
 | `wide` | Coefficients from which `ntt_product` takes the 60-bit tier where the pool of 30-bit primes would also reach. Its tables are twice the pool's. |
-| `trip` | The least block of the 60-bit core whose pass and whose quarters' passes are one trip over it. It pays on a wide pool, where a pass waits on memory, and costs on a narrow one. |
+| `trip`, `trip_layers` | The least block of the 60-bit core whose pass and the passes under it are one trip over it, and how many layers that trip takes (4: its pass and its quarters'; or 6). It pays on a wide pool, where a pass waits on memory, and costs on a narrow one. |
+| `turn64` | Points a prime from which a 60-bit product's primes run in turn on the pool, sharing one buffer for the second operand: its scratch is then 4 words a point where it is 6. Off the pool they always run in turn. |
 | `cut_light`, `cut_stage`, `cut_core`, `cut_crt`, `cut_last` | How a pass over a piece that splits is cut into stretches for the pool (`Cut`: the points of a stretch, the fewest stretches a pass): a load or a pointwise product, a radix stage, the core's widest layers, a product's CRT, and the pass a caller's own transform ends in. |
 | `leaf_log`, `load_top_from`, `prefetch_from`, `prefetch_ahead`, `crt_block` | The 30-bit tier's sizes: its leaf, where the load joins the first layer, when and how far the radix-5 stage asks ahead, the CRT's block. |
 | `leaf64`, `tile64`, `top8_min`, `lanes64` | The 60-bit tier's: its leaf, a tile's points where several passes share a trip, where an odd count of layers takes its top three in one, and the most lanes its kernels take of those the machine has. |
+| `leaf_roots64` | Points of a 60-bit product's core from which its leaves make their own roots, so that its tables hold only the layers above them: about a 64th of their 16 bytes a point a prime, for 12 to 18% of the time on the M1. For a caller short of memory; never in every preset. |
 | `tile_ahead`, `tile_ask_from`, `line` | A spectrum's reordering: how far ahead it asks, from what buffer, and a cache line's bytes. |
 | `device_from`, `device_layers`, `device_group`, `device_columns`, `device_int64` | Built with the `wgpu` feature: the coefficients from which `ntt_product` runs on a GPU (`usize::MAX`, which every preset has: never), the core's layers a thread holds in registers there, the threads a workgroup (a workgroup's tile in workgroup memory is their points), the least columns of a strided tile, and whether products are 64-bit where the device has 64-bit integers. See "On a GPU" below. |
+| `device_wide`, `device_layers64`, `device_group64`, `device_columns64`, `device_native64`, `device_trip64` | The 60-bit tier on a GPU: the coefficients from which a product on the device takes that tier where the 30-bit one also reaches (never, in every preset), and its own shape: the core's layers a thread holds, the threads a workgroup, the least columns of a strided tile, whether a word is the device's 64-bit integer or two 32-bit ones, and the most points a thread holds in a trip over the outer stages. |
+| `device_chunk64`, `device_batch64`, `device_memory64` | How the 60-bit tier holds a product on a GPU: the most points of an array in one buffer (past it, rows), the columns of every row a pass over rows takes, and the most bytes a product may hold there (past it, one prime's tables at a time, then rows out of core in the scratch). |
 
 **The crate is on one thread unless you say otherwise, call by call.** `Tuning::preset(1)`
 never touches rayon's pool. A wider preset uses it for a call with at least `pool_from` of
@@ -452,13 +456,16 @@ how a word is brought under 2p on the 60-bit tier.
 
 ## On a GPU
 
-Built with the `wgpu` feature, a product of the pool of 30-bit primes can run on a GPU, whole:
-every prime's convolution and the CRT on the device, through Vulkan, Metal or DX12. **You
-opt in, call by call, with `Tuning::with_device_from`**: no preset sends a product there.
-From that many coefficients `ntt_product` takes the device, whichever tier it would take
-on the CPU. Where there is no device, or it declines a product (its limits, its memory, an
-error), the product runs on the CPU. The limbs are the same either way, and so is the
-scratch it asks for.
+Built with the `wgpu` feature, a product of either tier can run on a GPU, whole: every
+prime's convolution and the CRT on the device, through Vulkan, Metal or DX12. **You opt in,
+call by call, with `Tuning::with_device_from`**: no preset sends a product there. From that
+many coefficients `ntt_product` takes the device, whichever tier it would take on the CPU.
+On the device it runs the pool of 30-bit primes where that has sizes, and the three 60-bit
+primes past the pool's reach (or from `with_device_wide`, which no preset sets). On the 60-bit
+primes a product too large for the device's memory is split into smaller pieces until it fits,
+down to about the square root of its length, with the rows kept in the scratch you pass. Where
+there is no device or it fails (an error, a lost device), the product runs on the CPU. The limbs
+are the same either way, and so is the scratch it asks for.
 
 ```rust
 use bigbits_ntt::Tuning;
@@ -471,17 +478,28 @@ let tuning = Tuning::preset(1).with_device_from(49_151);
 On an M1, through Metal:
 
 - **Against one thread** the GPU is faster from about 24,576 limbs an operand, which is the
-  value above. From 262,144 limbs it takes about a quarter of the time: 21.5 ms for a product
+  value above. From 262,144 limbs it takes about a quarter of the time: 19.5 ms for a product
   of 2^20 limbs an operand, against 86.
 - **Against all eight cores** it is faster from about 393,216 limbs an operand
   (`with_device_from(786_431)`), taking 13 to 35% less time from there to 4M limbs; under
   that the cores are the faster.
+- **The 60-bit tier on the device** takes a fifth of one thread's time on that tier, and 0.63
+  to 0.76 of all eight cores' from 262,144 limbs an operand (26 ms at 2^20 limbs against 137
+  and 38). Inside the pool's reach the device's 30-bit tier is the faster to 2M limbs (by 8%
+  there) and the 60-bit tier at 4M (by 10%); the device takes the 60-bit tier only past the
+  pool's reach, a field (`device_wide`) not yet settled again for that.
+- A product past what the device holds is held as rows across buffers, then out of core in the
+  scratch `ntt_product` asks for anyway (`device_chunk64`, `device_memory64`). Its words are the
+  CPU's in every way. Out of core it holds no table on the host and sends no row's table, so a
+  caller can hand it slices mapped from files: on an 8 GB M1 a product of 2^26 limbs an operand
+  (10 GiB of operands, limbs and scratch) ran that way in 44 to 51 s (`examples/out_of_ram.rs`).
 - The device keeps what it builds for the process, as the twiddle caches do: each prime's
-  tables (8 bytes a point) and buffers as large as the largest product it has run.
+  tables (8 bytes a point, 16 on the 60-bit tier) and buffers as large as the largest product
+  it has run.
 
 `cargo run --release --features wgpu --example tune -- --only device --threads 1,8` measures
-a machine's crossover and the device's other fields. `docs/ntt-gpu.md` sections 3.9 to 3.11
-have the figures and what would make it faster.
+a machine's crossover and the device's other fields, each tier's. `docs/ntt-gpu.md` sections
+3.9 to 3.11, 4.7 and 4.12 have the figures, and section 4 the 60-bit tier as built.
 
 ## Using it
 

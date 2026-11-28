@@ -7,7 +7,7 @@ use super::field::{
 };
 use super::size::{ntt_size64, ntt_sizes32, NttSizes, NttTooLarge, NTT_MAX_PRIMES};
 use super::transform::{core_halves, each_stretch, fills64, loaded_under, pool_grain, stretches, transform32, transform64, transform64_of, under, Shared};
-use super::twiddles::{dyn_ntt_table32, dyn_ntt_table64, NTTBackward, NTTForward, NTTTwidles32, NTTTwidles64};
+use super::twiddles::{dyn_ntt_table32, dyn_ntt_table64, short_ntt_table64, NTTBackward, NTTForward, NTTTwidles32, NTTTwidles64};
 use super::{join, join_if, placed, Tuning};
 
 // The residues of the limbs [from, to) of `src`, limb j at slot `last - j`.
@@ -276,7 +276,7 @@ fn load_slots<Q: NTTPrime64>(src: &[u64], n: usize, from: usize, out: &mut [u64]
 
 // A limb under `takes` p's (4 or 2), by conditional subtracts on every target.
 #[inline(always)]
-fn loaded64<Q: NTTPrime64>(limb: u64, takes: u64) -> u64 {
+pub(crate) fn loaded64<Q: NTTPrime64>(limb: u64, takes: u64) -> u64 {
     let x = under(under(under(limb, 16 * Q::P), 8 * Q::P), 4 * Q::P);
     if takes == 2 {
         under(x, 2 * Q::P)
@@ -407,19 +407,40 @@ pub(crate) fn plan(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<Plan, 
 }
 
 impl Plan {
-    // A result and a second buffer for each prime (on the pool two 32-bit points a limb).
-    pub(crate) fn scratch_len(&self) -> usize {
+    // A result and a second buffer for each prime (on the pool two 32-bit points a limb). On the
+    // 60-bit tier where its primes run in turn (`in_turn64`), a result each and one second buffer
+    // they share. A square's work is less, so a product's is what decides it.
+    pub(crate) fn scratch_len(&self, tuning: &Tuning) -> usize {
         match self {
             Plan::Pool(sizes) => sizes.sizes().iter().sum(),
-            Plan::Wide(n) => 6 * n,
+            Plan::Wide(n) => {
+                let (work, floor) = self.work(false, tuning);
+                if in_turn64(*n, work >= floor, tuning) { 4 * n } else { 6 * n }
+            }
         }
     }
+
+    // Its work, its primes' convolutions together (3n points a prime for a product, 2n for a square),
+    // and its tier's floor, against which `placed` puts it on the pool or not.
+    fn work(&self, square: bool, tuning: &Tuning) -> (usize, usize) {
+        let (points, floor) = match self {
+            Plan::Pool(sizes) => (sizes.sizes().iter().sum::<usize>(), tuning.pool_from),
+            Plan::Wide(n) => (n.saturating_mul(3), tuning.pool_from64),
+        };
+        (points.saturating_mul(if square { 2 } else { 3 }), floor)
+    }
+}
+
+// Whether a 60-bit product of n points runs its primes in turn, sharing one second buffer: off the
+// pool, and on it from the tuning's `turn64`.
+fn in_turn64(n: usize, on_pool: bool, tuning: &Tuning) -> bool {
+    !on_pool || n >= tuning.turn64
 }
 
 /// The limbs of scratch `ntt_product` needs for these operand lengths (twice one length for a
 /// square) under this tuning.
 pub fn ntt_product_scratch_len(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<usize, NttTooLarge> {
-    Ok(plan(len_a, len_b, tuning)?.scratch_len())
+    Ok(plan(len_a, len_b, tuning)?.scratch_len(tuning))
 }
 
 /// Each coefficient of a times b (a squared with no b) as three limbs: coefficient k is `lo[k] +
@@ -430,8 +451,9 @@ pub fn ntt_product_scratch_len(len_a: usize, len_b: usize, tuning: &Tuning) -> R
 /// for a product too large for either tier.
 ///
 /// Built with the `wgpu` feature, a product of at least the tuning's `device_from` coefficients
-/// runs on a GPU where the 30-bit tier has sizes for it, and on the CPU where there is no device or
-/// it declines (the same limbs either way, and the same scratch asked for).
+/// runs on a GPU: on the 30-bit tier where that has sizes for it and the product is under the
+/// tuning's `device_wide`, on the 60-bit tier otherwise. It runs on the CPU where there is no device
+/// or the device declines it (the same limbs either way, and the same scratch asked for).
 pub fn ntt_product(
     a: &[u64],
     b: Option<&[u64]>,
@@ -443,7 +465,7 @@ pub fn ntt_product(
 ) -> Result<(), NttTooLarge> {
     let plan = plan(a.len(), b.unwrap_or(a).len(), tuning)?;
     #[cfg(feature = "wgpu")]
-    if on_device(&plan, a, b, [&mut *lo, &mut *mid, &mut *hi], scratch, tuning) {
+    if on_device(&plan, a, b, [&mut *lo, &mut *mid, &mut *hi], &mut *scratch, tuning) {
         return Ok(());
     }
     product_on(&plan, a, b, [lo, mid, hi], scratch, tuning);
@@ -452,35 +474,38 @@ pub fn ntt_product(
 
 // A product on the GPU, where the tuning asks and the device takes it: whether it ran there. Its
 // outputs and scratch are held to what the CPU's are, so a caller's program is the same with or
-// without a device.
+// without a device. The device's tier is its own choice (`device_wide`), whichever the CPU's plan.
 #[cfg(feature = "wgpu")]
-fn on_device(plan: &Plan, a: &[u64], b: Option<&[u64]>, out: [&mut [u64]; 3], scratch: &[u64], tuning: &Tuning) -> bool {
+fn on_device(plan: &Plan, a: &[u64], b: Option<&[u64]>, out: [&mut [u64]; 3], scratch: &mut [u64], tuning: &Tuning) -> bool {
     let (la, lb) = (a.len(), b.unwrap_or(a).len());
-    let len = la + lb - 1;
+    let (len, terms) = (la + lb - 1, la.min(lb));
     if len < tuning.device_from {
         return false;
     }
-    assert!(out.iter().all(|limbs| limbs.len() == len) && scratch.len() >= plan.scratch_len(), "a product's outputs or its scratch are too short");
-    let sizes = match plan {
-        Plan::Pool(sizes) => *sizes,
-        Plan::Wide(_) => match ntt_sizes32(len, la.min(lb)) {
-            Ok(sizes) => sizes,
-            Err(_) => return false,
-        },
+    assert!(out.iter().all(|limbs| limbs.len() == len) && scratch.len() >= plan.scratch_len(tuning), "a product's outputs or its scratch are too short");
+    if len < tuning.device_wide {
+        let sizes = match plan {
+            Plan::Pool(sizes) => Ok(*sizes),
+            Plan::Wide(_) => ntt_sizes32(len, terms),
+        };
+        if let Ok(sizes) = sizes {
+            return super::gpu::product(&sizes, a, b, out, tuning).is_ok();
+        }
+    }
+    let n = match plan {
+        Plan::Wide(n) => Ok(*n),
+        Plan::Pool(_) => ntt_size64(len, terms),
     };
-    super::gpu::product(&sizes, a, b, out, tuning).is_ok()
+    // Out of core the device's rows are kept in the scratch, which the CPU writes again after a
+    // decline.
+    n.is_ok_and(|n| super::gpu::product64(n, a, b, out, scratch, tuning).is_ok())
 }
 
 // `ntt_product` on a plan, which the tests give it to reach the 60-bit tier at any size.
 pub(crate) fn product_on(plan: &Plan, a: &[u64], b: Option<&[u64]>, [lo, mid, hi]: [&mut [u64]; 3], scratch: &mut [u64], tuning: &Tuning) {
     let len = a.len() + b.unwrap_or(a).len() - 1;
-    assert!(lo.len() == len && scratch.len() >= plan.scratch_len(), "a product's outputs or its scratch are too short");
-    // Its work is its primes' convolutions together, against its tier's floor.
-    let (points, floor) = match plan {
-        Plan::Pool(sizes) => (sizes.sizes().iter().sum::<usize>(), tuning.pool_from),
-        Plan::Wide(n) => (n.saturating_mul(3), tuning.pool_from64),
-    };
-    let work = points.saturating_mul(if b.is_some() { 3 } else { 2 });
+    assert!(lo.len() == len && scratch.len() >= plan.scratch_len(tuning), "a product's outputs or its scratch are too short");
+    let (work, floor) = plan.work(b.is_none(), tuning);
     // Every prime's convolution, in turn or (on the pool) side by side, then the CRT.
     placed(floor, work, tuning, |tuning| {
         let par = tuning.on_pool;
@@ -488,7 +513,7 @@ pub(crate) fn product_on(plan: &Plan, a: &[u64], b: Option<&[u64]>, [lo, mid, hi
         match plan {
             Plan::Pool(sizes) => {
                 // SAFETY: a u64's bytes are two u32s', and its alignment is at least theirs.
-                let points = unsafe { std::slice::from_raw_parts_mut(scratch.as_mut_ptr() as *mut u32, 2 * plan.scratch_len()) };
+                let points = unsafe { std::slice::from_raw_parts_mut(scratch.as_mut_ptr() as *mut u32, 2 * plan.scratch_len(tuning)) };
                 primes32(sizes.primes(), sizes.sizes(), a, b, points, tuning);
                 // Each prime's result is the first half of its part of the scratch.
                 let mut res: [&[u32]; NTT_MAX_PRIMES] = [&[]; NTT_MAX_PRIMES];
@@ -498,11 +523,24 @@ pub(crate) fn product_on(plan: &Plan, a: &[u64], b: Option<&[u64]>, [lo, mid, hi
                 }
                 crt32_stretches(&CRT32.scaled(sizes), &res[..sizes.cnt], [lo, mid, hi], grain, tuning);
             }
+            // The three results, then the second buffer they share in turn, or side by side one each.
             Plan::Wide(n) => {
-                let (r1, rest) = scratch[..6 * n].split_at_mut(2 * n);
-                let (r2, r3) = rest.split_at_mut(2 * n);
-                join_if(par, || prime64::<Q1>(a, b, r1, tuning), || join_if(par, || prime64::<Q2>(a, b, r2, tuning), || prime64::<Q3>(a, b, r3, tuning)));
-                crt64_stretches(&CRT64.scaled(*n), [&r1[..*n], &r2[..*n], &r3[..*n]], [lo, mid, hi], grain, tuning);
+                let n = *n;
+                let (res, seconds) = scratch.split_at_mut(3 * n);
+                let (r1, rest) = res.split_at_mut(n);
+                let (r2, r3) = rest.split_at_mut(n);
+                if in_turn64(n, par, tuning) {
+                    let second = &mut seconds[..n];
+                    prime64::<Q1>(a, b, r1, second, tuning);
+                    prime64::<Q2>(a, b, r2, second, tuning);
+                    prime64::<Q3>(a, b, r3, second, tuning);
+                } else {
+                    let (s1, rest) = seconds.split_at_mut(n);
+                    let (s2, s3) = rest.split_at_mut(n);
+                    let s3 = &mut s3[..n];
+                    join(|| prime64::<Q1>(a, b, r1, s1, tuning), || join(|| prime64::<Q2>(a, b, r2, s2, tuning), || prime64::<Q3>(a, b, r3, s3, tuning)));
+                }
+                crt64_stretches(&CRT64.scaled(n), [&*r1, &*r2, &*r3], [lo, mid, hi], grain, tuning);
             }
         }
     })
@@ -569,7 +607,11 @@ fn primes32(primes: &[usize], sizes: &[usize], a: &[u64], b: Option<&[u64]>, mut
 }
 
 // A 60-bit prime's convolution, laid out the same way.
-fn prime64<Q: NTTPrime64>(a: &[u64], b: Option<&[u64]>, buf: &mut [u64], tuning: &Tuning) {
-    let (res, second) = buf.split_at_mut(buf.len() / 2);
-    convolution64::<Q>(a, b, res, &dyn_ntt_table64::<Q>(res.len()), second, tuning)
+fn prime64<Q: NTTPrime64>(a: &[u64], b: Option<&[u64]>, res: &mut [u64], second: &mut [u64], tuning: &Tuning) {
+    let n = res.len();
+    // From `leaf_roots64` its leaves make their own roots, and its tables stop above them.
+    if 1 << n.trailing_zeros() >= tuning.leaf_roots64 {
+        return convolution64::<Q>(a, b, res, &short_ntt_table64::<Q>(n, tuning.leaf64), second, tuning);
+    }
+    convolution64::<Q>(a, b, res, &dyn_ntt_table64::<Q>(n), second, tuning)
 }

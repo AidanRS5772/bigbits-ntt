@@ -8,7 +8,7 @@ use super::field::{
     MAX_LANES, Modulus, Montgomery, mul_shoup64, NTTPrime32, NTTPrime64, Red, Reduce, size_parts64, unit_root64,
     NTT_ODD_PARTS64,
 };
-use super::twiddles::{NTTDir, NTTForward, NTTTwidles32, NTTTwidles64, MAX_STAGES32};
+use super::twiddles::{LeafRoots64, NTTDir, NTTForward, NTTTwidles32, NTTTwidles64, MAX_STAGES32};
 use super::{join, join_if, placed, Cut, Tuning};
 
 /// The transform of `buf` in place mod P, forward or backward by `D`, residues under p in and out.
@@ -1419,7 +1419,8 @@ fn blocks64<Q: NTTPrime64, D: NTTDir, F: Fill64>(x: &mut [u64], tw: &impl NTTTwi
     let radix = ntt_radix(len);
     // A core with no stage above it is the whole transform, mod z^n - 1.
     if radix == 2 {
-        return if D::INV { core64_bwd::<Q>(x, tw.core(at), t, whole) } else { core64_fwd::<Q, F>(x, tw.core(at), bound, t, whole, fill) };
+        let (roots, leaves) = (tw.core(at), tw.leaves(at));
+        return if D::INV { core64_bwd::<Q>(x, roots, leaves, t, whole) } else { core64_fwd::<Q, F>(x, roots, leaves, bound, t, whole, fill) };
     }
     if nines64(len, t) {
         return trip9_64::<Q, D, F>(x, tw, t, (blocks, at), bound, fill);
@@ -1585,6 +1586,195 @@ fn grows(bound: &mut u64, by: u64) -> bool {
 #[inline(always)]
 fn stage_adds(radix: usize) -> u64 {
     2 * (radix as u64 - 1)
+}
+
+// The network a level at a time, as the device runs it (`gpu.rs`): the passes `blocks64`,
+// `core64_fwd` and `block64_fwd` make (backward their transposes), each with its flags, every block
+// of a level taking the same. A device that runs these butterflies on the same words leaves the
+// CPU's words, however it groups them into passes. `trip`, `trip9`, `leaf64`, `tile64` and `lanes64`
+// only regroup them and change no word, so they are not in the list.
+#[cfg(any(test, feature = "wgpu"))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Step64 {
+    // A radix stage on every block the levels above leave. Forward, `fold` brings leg 0 down first,
+    // and `unit` (the whole transform's, its legs under 2p) leaves them untwisted. Backward, `unit`
+    // is the whole transform's: its last step.
+    Stage { radix: u32, fold: bool, unit: bool },
+    // The whole transform's top three layers in one trip (`top8_fwd`), from `top8_min` points at an
+    // odd count of layers.
+    Top8 { fold: bool },
+    // The whole transform's top two layers (`Pass4FwdUnit`), or its lone top layer (`Pass2FwdUnit`).
+    Pass4Unit { fold: bool },
+    Pass2Unit { fold: bool },
+    // The lone top layer of a core that is not the whole transform, or is two points (`Pass2Fwd`).
+    Pass2 { fold: bool },
+    // Two layers of every block (`Pass4Fwd`).
+    Pass4 { fold: bool },
+}
+
+#[cfg(any(test, feature = "wgpu"))]
+impl Step64 {
+    // The core's layers it takes; a stage takes none.
+    pub(crate) const fn layers(self) -> u32 {
+        match self {
+            Step64::Stage { .. } => 0,
+            Step64::Top8 { .. } => 3,
+            Step64::Pass4Unit { .. } | Step64::Pass4 { .. } => 2,
+            Step64::Pass2Unit { .. } | Step64::Pass2 { .. } => 1,
+        }
+    }
+
+    // A stage's radix; a core step has none.
+    #[cfg(feature = "wgpu")]
+    pub(crate) const fn radix(self) -> Option<u32> {
+        match self {
+            Step64::Stage { radix, .. } => Some(radix),
+            _ => None,
+        }
+    }
+}
+
+// The steps of a transform of n points, outermost first, as forward runs them (backward runs them
+// the other way about). Forward from values under `takes` p's, each fold where `grows` puts it.
+// Backward (`inv`, which takes values under 4p whatever `takes` says) no folds, and `unit` the whole
+// transform's stage, which it runs last.
+#[cfg(any(test, feature = "wgpu"))]
+pub(crate) fn steps64(n: usize, takes: u64, inv: bool, t: &Tuning) -> Vec<Step64> {
+    let mut steps = Vec::new();
+    if n < 2 {
+        return steps;
+    }
+    let (mut len, mut bound, mut whole) = (n, takes, true);
+    while ntt_radix(len) != 2 {
+        let radix = ntt_radix(len);
+        let unit = whole && bound <= 2;
+        let fold = grows(&mut bound, stage_adds(radix));
+        steps.push(Step64::Stage { radix: radix as u32, fold, unit });
+        (len, whole) = (len / radix, false);
+    }
+    let k = len.trailing_zeros();
+    let mut pairs = k / 2;
+    if whole && len >= 4 {
+        let top = if k % 2 == 1 && len >= t.top8_min {
+            pairs -= 1;
+            Step64::Top8 { fold: bound > 4 }
+        } else if k % 2 == 1 {
+            Step64::Pass2Unit { fold: bound > 8 }
+        } else {
+            pairs -= 1;
+            Step64::Pass4Unit { fold: bound > 4 }
+        };
+        steps.push(top);
+        bound = 16;
+    } else if k % 2 == 1 {
+        let fold = grows(&mut bound, 2);
+        steps.push(Step64::Pass2 { fold });
+    }
+    for _ in 0..pairs {
+        let fold = grows(&mut bound, 4);
+        steps.push(Step64::Pass4 { fold });
+    }
+    if inv {
+        for (at, step) in steps.iter_mut().enumerate() {
+            *step = match *step {
+                Step64::Stage { radix, .. } => Step64::Stage { radix, fold: false, unit: at == 0 },
+                Step64::Top8 { .. } => Step64::Top8 { fold: false },
+                Step64::Pass4Unit { .. } => Step64::Pass4Unit { fold: false },
+                Step64::Pass2Unit { .. } => Step64::Pass2Unit { fold: false },
+                Step64::Pass2 { .. } => Step64::Pass2 { fold: false },
+                Step64::Pass4 { .. } => Step64::Pass4 { fold: false },
+            };
+        }
+    }
+    steps
+}
+
+// Each outer stage's twists, outermost first: block `at` of the `blocks` above a stage of radix r
+// twists leg l (1 to r - 1) by w^(f l), w the primitive (blocks r)-th root and f the block's
+// frequency, as `stage64` does. At [at (r - 1) + l - 1] of the stage's list.
+#[cfg(any(test, feature = "wgpu"))]
+pub(crate) fn stage_twists64<Q: NTTPrime64>(n: usize) -> Vec<Vec<[u64; 2]>> {
+    let (mut len, mut blocks, mut levels) = (n.max(1), 1, Vec::new());
+    while ntt_radix(len) != 2 {
+        let radix = ntt_radix(len);
+        let twists = (0..blocks).flat_map(|at| {
+            let freq = frequency(blocks, at);
+            (1..radix).map(move |l| unit_root64::<Q>(freq * l, blocks * radix))
+        });
+        levels.push(twists.collect());
+        (len, blocks) = (len / radix, blocks * radix);
+    }
+    levels
+}
+
+// The steps run a level at a time over every block, each stage's twists from `stage_twists64` and
+// each core step's roots at [2^D + i] of its outer block's table for block i at depth D: what the
+// device does, on the CPU's butterflies, backward the steps the other way about.
+#[cfg(test)]
+pub(crate) fn run_steps64<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], tw: &impl NTTTwidles64<Q>, steps: &[Step64], t: &Tuning) {
+    let n = x.len();
+    if n < 2 {
+        return;
+    }
+    let (core, twists) = (1usize << n.trailing_zeros(), stage_twists64::<Q>(n));
+    let odd = n / core;
+    // Each step's place: the blocks above a stage, and its level among the stages; the layers of
+    // the core above a core step.
+    let (mut blocks, mut level, mut depth, mut places) = (1usize, 0usize, 0u32, Vec::new());
+    for step in steps {
+        places.push((blocks, level, depth));
+        if let Step64::Stage { radix, .. } = *step {
+            (blocks, level) = (blocks * radix as usize, level + 1);
+        }
+        depth += step.layers();
+    }
+    let one = usize::MAX;
+    let mut order: Vec<_> = steps.iter().zip(&places).collect();
+    if D::INV {
+        order.reverse();
+    }
+    for (&step, &(blocks, level, depth)) in order {
+        if let Step64::Stage { radix, fold, unit } = step {
+            let r = radix as usize;
+            for (at, block) in x.chunks_exact_mut(n / blocks).enumerate() {
+                let rho = |l: usize| twists[level][at * (r - 1) + l - 1];
+                match (r, D::INV) {
+                    (3, false) => pass64::<Q, 3>(block, one, Stage3Fwd { rho: [rho(1), rho(2)], fold, unit }, t),
+                    (3, true) => pass64::<Q, 3>(block, one, Stage3Bwd { rho: [rho(1), rho(2)], unit }, t),
+                    (5, false) => pass64::<Q, 5>(block, one, Stage5Fwd::of::<Q>([rho(1), rho(2), rho(3), rho(4)], fold, unit), t),
+                    (5, true) => pass64::<Q, 5>(block, one, Stage5Bwd::of::<Q>([rho(1), rho(2), rho(3), rho(4)], unit), t),
+                    (_, false) => pass64::<Q, 7>(block, one, Stage7Fwd::of::<Q>(fold, unit), t),
+                    (_, true) => pass64::<Q, 7>(block, one, Stage7Bwd::of::<Q>(), t),
+                }
+            }
+            continue;
+        }
+        let m = 1usize << depth;
+        for (b, part) in x.chunks_exact_mut(core).enumerate().take(odd) {
+            let roots = tw.core(b);
+            let four = |i: usize| [roots[m + i], roots[2 * (m + i)], roots[2 * (m + i) + 1]];
+            for (i, block) in part.chunks_exact_mut(core >> depth).enumerate() {
+                match (step, D::INV) {
+                    (Step64::Pass4 { fold: true }, false) => pass64::<Q, 4>(block, one, Pass4Fwd::<true> { roots: four(i) }, t),
+                    (Step64::Pass4 { fold: false }, false) => pass64::<Q, 4>(block, one, Pass4Fwd::<false> { roots: four(i) }, t),
+                    (Step64::Pass4 { .. }, true) => pass64::<Q, 4>(block, one, Pass4Bwd { roots: four(i) }, t),
+                    (Step64::Pass2 { fold: true }, false) => pass64::<Q, 2>(block, one, Pass2Fwd::<true> { s: roots[m + i] }, t),
+                    (Step64::Pass2 { fold: false }, false) => pass64::<Q, 2>(block, one, Pass2Fwd::<false> { s: roots[m + i] }, t),
+                    (Step64::Pass2 { .. }, true) => pass64::<Q, 2>(block, one, Pass2Bwd { s: roots[m + i] }, t),
+                    (Step64::Pass4Unit { fold: true }, false) => pass64::<Q, 4>(block, one, Pass4FwdUnit::<true> { u1: roots[3] }, t),
+                    (Step64::Pass4Unit { fold: false }, false) => pass64::<Q, 4>(block, one, Pass4FwdUnit::<false> { u1: roots[3] }, t),
+                    (Step64::Pass4Unit { .. }, true) => pass64::<Q, 4>(block, one, Pass4BwdUnit { u1: roots[3] }, t),
+                    (Step64::Pass2Unit { fold: true }, false) => pass64::<Q, 2>(block, one, Pass2FwdUnit::<true>, t),
+                    (Step64::Pass2Unit { fold: false }, false) => pass64::<Q, 2>(block, one, Pass2FwdUnit::<false>, t),
+                    (Step64::Pass2Unit { .. }, true) => pass64::<Q, 2>(block, one, Pass2BwdUnit, t),
+                    (Step64::Top8 { fold: true }, false) => top8_fwd::<Q, fn(usize, &mut [u64]), true>(block, roots, one, None, t),
+                    (Step64::Top8 { fold: false }, false) => top8_fwd::<Q, fn(usize, &mut [u64]), false>(block, roots, one, None, t),
+                    (Step64::Top8 { .. }, true) => top8_bwd::<Q>(block, roots, one, t),
+                    (Step64::Stage { .. }, _) => unreachable!(),
+                }
+            }
+        }
+    }
 }
 
 // x under 2 kp, brought under kp.
@@ -2203,39 +2393,75 @@ fn sweep64<Q: NTTPrime64, const N: usize>(legs: [&mut [u64]; N], step: impl Butt
     on_lanes64::<Q, _>(Sweep { legs, step }, t.lanes64)
 }
 
-// A block's two-layer pass and its quarters' in one trip, a tile of its sixteenths at a time: the
-// same steps in the same order as a trip each.
-fn double64<Q: NTTPrime64, A: Butterfly64<4> + Sync, B: Butterfly64<4> + Sync>(x: &mut [u64], grain: usize, first: A, quarters: [B; 4], inv: bool, t: &Tuning) {
-    tiles64(legs64::<16>(x), grain, (t.tile64 / 2).max(1), &|_, [t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15]| {
-        if inv {
-            sweep64::<Q, 4>([&mut *t0, &mut *t1, &mut *t2, &mut *t3], quarters[0], t);
-            sweep64::<Q, 4>([&mut *t4, &mut *t5, &mut *t6, &mut *t7], quarters[1], t);
-            sweep64::<Q, 4>([&mut *t8, &mut *t9, &mut *t10, &mut *t11], quarters[2], t);
-            sweep64::<Q, 4>([&mut *t12, &mut *t13, &mut *t14, &mut *t15], quarters[3], t);
-        }
-        sweep64::<Q, 4>([&mut *t0, &mut *t4, &mut *t8, &mut *t12], first, t);
-        sweep64::<Q, 4>([&mut *t1, &mut *t5, &mut *t9, &mut *t13], first, t);
-        sweep64::<Q, 4>([&mut *t2, &mut *t6, &mut *t10, &mut *t14], first, t);
-        sweep64::<Q, 4>([&mut *t3, &mut *t7, &mut *t11, &mut *t15], first, t);
-        if !inv {
-            sweep64::<Q, 4>([t0, t1, t2, t3], quarters[0], t);
-            sweep64::<Q, 4>([t4, t5, t6, t7], quarters[1], t);
-            sweep64::<Q, 4>([t8, t9, t10, t11], quarters[2], t);
-            sweep64::<Q, 4>([t12, t13, t14, t15], quarters[3], t);
+// A block's top layers in one trip, a tile of each of its N legs at a time (N = 4^levels): its
+// two-layer pass, then each of its quarters', down to the passes of its N / 4 blocks of four legs,
+// the passes a trip each would make in their order, so the words are the same. Backward the other
+// way about. Block i of the layer with m blocks; where `whole` (the whole transform's core) its top
+// pass is on roots of one. Forward each level folds as `folds` says. N = 16 is a pass and its
+// quarters', 64 three levels.
+#[allow(clippy::too_many_arguments)]
+fn multi64<Q: NTTPrime64, const N: usize>(x: &mut [u64], grain: usize, roots: &[[u64; 2]], (m, i): (usize, usize), whole: bool, folds: [bool; 3], inv: bool, t: &Tuning) {
+    let levels = N.trailing_zeros() / 2;
+    // Half `tile64` points of each leg, whatever the count of legs: shorter runs of more legs were
+    // slower at every depth (`.prof-opt/2026-11-27-io/impl/log.md`).
+    let tile = (t.tile64 / 2).max(1);
+    // As many stretches across the pool as a pass and its quarters' would make of the block.
+    let grain = if grain == usize::MAX { grain } else { (grain * 16 / N).max(tile) };
+    tiles64(legs64::<N>(x), grain, tile, &|_, mut legs: [&mut [u64]; N]| {
+        for step in 0..levels {
+            let s = if inv { levels - 1 - step } else { step };
+            let (span, quarter) = (N >> (2 * s), N >> (2 * s + 2));
+            for q in 0..1usize << (2 * s) {
+                let (mm, ii) = (m << (2 * s), (i << (2 * s)) + q);
+                for r in 0..quarter {
+                    let at = q * span + r;
+                    let [a, b, c, d] = legs.get_disjoint_mut([at, at + quarter, at + 2 * quarter, at + 3 * quarter]).unwrap();
+                    let four = [&mut **a, &mut **b, &mut **c, &mut **d];
+                    match (inv, whole && s == 0, folds[s as usize]) {
+                        (false, true, true) => sweep64::<Q, 4>(four, Pass4FwdUnit::<true> { u1: roots[3] }, t),
+                        (false, true, false) => sweep64::<Q, 4>(four, Pass4FwdUnit::<false> { u1: roots[3] }, t),
+                        (false, false, true) => sweep64::<Q, 4>(four, Pass4Fwd::<true> { roots: roots4(roots, mm, ii) }, t),
+                        (false, false, false) => sweep64::<Q, 4>(four, Pass4Fwd::<false> { roots: roots4(roots, mm, ii) }, t),
+                        (true, true, _) => sweep64::<Q, 4>(four, Pass4BwdUnit { u1: roots[3] }, t),
+                        (true, false, _) => sweep64::<Q, 4>(four, Pass4Bwd { roots: roots4(roots, mm, ii) }, t),
+                    }
+                }
+            }
         }
     });
 }
 
-// Whether a block takes its pass and its quarters' in one trip: where the core splits, from `trip`.
+// `multi64` of a block's top 2 levels layers, `grain` the stretches a pass and its quarters' would
+// be cut into.
+#[allow(clippy::too_many_arguments)]
+fn multi64_of<Q: NTTPrime64>(x: &mut [u64], grain: usize, roots: &[[u64; 2]], at: (usize, usize), whole: bool, (folds, levels): ([bool; 3], u32), inv: bool, t: &Tuning) {
+    match levels {
+        2 => multi64::<Q, 16>(x, grain, roots, at, whole, folds, inv, t),
+        _ => multi64::<Q, 64>(x, grain, roots, at, whole, folds, inv, t),
+    }
+}
+
+// Whether a block takes its pass and the passes under it in one trip: where the core splits, from
+// `trip`.
 #[inline(always)]
 fn doubles64(len: usize, t: &Tuning) -> bool {
     len >= t.trip && core_splits(len, t)
 }
 
-// The two-layer forward passes of block i (of m) and its quarters, folding as `F1` and `F2` say.
-fn double_fwd<Q: NTTPrime64, const F1: bool, const F2: bool>(x: &mut [u64], roots: &[[u64; 2]], m: usize, i: usize, grain: usize, t: &Tuning) {
-    let quarters = std::array::from_fn(|j| Pass4Fwd::<F2> { roots: roots4(roots, 4 * m, 4 * i + j) });
-    double64::<Q, _, _>(x, grain, Pass4Fwd::<F1> { roots: roots4(roots, m, i) }, quarters, false, t)
+// The layers it takes in that trip: `trip_layers`, or as many as it has, an even count.
+#[inline(always)]
+fn trip_layers64(len: usize, t: &Tuning) -> u32 {
+    t.trip_layers.min(len.trailing_zeros() & !1).max(4)
+}
+
+// Each level's fold of a trip of `layers` layers forward from values under `bound` p's (`grows`),
+// and the bound after it.
+fn trip_folds64(layers: u32, mut bound: u64) -> ([bool; 3], u64) {
+    let mut folds = [false; 3];
+    for fold in folds.iter_mut().take(layers as usize / 2) {
+        *fold = grows(&mut bound, 4);
+    }
+    (folds, bound)
 }
 
 // A whole transform's top three layers (odd count) in one trip, a tile of eighths at a time. All
@@ -2286,10 +2512,12 @@ impl<Q: NTTPrime64> Kernel64<Q> for LeafFwd<'_> {
 // A core forward from values under `bound` p's. An odd layer out is the widest, alone or (from
 // `top8_min` points of a whole transform) with the two under it. `whole`: the core is the whole
 // transform.
-fn core64_fwd<Q: NTTPrime64, F: Fill64>(x: &mut [u64], roots: &[[u64; 2]], mut bound: u64, t: &Tuning, whole: bool, fill: Option<&F>) {
+fn core64_fwd<Q: NTTPrime64, F: Fill64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<&LeafRoots64>, mut bound: u64, t: &Tuning, whole: bool, fill: Option<&F>) {
     let n = x.len();
-    debug_assert!(n.is_power_of_two() && roots.len() >= n && (fill.is_none() || whole && n >= 4));
+    debug_assert!(n.is_power_of_two() && (fill.is_none() || whole && n >= 4));
     let (par, odd) = (core_splits(n, t), n.trailing_zeros() % 2 == 1);
+    // Its `kids` blocks, of the layer with as many, from values under `bound` p's.
+    let blocks = |x: &mut [u64], kids: usize, bound: u64| each_block(x, n / kids, par, 0, &|at, part| block64_fwd::<Q>(part, roots, leaves, kids, at, bound, t));
     if whole && n >= 4 {
         debug_assert!(roots[1][0] == 1 && roots[2][0] == 1);
         // Either form leaves points under 16p, where the blocks under it start.
@@ -2300,7 +2528,7 @@ fn core64_fwd<Q: NTTPrime64, F: Fill64>(x: &mut [u64], roots: &[[u64; 2]], mut b
             } else {
                 top8_fwd::<Q, F, false>(x, roots, grain, fill, t);
             }
-            return each_block(x, n / 8, par, 0, &|at, eighth| block64_fwd::<Q>(eighth, roots, 8, at, 16, t));
+            return blocks(x, 8, 16);
         }
         if odd {
             let grain = t.cut_core.grain(n / 2, par);
@@ -2309,30 +2537,27 @@ fn core64_fwd<Q: NTTPrime64, F: Fill64>(x: &mut [u64], roots: &[[u64; 2]], mut b
             } else {
                 pass64::<Q, 2>(x, grain, Pass2FwdUnit::<false>, t);
             }
-            return each_block(x, n / 2, par, 0, &|at, half| block64_fwd::<Q>(half, roots, 2, at, 16, t));
+            return blocks(x, 2, 16);
         }
         let (grain, u1) = (t.cut_core.grain(n / 4, par), roots[3]);
         if let Some(fill) = fill {
             debug_assert!(bound <= 4);
             filled_pass64::<Q, F, 4>(x, grain, Pass4FwdUnit::<false> { u1 }, fill, t);
         } else if doubles64(n, t) {
-            // The quarters start from 16p, so their passes fold and leave under 12p.
-            let (grain, quarters) = (t.cut_core.grain(n / 16, par), std::array::from_fn(|j| Pass4Fwd::<true> { roots: roots4(roots, 4, j) }));
-            if bound > 4 {
-                double64::<Q, _, _>(x, grain, Pass4FwdUnit::<true> { u1 }, quarters, false, t);
-            } else {
-                double64::<Q, _, _>(x, grain, Pass4FwdUnit::<false> { u1 }, quarters, false, t);
-            }
-            return each_block(x, n / 16, par, 0, &|at, part| block64_fwd::<Q>(part, roots, 16, at, 12, t));
+            // The unit pass folds where its points can pass 4p; the levels under it start from 16p.
+            let layers = trip_layers64(n, t);
+            let (under, after) = trip_folds64(layers - 2, 16);
+            multi64_of::<Q>(x, t.cut_core.grain(n / 16, par), roots, (1, 0), true, ([bound > 4, under[0], under[1]], layers / 2), false, t);
+            return blocks(x, 1 << layers, after);
         } else if bound > 4 {
             pass64::<Q, 4>(x, grain, Pass4FwdUnit::<true> { u1 }, t);
         } else {
             pass64::<Q, 4>(x, grain, Pass4FwdUnit::<false> { u1 }, t);
         }
-        return each_block(x, n / 4, par, 0, &|at, quarter| block64_fwd::<Q>(quarter, roots, 4, at, 16, t));
+        return blocks(x, 4, 16);
     }
     if !odd {
-        return block64_fwd::<Q>(x, roots, 1, 0, bound, t);
+        return block64_fwd::<Q>(x, roots, leaves, 1, 0, bound, t);
     }
     let (grain, s) = (t.cut_core.grain(n / 2, par), roots[1]);
     if grows(&mut bound, 2) {
@@ -2340,34 +2565,54 @@ fn core64_fwd<Q: NTTPrime64, F: Fill64>(x: &mut [u64], roots: &[[u64; 2]], mut b
     } else {
         pass64::<Q, 2>(x, grain, Pass2Fwd::<false> { s }, t);
     }
-    each_block(x, n / 2, par, 0, &|at, half| block64_fwd::<Q>(half, roots, 2, at, bound, t));
+    blocks(x, 2, bound)
 }
 
-// Block i of the layer with m blocks, an even count of layers deep, forward: two layers a pass,
-// depth first to a leaf.
-fn block64_fwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], m: usize, i: usize, mut bound: u64, t: &Tuning) {
+// Block i of the layer with m blocks, an even count of layers deep, forward: two layers a pass (or
+// `trip_layers` in one trip), depth first to a leaf.
+#[allow(clippy::too_many_arguments)]
+fn block64_fwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<&LeafRoots64>, m: usize, i: usize, mut bound: u64, t: &Tuning) {
     let len = x.len();
     if len <= t.leaf64 {
-        return on_lanes64::<Q, _>(LeafFwd { x, roots, m, i, bound }, t.lanes64);
+        return leaf_roots64::<Q, _>(roots, leaves, m, i, len, |roots, m, i| on_lanes64::<Q, _>(LeafFwd { x, roots, m, i, bound }, t.lanes64));
     }
     let par = core_splits(len, t);
-    if doubles64(len, t) {
-        let grain = t.cut_core.grain(len / 16, par);
-        match (grows(&mut bound, 4), grows(&mut bound, 4)) {
-            (false, false) => double_fwd::<Q, false, false>(x, roots, m, i, grain, t),
-            (false, true) => double_fwd::<Q, false, true>(x, roots, m, i, grain, t),
-            (true, false) => double_fwd::<Q, true, false>(x, roots, m, i, grain, t),
-            (true, true) => double_fwd::<Q, true, true>(x, roots, m, i, grain, t),
-        }
-        return each_block(x, len / 16, par, 16 * i, &|at, part| block64_fwd::<Q>(part, roots, 16 * m, at, bound, t));
-    }
-    let (grain, roots4) = (t.cut_core.grain(len / 4, par), roots4(roots, m, i));
-    if grows(&mut bound, 4) {
-        pass64::<Q, 4>(x, grain, Pass4Fwd::<true> { roots: roots4 }, t);
+    let kids = if doubles64(len, t) {
+        let layers = trip_layers64(len, t);
+        let folds;
+        (folds, bound) = trip_folds64(layers, bound);
+        multi64_of::<Q>(x, t.cut_core.grain(len / 16, par), roots, (m, i), false, (folds, layers / 2), false, t);
+        1 << layers
     } else {
-        pass64::<Q, 4>(x, grain, Pass4Fwd::<false> { roots: roots4 }, t);
+        let (grain, roots4) = (t.cut_core.grain(len / 4, par), roots4(roots, m, i));
+        if grows(&mut bound, 4) {
+            pass64::<Q, 4>(x, grain, Pass4Fwd::<true> { roots: roots4 }, t);
+        } else {
+            pass64::<Q, 4>(x, grain, Pass4Fwd::<false> { roots: roots4 }, t);
+        }
+        4
+    };
+    each_block(x, len / kids, par, kids * i, &|at, part| block64_fwd::<Q>(part, roots, leaves, kids * m, at, bound, t));
+}
+
+// A leaf's roots, block i of the layer with m blocks and `len` points, handed to `f` with the place
+// they are read from: its core's table, or where that stops above it (`Tuning::leaf_roots64`) its
+// own, made for it in this thread's buffer (`LeafRoots64::leaf`) and read as block 0 of 1.
+fn leaf_roots64<Q: NTTPrime64, R>(roots: &[[u64; 2]], leaves: Option<&LeafRoots64>, m: usize, i: usize, len: usize, f: impl FnOnce(&[[u64; 2]], usize, usize) -> R) -> R {
+    match leaves {
+        Some(leaves) if roots.len() < m * len => LEAF_ROOTS.with(|cell| {
+            let mut own = cell.borrow_mut();
+            own.resize(len.max(2), [0, 0]);
+            leaves.leaf::<Q>(m, i, &mut own[..len]);
+            f(&own[..len.max(2)], 1, 0)
+        }),
+        _ => f(roots, m, i),
     }
-    each_block(x, len / 4, par, 4 * i, &|at, quarter| block64_fwd::<Q>(quarter, roots, 4 * m, at, bound, t));
+}
+
+thread_local! {
+    // A leaf's own roots, where it makes them.
+    static LEAF_ROOTS: std::cell::RefCell<Vec<[u64; 2]>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 // The transposes, which take and leave values under 4p. A layer over a block's halves: (u, v) -> (u
@@ -2496,47 +2741,49 @@ impl<Q: NTTPrime64> Kernel64<Q> for LeafBwd<'_> {
 }
 
 // `core64_fwd` transposed.
-fn core64_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], t: &Tuning, whole: bool) {
+fn core64_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<&LeafRoots64>, t: &Tuning, whole: bool) {
     let n = x.len();
-    debug_assert!(n.is_power_of_two() && roots.len() >= n);
+    debug_assert!(n.is_power_of_two());
     let (par, odd) = (core_splits(n, t), n.trailing_zeros() % 2 == 1);
+    let blocks = |x: &mut [u64], kids: usize| each_block(x, n / kids, par, 0, &|at, part| block64_bwd::<Q>(part, roots, leaves, kids, at, t));
     if whole && n >= 4 {
         if odd && n >= t.top8_min {
-            each_block(x, n / 8, par, 0, &|at, eighth| block64_bwd::<Q>(eighth, roots, 8, at, t));
+            blocks(x, 8);
             return top8_bwd::<Q>(x, roots, t.cut_core.grain(n / 8, par), t);
         }
         if odd {
-            each_block(x, n / 2, par, 0, &|at, half| block64_bwd::<Q>(half, roots, 2, at, t));
+            blocks(x, 2);
             return pass64::<Q, 2>(x, t.cut_core.grain(n / 2, par), Pass2BwdUnit, t);
         }
         if doubles64(n, t) {
-            each_block(x, n / 16, par, 0, &|at, part| block64_bwd::<Q>(part, roots, 16, at, t));
-            let quarters = std::array::from_fn(|j| Pass4Bwd { roots: roots4(roots, 4, j) });
-            return double64::<Q, _, _>(x, t.cut_core.grain(n / 16, par), Pass4BwdUnit { u1: roots[3] }, quarters, true, t);
+            let layers = trip_layers64(n, t);
+            blocks(x, 1 << layers);
+            return multi64_of::<Q>(x, t.cut_core.grain(n / 16, par), roots, (1, 0), true, ([false; 3], layers / 2), true, t);
         }
-        each_block(x, n / 4, par, 0, &|at, quarter| block64_bwd::<Q>(quarter, roots, 4, at, t));
+        blocks(x, 4);
         return pass64::<Q, 4>(x, t.cut_core.grain(n / 4, par), Pass4BwdUnit { u1: roots[3] }, t);
     }
     if !odd {
-        return block64_bwd::<Q>(x, roots, 1, 0, t);
+        return block64_bwd::<Q>(x, roots, leaves, 1, 0, t);
     }
-    each_block(x, n / 2, par, 0, &|at, half| block64_bwd::<Q>(half, roots, 2, at, t));
+    blocks(x, 2);
     pass64::<Q, 2>(x, t.cut_core.grain(n / 2, par), Pass2Bwd { s: roots[1] }, t);
 }
 
-fn block64_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], m: usize, i: usize, t: &Tuning) {
+fn block64_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<&LeafRoots64>, m: usize, i: usize, t: &Tuning) {
     let len = x.len();
     if len <= t.leaf64 {
-        return on_lanes64::<Q, _>(LeafBwd { x, roots, m, i }, t.lanes64);
+        return leaf_roots64::<Q, _>(roots, leaves, m, i, len, |roots, m, i| on_lanes64::<Q, _>(LeafBwd { x, roots, m, i }, t.lanes64));
     }
     let par = core_splits(len, t);
-    if doubles64(len, t) {
-        each_block(x, len / 16, par, 16 * i, &|at, part| block64_bwd::<Q>(part, roots, 16 * m, at, t));
-        let quarters = std::array::from_fn(|j| Pass4Bwd { roots: roots4(roots, 4 * m, 4 * i + j) });
-        return double64::<Q, _, _>(x, t.cut_core.grain(len / 16, par), Pass4Bwd { roots: roots4(roots, m, i) }, quarters, true, t);
+    let layers = if doubles64(len, t) { trip_layers64(len, t) } else { 2 };
+    let kids = 1 << layers;
+    each_block(x, len / kids, par, kids * i, &|at, part| block64_bwd::<Q>(part, roots, leaves, kids * m, at, t));
+    if layers > 2 {
+        multi64_of::<Q>(x, t.cut_core.grain(len / 16, par), roots, (m, i), false, ([false; 3], layers / 2), true, t)
+    } else {
+        pass64::<Q, 4>(x, t.cut_core.grain(len / 4, par), Pass4Bwd { roots: roots4(roots, m, i) }, t)
     }
-    each_block(x, len / 4, par, 4 * i, &|at, quarter| block64_bwd::<Q>(quarter, roots, 4 * m, at, t));
-    pass64::<Q, 4>(x, t.cut_core.grain(len / 4, par), Pass4Bwd { roots: roots4(roots, m, i) }, t);
 }
 
 /// `transform64` a layer at a time on residues, one thread: what the lazy kernels are tested
@@ -2666,6 +2913,42 @@ pub(crate) fn probe_pass64<Q: NTTPrime64>(kind: &str, x: &mut [u64], roots: &[[u
         "reduced" => pass64::<Q, 1>(x, grain, Reduced, t),
         other => panic!("{other:?} names no pass"),
     }
+}
+
+// The butterflies of the device's probe (`gpu64.wgsl`'s `probe`, operations 10 to 46, the same
+// numbering) on the CPU, a word at a time: eight points and four roots in, eight words out.
+#[cfg(all(test, feature = "wgpu"))]
+pub(crate) fn probe_butterfly64<Q: NTTPrime64>(op: u32, v: [u64; 8], r: [[u64; 2]; 4]) -> [u64; 8] {
+    let mut y = [0u64; 8];
+    let mut put = |z: &[u64]| y[..z.len()].copy_from_slice(z);
+    let ([a, b, c, d, e, f, g, _], roots) = (v, [r[0], r[1], r[2]]);
+    // The stages' flags: forward fold and unit from the operation's offset, backward unit.
+    let (fold, unit) = (|at: u32| (op - at) & 2 != 0, |at: u32| (op - at) & 1 != 0);
+    match op {
+        10 => put(&Pass2Fwd::<false> { s: r[0] }.on::<u64, Q>([a, b])),
+        11 => put(&Pass2Fwd::<true> { s: r[0] }.on::<u64, Q>([a, b])),
+        12 => put(&Pass4Fwd::<false> { roots }.on::<u64, Q>([a, b, c, d])),
+        13 => put(&Pass4Fwd::<true> { roots }.on::<u64, Q>([a, b, c, d])),
+        14 => put(&Pass4FwdUnit::<false> { u1: r[0] }.on::<u64, Q>([a, b, c, d])),
+        15 => put(&Pass4FwdUnit::<true> { u1: r[0] }.on::<u64, Q>([a, b, c, d])),
+        16 => put(&Pass2FwdUnit::<false>.on::<u64, Q>([a, b])),
+        17 => put(&Pass2FwdUnit::<true>.on::<u64, Q>([a, b])),
+        18 => put(&Top2Fwd::<false>.on::<u64, Q>([a, b])),
+        19 => put(&Top2Fwd::<true>.on::<u64, Q>([a, b])),
+        20 => put(&Pass2Bwd { s: r[0] }.on::<u64, Q>([a, b])),
+        21 => put(&Pass4Bwd { roots }.on::<u64, Q>([a, b, c, d])),
+        22 => put(&Pass4BwdUnit { u1: r[0] }.on::<u64, Q>([a, b, c, d])),
+        23 => put(&Pass2BwdUnit.on::<u64, Q>([a, b])),
+        24 => put(&Top2Bwd.on::<u64, Q>([a, b])),
+        30..=33 => put(&Stage3Fwd { rho: [r[0], r[1]], fold: fold(30), unit: unit(30) }.on::<u64, Q>([a, b, c])),
+        34 | 35 => put(&Stage3Bwd { rho: [r[0], r[1]], unit: op == 35 }.on::<u64, Q>([a, b, c])),
+        36..=39 => put(&Stage5Fwd::of::<Q>(r, fold(36), unit(36)).on::<u64, Q>([a, b, c, d, e])),
+        40 | 41 => put(&Stage5Bwd::of::<Q>(r, op == 41).on::<u64, Q>([a, b, c, d, e])),
+        42..=45 => put(&Stage7Fwd::of::<Q>(fold(42), unit(42)).on::<u64, Q>([a, b, c, d, e, f, g])),
+        46 => put(&Stage7Bwd::of::<Q>().on::<u64, Q>([a, b, c, d, e, f, g])),
+        other => panic!("{other} is no butterfly of the probe's"),
+    }
+    y
 }
 
 // Every leaf of `x`, in turn or across the pool, on its own roots or all on the first leaf's.

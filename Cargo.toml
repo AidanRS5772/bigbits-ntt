@@ -10,13 +10,13 @@ publish = false
 [dependencies]
 # The same rayon as big_bits, so both run on one global pool.
 rayon = "1.12.0"
-# The `wgpu` feature's: the 30-bit tier's products on a GPU (Vulkan, Metal, DX12), and a way to
+# The `wgpu` feature's: either tier's products on a GPU (Vulkan, Metal, DX12), and a way to
 # block on its futures.
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12"], optional = true }
 pollster = { version = "1.0.3", optional = true }
 
 [features]
-# A product of the pool's tier on a GPU, where the caller's tuning asks (`Tuning::device_from`).
+# A product of either tier on a GPU, where the caller's tuning asks (`Tuning::device_from`).
 wgpu = ["dep:wgpu", "dep:pollster"]
 
 [dev-dependencies]

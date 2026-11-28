@@ -597,12 +597,15 @@ fn profile_one() {
             let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
             best(|| ntt_product(black_box(&a), Some(&b), &mut lo, &mut mid, &mut hi, &mut scratch, &tuning).unwrap())
         }
-        // A whole product on the GPU (the `wgpu` feature), as `ntt_product` sends one there.
+        // A whole product on the GPU (the `wgpu` feature), as `ntt_product` sends one there: on the
+        // tier the tuning's `device_wide` gives (`device_product`), or on the 60-bit tier
+        // (`device_product64`).
         #[cfg(feature = "wgpu")]
-        "device_product" => {
+        "device_product" | "device_product64" => {
             let (a, b) = (limbs(n, 1), limbs(n, 2));
             let len = 2 * n - 1;
             let tuning = SERIAL.with_device_from(0);
+            let tuning = if kind == "device_product64" { tuning.with_device_wide(0) } else { tuning };
             assert!(super::gpu::adapter().is_some(), "no device to time");
             let mut scratch = vec![0u64; ntt_product_scratch_len(n, n, &tuning).unwrap()];
             let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);

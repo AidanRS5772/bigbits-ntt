@@ -1,6 +1,6 @@
 # BigBits NTT on the GPU: both tiers
 
-Status: the 30-bit tier's path through wgpu (sections 2 and 3, build-order steps 1 to 5 of section 8) was built on 2026-11-26 and runs on the M1 through Metal: 3.9 is what was built and measured, 3.10 the profiling pass of 2026-11-27 that made it 2.3 to 3.2 times as fast (kernels with no loop, the core in tiles of workgroup memory, 64-bit products, the limbs mapped where they are written), and 3.11 its second round, 1.1 to 1.6 times again (fused, loading and paired passes, the outer stages in one trip): 2.6 to 4.1 times 3.9's build in all. The rest is a plan, and nothing else of it has run on a GPU. The 60-bit part (section 4) is the design agreed 2026-11-19/20, moved here from the tier-2 document. The 30-bit part (section 3) was added 2026-11-23, after the SIMD tier was built and measured. The WGSL is a sketch that no shader compiler has seen. Its arithmetic (`mul32`, `mulhi`, `mul_shoup`, the butterflies, `mulhi_p`, both Montgomery products, `add64`, `sub64`, `mul64`, `redc`) was checked on 2026-11-23 in a script that emulates u32 wraparound, against the crate's formulas written out in exact integers, at boundary and random values. wgpu's features and limits are as its documentation gives them for version 30. The CUDA part (section 5) was added 2026-11-25. Nothing of it has run on an NVIDIA device; what was checked without one is at its head. Section 4, and sections 3, 6 and 8 where they speak of the 60-bit tier's CPU form as still to be written, predate that tier being built on the CPU (2026-11-24, with Shoup's product for its roots where section 4 assumes Montgomery form). `ntt-60bit.md` 11.4 lists section 4 as to be read again; section 5 is written against the tier as built.
+Status: the 30-bit tier's path through wgpu (sections 2 and 3, build-order steps 1 to 5 of section 8) was built on 2026-11-26 and runs on the M1 through Metal: 3.9 is what was built and measured, 3.10 the profiling pass of 2026-11-27 that made it 2.3 to 3.2 times as fast (kernels with no loop, the core in tiles of workgroup memory, 64-bit products, the limbs mapped where they are written), and 3.11 its second round, 1.1 to 1.6 times again (fused, loading and paired passes, the outer stages in one trip): 2.6 to 4.1 times 3.9's build in all. The 60-bit tier's path through wgpu (section 4, build-order steps 6 to 9) was built on 2026-11-27, at 3.11's level from its first version, and runs on the M1 through Metal: held to the CPU's words with `==`, in the device's 64-bit integers or pairs of 32-bit words, whole or as rows across buffers or out of core. Section 4 is that tier as built; the sketch of 2026-11-19/20 it replaces is summed up at 4.9. The rest (CUDA, section 5) is a plan, and nothing of it has run on a GPU. The 30-bit part (section 3) was added 2026-11-23, after the SIMD tier was built and measured. The WGSL is a sketch that no shader compiler has seen. Its arithmetic (`mul32`, `mulhi`, `mul_shoup`, the butterflies, `mulhi_p`, both Montgomery products, `add64`, `sub64`, `mul64`, `redc`) was checked on 2026-11-23 in a script that emulates u32 wraparound, against the crate's formulas written out in exact integers, at boundary and random values. wgpu's features and limits are as its documentation gives them for version 30. The CUDA part (section 5) was added 2026-11-25. Nothing of it has run on an NVIDIA device; what was checked without one is at its head. Sections 3, 6 and 8, where they speak of the 60-bit tier's CPU form as still to be written, predate that tier being built on the CPU (2026-11-24); sections 3, 5 and 7 call the sketch's Montgomery product "4.2's", which 4.9 keeps. Section 5 is written against the tier as built.
 
 Companion documents: `ntt-30bit-simd.md` (tier 1, built) and `ntt-60bit.md` (tier 2, built on the CPU 2026-11-24) are the transforms themselves. This one is how each runs on a GPU.
 
@@ -217,7 +217,7 @@ For operands of S bytes each, a transform is about S / 4 points, more by whateve
 | The same for six primes | 32 * S | 1 GiB |
 
 - No array passes 64 MiB, under the default limits of 128 MiB a binding and 256 MiB a buffer.
-- So this kernel needs none of 4.5 to 4.7: no transform across several buffers, no prime at a time, no six-step.
+- So this kernel needs none of the ways 4.5 holds a 60-bit product in: no rows across buffers, no prime's tables at a time, nothing out of core.
 - A device with less memory than the last two rows can free a prime's second residue array and its tables before the next prime starts. That is not in the first version.
 
 ### 3.7 What it takes from the crate, and what it adds
@@ -347,7 +347,7 @@ A pass over 3.9's build (`.prof-opt/2026-11-27-gpu/`: `report.md` is the evidenc
 - **The words are the same,** because the butterflies are the same, in the same order.
 - **64-bit products.**
   - A tile pass does 6 to 10 layers of arithmetic, which then weighs more than its memory. A 4-layer pass's arithmetic alone was 0.30 ms with 16-bit products and 0.20 ms with 64-bit ones.
-  - So `mul32` is one 64-bit product where the device has `SHADER_INT64` and `device_int64` asks, and otherwise the four 16-bit products (`mul32_halves`).
+  - So `mul32` is one 64-bit product where the device has `SHADER_INT64` and `device_int64` asks, and otherwise the four 16-bit products (`MUL32_HALVES`, which the 60-bit tier's pairs of words share).
   - Before the tiles the 64-bit form changed nothing (0.998 to 1.001), since the passes waited on memory. After them it is worth 11 to 13%.
 - **Modules.** Each pipeline has a module of its own: `gpu.wgsl`, its `mul32`, and its kernel.
 
@@ -471,136 +471,262 @@ Outside the dispatches, about 10 ms is the host's: writing the limbs (about 4 ms
 
 **What would make it faster now, in the order to try:**
 
-1. **The host's part**, which is a fifth of the product:
-   - the operands written straight into mapped storage buffers on shared memory, which wgpu's write path copies twice;
-   - the readback cut into pieces that overlap the device's work.
-2. **The twiddles of the first backward pass and of the first forward pass after a trip**, made on the way or read for both transforms of a prime at once (open item 13).
-3. **The CRT,** limited by its arithmetic: 3 ms a product at 2^21.
+1. **The twiddles of the first backward pass and of the first forward pass after a trip**, made on the way or read for both transforms of a prime at once (open item 13).
+2. **The CRT,** limited by its arithmetic: 3 ms a product at 2^21.
+
+The host's part was taken on in the 60-bit tier's pass (4.11): the operands are now written straight into mapped buffers on shared memory, which made this tier's products 1.06 to 1.14 times as fast (19.5 ms at 2^20 limbs, 48.4 at 2^21). A readback in pieces overlapping the device's work read level there, and was not built here.
 
 ## 4. The 60-bit tier on the GPU
 
-The primes, the lazy schedule and the CPU form are in `ntt-60bit.md`. `mul32` and `adc` are in 2.2.
+Built on 2026-11-27 through wgpu, beside the 30-bit tier's path and on its plumbing (`src/gpu.rs`, `src/gpu64.wgsl`, `src/gpu64_native.wgsl`, `src/gpu64_pairs.wgsl`). It runs on the M1 through Metal. CUDA's form of it (5.3's 60-bit passes) is not built.
 
-### 4.1 Emulating 64-bit arithmetic
+This section replaces the sketch of 2026-11-19/20, which was written before the tier was built on the CPU. 4.9 says what of it was kept.
 
-A value is a `vec2<u32>` holding (lo, hi).
+### 4.1 What runs on the device
 
-```wgsl
-fn add64(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
-    let lo = a.x + b.x;
-    return vec2<u32>(lo, a.y + b.y + u32(lo < a.x));
-}
+- **A product, whole.** `ntt_product` sends a product to the device from the tuning's `device_from`, as for the 30-bit tier.
+  - **Which tier.** The 30-bit tier runs where the pool has sizes and the product is under `device_wide`. The 60-bit tier runs from `device_wide`, and past the pool's reach always.
+  - `device_wide` is `usize::MAX` in every row, so inside the pool's reach the device runs the pool's tier until a caller says otherwise.
+- **The three primes' convolutions and the CRT.** All three run at one size, `ntt_size64`'s, as on the CPU.
+  - The limbs go up once and three limbs a coefficient come down.
+  - Where the host shares the device's memory, the CRT's buffer is mapped where it wrote it.
+- **A decline is not an error.** The CPU then runs the product in the caller's scratch.
+  - The device declines a product only for a fault: no adapter, a shader that does not compile, a validation error, a lost device, a failed map. A product too large for it is held a smaller way (4.5).
+  - A decline partway through out of core has written some outputs and some scratch. The CPU writes every one again, so the caller sees none of it.
 
-fn sub64(a: vec2<u32>, b: vec2<u32>) -> vec3<u32> {
-    let lo = a.x - b.x;
-    let h = a.y - b.y;
-    let bw = u32(a.x < b.x);
-    return vec3<u32>(lo, h - bw, u32(a.y < b.y) | u32(h < bw));
-}
+### 4.2 Words, and the CPU's words
 
-fn mul64(a: vec2<u32>, b: vec2<u32>) -> vec4<u32> {
-    let ll = mul32(a.x, b.x); let lh = mul32(a.x, b.y);
-    let hl = mul32(a.y, b.x); let hh = mul32(a.y, b.y);
-    var s = adc(ll.y, lh.x, 0u); var c = s.y;
-    s = adc(s.x, hl.x, 0u); c += s.y;
-    let t1 = s.x;
-    s = adc(lh.y, hl.y, c); c = s.y;
-    s = adc(s.x, hh.x, 0u); c += s.y;
-    return vec4<u32>(ll.x, t1, s.x, hh.y + c);
-}
-```
+**A word has two forms**, behind the same functions (`add`, `sub`, `under`, `mul_lo`, `mul_hi`, `mul_lo_p`, `mul_hi_p`):
 
-A 64x64 to 128 product is four `mul32` calls, each four native 16x16 multiplies.
-
-### 4.2 Montgomery reduction with the p = 1 mod 2^32 shortcut
-
-Word-serial Montgomery with 32-bit words needs, per word, `m = t0 * (-p^-1 mod 2^32)` and then `t += m * p`.
-
-Because every prime here is 1 mod 2^32:
-
-- p in 32-bit words is (1, ph),
-- `-p^-1 mod 2^32` is -1, so `m = -t0`: a negation, no multiply,
-- `m * p = m + (m * ph) << 32`: one 32x32 product,
-- `t0 + m` is exactly 2^32 (or 0 when t0 is 0), so the low word cancels with a known carry.
-
-```wgsl
-fn redc(t: vec4<u32>, ph: u32) -> vec2<u32> {
-    var q = mul32(0u - t.x, ph);
-    var s = adc(t.y, q.x, u32(t.x != 0u));
-    let u1 = s.x;
-    s = adc(t.z, q.y, s.y);
-    let u2 = s.x;
-    let u3 = t.w + s.y;
-    q = mul32(0u - u1, ph);
-    s = adc(u2, q.x, u32(u1 != 0u));
-    let r0 = s.x;
-    s = adc(u3, q.y, s.y);
-    return vec2<u32>(r0, s.x);
-}
-
-fn mont_mul(a: vec2<u32>, b: vec2<u32>, ph: u32) -> vec2<u32> {
-    return redc(mul64(a, b), ph);
-}
-```
-
-- Two rounds divide by 2^64. The result is below `a*b/2^64 + p`, so below 2p for any a below 2^64 and b below p. That is the same lazy contract as the CPU `mont_mul_lazy` (`ntt-60bit.md` section 4).
-- With p below 2^60 the intermediate after round one is below 2^93 and fits three words, and the final value is below 2^61, so the dropped carries are safe by this argument. Still test it exhaustively at the boundaries. In the emulation of the status line it held, for the three primes, at the boundary values and about a million random pairs a prime.
-
-Cost per modmul:
-
-| | 32x32 products | Native multiplies |
+| Form | File | Where |
 |---|---|---|
-| These primes | 6 | 24 |
-| General 64-bit prime | 8 + 2 low | ~34 |
-| Goldilocks (rejected) | 4 | 16 |
+| The device's own `u64` | `gpu64_native.wgsl` | Where the device has `SHADER_INT64` and `device_native64` is 1 |
+| A pair of `u32`, low first, its products of 16-bit halves | `gpu64_pairs.wgsl` | Everywhere else |
 
-### 4.3 Butterflies on the GPU
+- The kernels and `gpu64.wgsl` are written over those functions alone, so one generator serves both forms.
+- A pair has a `u64`'s bytes, so the buffers are the same either way.
 
-The lazy schedule from `ntt-60bit.md` section 5 carries over unchanged: add with `add64`, subtract as `a + k*p - b`, conditional subtract with `sub64` and a select on the borrow. Each conditional subtract is 6-8 native operations here, so removing them matters more than on the CPU.
+**The device leaves the CPU's words, word for word, on every host.** The 60-bit tier has no policy that differs by target, unlike the 30-bit tier's `Red`. Only `QUOTIENT_STEP` differs, and each module names the host's `settled` (`SETTLED64`). So the tests hold the device to the CPU with `==` natively on the M1, and under Rosetta, where `QUOTIENT_STEP` is off. (5.3's "its lazy words are not held to the CPU's" is CUDA's plan, not this.)
 
-### 4.4 Kernel structure
+- **A product by a root is Shoup's**, `mul_shoup64` step for step: `x·w − hi(x·wq)·p`.
+  - The high half is exact, from four 32 by 32 products.
+  - A product by p uses p = 1 + ph·2^32, which every prime of the tier is. The low word of q·p is `q + (q_lo·ph) << 32`, one product, and the high word of m·p takes two.
+  - So a twiddle product is three 32 by 32 multiplies for the low word, four for the high half, and one for the product by p.
+- **The pointwise product** is `point_on`: y brought under 2p first by `settled`, then Montgomery's reduction without its last subtraction.
+- **The load** is `loaded64`'s conditional subtracts.
+- **The CRT** is `ScaledCrt64::digits` and `assemble`.
 
-The shape of 2.3, with this tier's particulars:
+### 4.3 The network, written down, and the kernels
 
-- Radix 16 lines up with the four-layer correction interval.
-- Twiddles in Montgomery form.
+`steps64` (`transform.rs`, beside `blocks64`) lists the passes the CPU's network makes, a level at a time, with each one's flags. They are:
 
-### 4.5 Memory
+- the outer stages, with their `fold` and `unit`;
+- the whole transform's top forms (`Top8`, `Pass4Unit`, `Pass2Unit`, chosen by `top8_min`);
+- a non-whole core's lone top layer (`Pass2`);
+- each pair of layers (`Pass4`), with its fold from `grows`.
 
-For operands of S bytes each, one residue array (length 2S/8 elements of 8 bytes) is 2*S, and both operands for one prime take 4*S.
+`trip`, `trip9`, `leaf64`, `tile64` and `lanes64` only regroup these, so the list leaves them out. `run_steps64` runs the list a level at a time on the CPU's own butterflies. A test holds that to `transform64` with `==` at every size to 2,000 points and larger ones, which checks the list with no device.
 
-| Mode | Peak VRAM | Largest operand on a 24 GB card |
+The device runs those steps, the CPU's butterflies with the CPU's flags, grouped into kernels. Every kernel is generated in `gpu.rs` and written out with no loop:
+
+- **Trips** (`trip_kernel64`). A trip is consecutive outer stages, outermost first, while their radices multiply to at most `device_trip64`. A thread holds that many points of a block (135 points would be 270 registers).
+  - A block's twists come from the twist table by the block's place in its level (`stage_twists64`). Twisting by its place and not its frequency fails the tests.
+  - Radix 7 is never twisted and is always alone in its trip, as on the CPU.
+- **Tile passes** (`tile_kernel64`). They follow the 30-bit tier's schedule: strided passes over at least `device_columns64` columns, then a contiguous one, over every block of a mixed size at once.
+  - **The cuts fall only between steps** (`schedule64`). Of the schedules with the fewest passes, the last pass keeps the fewest layers: it is the fused product's, bound by its arithmetic (4.11).
+  - **A phase holds whole steps** within `device_layers64` layers, a thread holding 2^`device_layers64` points. A step of more holds 2^3 on fewer threads: the top three layers at two.
+  - A step's butterfly reads its block's roots at `T[base(b) + 2^D + (x >> (k − D))]` (`rel_of`, `base_of`).
+  - The tile is one W array, a word of padding each sixteen.
+- **Register passes** (`core_kernel64`), for cores under a tile and shapes the tile cannot take.
+- **The first forward pass loads the limbs**: a trip, a tile pass or a register pass (`load_slot`). Where the only pass is the fused one, a load pass of its own (`Load`).
+- **The fused product** (`tile_mul_kernel64`): the core's contiguous last pass on y and then on x, `point`, then the same steps backward on x. The forward run's last phase and the backward run's first hold the same points in the same registers. Elsewhere `pointwise` and `square` run alone.
+- **The CRT** (`crt_kernel64`), a thread a coefficient.
+
+Pairing a product's two forward passes (the 30-bit tier's O5) is not built. There it paid because a strided pass reads a twiddle a butterfly. Here a strided tile reads a few dozen roots, the outer stages' roots are constants, and the fused kernel reads the contiguous pass's roots once for both operands and both directions. Pairing would save a dispatch and nothing more.
+
+### 4.4 Tables
+
+- **The layout.** For each prime and odd part the device keeps one buffer (`Table64`): the stages' twists, then each of the odd blocks' core tables, block b's at t0 + b·2^cs.
+- **The source.** Made on the device (`TableSpec64`, `roots_kernel64`, 4.12): the host sends the stages' twists and a root a block and depth, and the device makes each core root as `fill_core64` does, so the roots are the CPU's. Before 4.12 both came from the process's cache (`dyn_ntt_table64`), which the host then kept.
+- **Kept and grown.** A longer core makes the buffer again. A shorter one reads the front of each block's table, through `CS`.
+- **The size** is 16 bytes a point a prime, twice the 30-bit tier's, and `device_memory64` counts it.
+
+### 4.5 Holding a product: four ways
+
+`device_memory64` is the most bytes a 60-bit product may hold on the device, its kept tables among them. `usize::MAX` is what the device has. A product takes the first way that fits it and the device's buffers (`Mode64`):
+
+1. **Whole, its tables kept.** Every array in one buffer, each prime's tables kept for the process. One submission.
+2. **Whole, one prime's tables at a time.** The kept tables are let go, and each prime's are built into one buffer every prime uses in turn. A submission a prime, then the CRT's.
+3. **As rows on the device** (`Rows64`). For an array of more points than `device_chunk64` or than a buffer holds.
+4. **Out of core.** The rows live in the caller's scratch: each prime's x and one y (4n words), or every prime's x and y (6n, which the 60-bit tier asks for on the pool), where the forward batches serve the three primes from one sending of the limbs. Every product's scratch holds 4n: on the pool's plan it is five or six primes' sizes, each at least the product's length, and a 60-bit size is under 9/8 of it.
+
+- **Rows.** An array's rows are the blocks its first d steps leave, d the least that makes a row fit (`split64`), each row in a buffer of its own.
+  - **The column levels**, the first d, run on batches of `device_batch64` columns: a power of two that divides a row, or as many as fit.
+  - Each batch is gathered from every row into one buffer and put back by `copy_buffer_to_buffer`; a forward batch instead loads the limbs in its first pass (`Rows64::chunk`, 4.12).
+  - The ordinary kernels run on it. A batch is the top levels of a transform of shorter rows, and its roots are the same.
+- **The row levels** run on each row alone, as a transform of its own. Each row has its own table, made on the device (its outer block's roots of the row's place: a twist a depth times a table of the row's length), so no index in a kernel passes 2^32 however long the transform.
+  - A convolution's row is one job: both forward transforms, the fused product, the backward transform.
+- **The load and the CRT.** The first forward column pass loads the limbs; every prime's backward column levels and the CRT run in one loop over batches (`Rows64::finish`), whose limbs come down into lo, mid and hi.
+- **Out of core** is the same with transfers for copies. Every row's job and every batch go up and come back.
+  - Two of each are in flight at once (`Job::launch`, `InFlight64::land`), so the host gathers the next while the device works on this one.
+  - Forward, a batch's limbs go up (half the rows of a balanced product), and its points come down; backward, each prime's batch goes up and the limbs come down.
+- **The way down.** Where a way is too large for the device (out of its memory, or past a limit on a buffer or a grid), the buffers it keeps are freed and the product takes the next.
+  - Out of core, the last, is tried again on pieces of half the size: each try's cap is half its largest piece, a row or a batch of every row's columns (`Rows64::piece`), so the split goes a level deeper or the batches narrower.
+  - It stops where halving makes no piece smaller, at about the square root of n points: past that the rows outnumber the cap, and a batch of one column is every row's point. A product of 5,120 points is tried on pieces of 5,120, 2,560, 1,280, 640, 320, 160 and 80 (rows of 64, a batch of one column).
+  - At 2^26 limbs that is pieces of about 2^14 points, some megabytes on the device in all. Only a fault is declined.
+  - Out of memory is reported before the validation errors it causes (a buffer the device could not make is invalid, and what uses it fails validation). Before 2026-11-28 the validation error came first, so a real shortage declined the product instead of taking the next way.
+
+The words in every way are the CPU's, since the steps are the same, only regrouped.
+
+### 4.6 Tests (`tests::device`, `test_device64_*`)
+
+- **The list** (`test_steps64_are_the_network`, with no device): every size to 2,000 points and larger ones of each odd part, `top8_min` at both ends, forward from 16p, 8p and a loaded range, and backward.
+- **The arithmetic and every butterfly**, with each of its flags: 4,096 cases a prime at the ends of the ranges `transform.rs` asserts, in both forms, against `field.rs` and the CPU's butterflies (`probe_butterfly64`).
+- **Transforms against `transform64`**, from 16p, 8p and a loaded range, and backward.
+  - Every size to 2,000 points on every prime.
+  - Larger sizes of every odd part under twelve shapes: each count of registers, one column and 256, workgroups of one and two threads, pairs, a trip a stage and every stage in one, `top8_min` at both ends.
+  - 2^20 and 15·2^16.
+  - The sizes assert that they reach a register pass, a strided and a contiguous tile pass, a phase of more than the registers, and trips of each radix and of several stages.
+- **Convolutions and squares** against `ntt_convolution64` and `ntt_sqr_convolution64`. The sizes assert that they reach the fused product, the pointwise one alone, and every kind of first pass that loads.
+- **Products against schoolbook**, the CPU's 60-bit tier's limbs, and the device's 30-bit tier's. Through `ntt_product` too, by `device_wide`.
+- **Rows and out of core**, at sizes of each kind of first step:
+  - splits inside the stages and inside the core, from two rows to 135;
+  - batches of one column to a row's;
+  - budgets for rows of a quarter, 256 and 16 points.
+- **The way down**, each way failed in turn through `gpu::OOM64`, out of core on every halved piece (`gpu::PIECE64`) for a product, a square and a lopsided product at mixed sizes in 6n and 4n words, and a forced decline. `test_every_products_scratch_holds_the_device_out_of_core` holds the scratch to out of core's need at every length to 4,096 and at each 60-bit size to 2^24. Four faults planted in the halving (the same cap again, the halved rows not used, out of memory taken for a fault, a stop one halving short) each fail both halving tests; a stop that let the piece grow loops for ever, which is why the stop asks for a strictly smaller piece.
+- **The any-tuning test** has the nine fields in its `ends`. It sends a 60-bit device field's products to that tier.
+- **Faults planted on purpose**, each failing a test:
+  - in the list: a fold at 8p for 4p, twists by place, the backward unit on the wrong stage, pairs growing by 2p;
+  - in the arithmetic: the high half without its middle carry, a pair's `under` the wrong way, `pass4_bwd` on u1 for u0, `dft7` on the wrong constant, the quotient step a bit short;
+  - in the kernels: a trip twisting every sub-block as the first, a root one place off, no barrier between phases, a tile read without its padding, a step's legs out of order;
+  - in the convolution: the fused product against the wrong register, no barrier between y's and x's runs, a load a limb off, the wrong operand settled, a load under the wrong bound;
+  - in the CRT: a column's carry dropped, the last digit under 2p;
+  - in the rows: a row's roots its core's first row's, a batch's roots by the wrong core, a batch put back at its row's start, the CRT reading each row from its start, a row twisted as the first, the last batch out of core never landing.
+
+A bug found while building it was the plumbing's, not a kernel's: `Job::push` sized every grid by the 30-bit tier's workgroup. Under a tuning whose two workgroups differ, two workgroups took the same tile and whole tiles came out wrong at random. A grid is sized by its own pipeline's workgroup now.
+
+### 4.7 Measured on the M1 (2026-11-27)
+
+**The fields**, from the tuner's `--only device --threads 1,8` (`.prof-opt/2026-11-27-gpu64/raw/tune_device.txt`), alike on one thread and on eight, over products of 65,536 to 2^20 limbs. They are `BASE`'s.
+
+| Field | Kept | Against the others |
 |---|---|---|
-| All three primes resident | 12 * S | about 2 GB |
-| One prime at a time | 4 * S | about 6 GB |
-| Six-step out-of-core | chosen batch size | limited by host RAM or disk |
+| `device_native64` | 1, the device's 64-bit integers | pairs of 32-bit words 57% slower |
+| `device_layers64` | 2: a thread a two-layer step | 3 is 41% slower, 4 is 25% |
+| `device_group64` | 128 | 256 is 3.9% slower |
+| `device_columns64` | 16, then 8 (4.11) | 8 and 32 within the noise to 2^20 limbs; 8 is 1.12 to 1.16 times as fast from 2^21 |
+| `device_trip64` | 27 | 15 won once and not again |
 
-This tier starts at 32 MB operands, where a residue array is already 64 MB, and the limits of 2.4 are a few hundred MB by default and often 2-4 GB at most. So a transform must be able to span several buffers from the first version.
+The workgroup turns on a core's layers against the tile's. Paired, workgroups of 128 are 6.5% faster at 2^20 limbs and 3.5% at 2^22, and 8.5% slower at 2^21.
 
-### 4.6 Out-of-core: six-step
+**`device_wide` stays at never.** Inside the pool's reach the device's 30-bit tier is the faster at every size the tuner reached: by 29% at 2M limbs, 7% at 3M and 5% at 4M. So the 60-bit tier is the device's past the pool's reach, where the 30-bit tier has no sizes. `device_from` is the 30-bit tier's as before: 49,151 against one thread, 786,431 against eight.
 
-A contiguous chunk cannot be transformed on its own in the early stages, because each butterfly pairs elements half a transform apart. Bailey's six-step restructures the transform so every element crosses the bus twice.
+**Products**, least of samples (`profile_one`: `device_product64`, `device_product`, `wide_product`, and `wide_product_gated` under the eight-thread preset):
 
-Treat the length-L array as an R x C matrix, L = R * C:
+| Limbs an operand | 60-bit, device | 30-bit, device | CPU 60-bit, one thread | CPU 60-bit, eight threads |
+|---:|---:|---:|---:|---:|
+| 65,536 | 2.28 ms | 1.75 ms | 6.98 ms | 1.79 ms |
+| 262,144 | 6.97 ms | 5.14 ms | 30.8 ms | 7.97 ms |
+| 1,048,576 | 29.2 ms | 21.4 ms | 137 ms | 38.1 ms |
+| 2,097,152 | 70.5 ms | 52.6 ms | 287 ms | 83.4 ms |
+| 4,194,304 | 136 ms | 130 ms | 599 ms | 170 ms |
 
-1. Column pass: a length-R transform down every column. The host gathers a batch of columns into a contiguous buffer, uploads, the GPU transforms the batch, the host scatters the results.
-2. Twiddle scaling: multiply element (r, c) by w^(r*c). Fold into either pass on the device.
-3. Row pass: each row is a contiguous length-C transform. Upload batches of rows, transform, download.
+These are the first build's. After the profiling pass (4.11) the device's two tiers take 6.08 and 4.55 ms at 262,144 limbs, 25.8 and 19.5 at 1M, 52.2 and 48.4 at 2M, and 111 and 123 at 4M.
 
-Notes:
+- **Against the CPU's 60-bit tier**, the device takes:
+  - a fifth to a third of one thread's time;
+  - against the eight-thread preset, 0.75 to 0.87 of its time from 262,144 limbs; at 65,536 limbs eight threads are the faster.
+- **Past the pool's reach** (balanced operands from about 9.4M limbs) nothing was timed. Such a product needs some 2.4 GB of the device's memory beside the CPU's reference, which this machine's 8 GB does not hold cleanly. The figures to 4M limbs are the guide.
+- **Against the device's 30-bit tier**, the 60-bit tier takes 1.3 to 1.36 times its time to 2M limbs and 1.05 times at 4M.
 
-- Works for lengths up to roughly M^2 for M elements of VRAM.
-- Put the factors of 3 and 5 in R, so the row pass is pure radix 2.
-- The column gather is strided and cache-hostile on the host. Use a blocked transpose.
-- Double-buffer so the upload of batch k+1 overlaps the compute of batch k.
-- A multiplication is three transforms per prime, each two passes, each an upload and a download. On a discrete GPU the transfer can exceed compute time. On unified memory it is free.
-- The pointwise multiply is elementwise and streams in chunks with no structure.
+### 4.11 The profiling pass (2026-11-27)
 
-### 4.7 Terabyte scale
+`.prof-opt/2026-11-27-gpu64/`: `report.md` the candidates, `impl/log.md` each one measured against the build before it, five pairs a size, `patches/` each change.
 
-- Arithmetic is fine: 2^37 limbs against a limit near 2^51, transform length 2^38 against 2^48.
-- Each residue array is 2 TB, six of them for the two operands across three primes. The host side is disk-backed, and the six-step passes become sequential disk streams feeding the GPU.
-- The same design also works CPU-only at that scale.
+**Where the time went**, at 2^21 limbs (67.6 ms): the strided tile passes were 66% of the dispatches, every one taking about 1.07 ms at 62 GB/s whatever its layers (with their butterflies taken out, the same time). The fused product pass was 28% and the only one bound by its arithmetic (4.67 ms of its 5.35 without its memory traffic). The CRT was 6%, bound by memory; the host's part 7.5 ms.
+
+| | Change | Measured | Kept |
+|---|---|---|---|
+| O1 | `device_columns64` 8 in `BASE`: six layers a strided pass where four | 1.12-1.16x from 2^21 limbs and at three of four mixed sizes, level at 2^20 | yes |
+| O2 | the fused pass keeps the fewest layers of the schedules with the fewest passes | 1.04-1.05x at 2^20, 2^21 and 45·2^16, 1.02x at 2^22, level elsewhere | yes |
+| O3 | the strided passes on a workgroup of their own (`device_strided64`) | 1.04x at 2^20 limbs, 2-10% slower at 2^22 on every value | no |
+| O4 | the CRT in pieces, each read out while the next runs (`device_pieces64`) | 1.005-1.016x, within the noise | no |
+| O5 | the operands written into mapped buffers on shared memory | 1.06-1.09x, the 30-bit tier 1.09-1.24x | yes |
+
+From the start to the end, paired: the 60-bit tier 1.09 to 1.31 times as fast (68.1 to 52.2 ms at 2^21 limbs, 138 to 111 at 2^22), 1.18 on the geometric mean of nine sizes; the 30-bit tier 1.06 to 1.14.
+
+- **Why O3 lost:** a strided pass of eight layers on a tile of 2,048 points took 1.67 ms at 40 GB/s, no longer waiting on memory alone, and the fused pass took two layers back.
+- **Why O4 lost:** on shared memory the copy of the limbs out (192 MB in 3.3 ms) and the CRT (201 MB in 3.4) each fill the bus alone. On a card with its own memory they would be on two buses; not measured.
+- **Why O5 won more than estimated:** wgpu's queued write copied the operands into a staging buffer it made fresh, at about 9 GB/s, before the device copied them again.
+- **What moved:** at 4M limbs the device's 60-bit tier is now the faster of its two (111 ms against 123), so `device_wide` (never) wants settling again; at 2M the 30-bit tier still is (48.4 against 52.2).
+
+### 4.12 The I/O pass (2026-11-27): out of core, and past the host's memory
+
+`.prof-opt/2026-11-27-io/`: `report.md` the candidates, counted in bytes (S, one prime's array: 16
+bytes a limb of each operand), `impl/log.md` each one measured, `patches/` each change.
+
+**What crossed the link, out of core, at 2^21 limbs:** 39S where a product held whole moves 4S. 6S
+were row tables cut on the host from the CPU's full table (which every way of holding a product
+also kept on the host, 96 bytes a limb), 6S points the host loaded that the device could load from
+the limbs, and 6S the primes' results brought down and sent back up for the CRT.
+
+| | Change | Counted | Measured at 2^21 limbs | Kept |
+|---|---|---|---|---|
+| G2 | every table made on the device from a root a block and depth (`TableSpec64`) | link 39S to 33S; rows' uploads 12S to 6S; host -96 bytes a limb | out of core 1.15x, rows 1.42x, whole level; peak memory 1,524 to 1,130 MB out of core, 1,073 to 671 whole | yes |
+| G1, G3 | forward batches load the limbs; every prime's backward columns and the CRT in one loop | link 33S to 24S; host copies 24S to 12S | out of core 1.69x, rows 1.36x | yes |
+| G3' | every prime's forward batches from one sending of the limbs, where the scratch holds every x and y (6n) | link 24S to 22S | out of core 1.09x | yes |
+| D1 | `examples/out_of_ram.rs`: the caller's slices mapped from files | | 2^26 limbs, 10 GiB on an 8 GB machine, 44 to 51 s, 22 GiB of disk traffic, right | the example |
+| G6 | rows read without gather copies | 9S of device copies | at most 1.07x (copies skipped and timed) | not built |
+
+From the start of the pass to its end at 2^21 limbs, paired: out of core 323 ms to 165 (1.96x;
+154 in 6n words of scratch, which since `turn64` a one-thread caller does not pass; 148 in 4n after
+the simplify pass of 2026-11-28, `.prof-opt/2026-11-28-simplify/`), rows 249 to
+124 (2.05x), a product held whole 52 ms level, and every other figure timed within 1%. Past memory, from files, the tree before the pass took 7.4 to 8.3
+s at 2^24 limbs (5.2 GB of its own memory) where it takes 1.7 to 1.8 (1.95 GB), 46 s at 2^25 (25
+GiB of disk traffic, swap grown to 10 GB) where it takes 13.4 (7.5 GiB), and could not run 2^26
+limbs, whose tables alone were 6 GiB.
+
+**The words are the CPU's still.** A table's root is the layer's first times the step of each bit
+of its index, each product brought under p, as `fill_core64` makes it, and its second word comes
+from floor(2^123 / p) as `shoup_of64`'s does; a batch's load is the whole transform's slot for slot.
+`test_device64_tables_are_the_cpus` reads every kind of table back against the CPU's.
+
+**Left:** a carrying CRT, which would bring 3S of limbs down as S and is an API change (the caller
+carries today); a discrete card, where these bytes would be time.
+
+### 4.8 What it took from the 30-bit tier
+
+Each of the 30-bit tier's first mistakes (3.10 and 3.11) was built in from the start here:
+
+- no loop in any kernel;
+- the core in tiles of workgroup memory;
+- the device's 64-bit integers by default;
+- the limbs out mapped where they are written;
+- the load in the first pass;
+- the pointwise product fused with the passes on either side;
+- the outer stages in trips.
+
+What did not carry over:
+
+- **The trip's register budget.** 135 points of u64 would be 270 registers, so a trip is the stages that fit `device_trip64`.
+- **Pairing the forward passes**, which has nothing to share here (4.3).
+- **A phase holds whole steps**, which is the price of `==`.
+
+### 4.9 The sketch it replaces
+
+| The sketch of 2026-11-19/20 | As built |
+|---|---|
+| Roots in Montgomery form, `redc` with the p = 1 mod 2^32 shortcut: six 32-bit products, a root one word (what sections 3, 5 and 7 call "4.2's product") | Shoup's, as the CPU's (eight products a twiddle product, with the same shortcut for the product by p), so that the device leaves the CPU's words and reads its tables as they are. Montgomery's would halve the tables and save two products; it is not built, and would give up `==`. |
+| `vec2<u32>` words, emulated, as the form to write first | Both forms; the device's 64-bit integers by default |
+| Radix 16, a correction every four layers | The CPU's two-layer steps and its folds, grouped into tiles |
+| A transform across several buffers from the first version | Rows (4.5), where an array passes a buffer |
+| The six-step out of core | Rows in host memory: a batch of columns is the six-step's column pass, and the twiddle scaling is in each row's table, a block's own roots |
+
+### 4.10 Left
+
+- **A discrete card.** Every figure is the M1's, whose memory the host shares, so rows and out of core were tested and not timed against a bus.
+- **The pairs form's cost.** It ran on the M1 for correctness and was not timed.
+- **The kept tables.** The tables are the largest thing the device keeps: 48n bytes for three primes. Since 4.12 the host keeps none of them; a smaller table on the device (the leaves making their roots, as the CPU's `leaf_roots64` does) or Montgomery's one-word roots would answer the device's share.
 
 ## 5. CUDA
 
@@ -615,7 +741,7 @@ Status (2026-11-25): a plan, as the rest is, and nothing of it has run on an NVI
 wgpu reaches an NVIDIA card through Vulkan, so CUDA is not what makes one usable. What it adds:
 
 - **The device's own integers.** u32 and u64 with the high half of a product (`__umulhi`, `__umul64hi`), and no feature to ask an adapter for. The 30-bit tier's products are the right-hand column of 3.2's table, and the 60-bit tier can run the CPU's arithmetic on the CPU's tables (5.2).
-- **No limit on a buffer.** An allocation is as large as the card's free memory, and a kernel's arguments are plain pointers, as many as it needs. 2.4's limits do not apply, nor 3.5's bindings, nor the transform across several buffers that 4.5 needs from its first version.
+- **No limit on a buffer.** An allocation is as large as the card's free memory, and a kernel's arguments are plain pointers, as many as it needs. 2.4's limits do not apply, nor 3.5's bindings, nor the rows across buffers that the wgpu form of the 60-bit tier has (4.5).
 - **The transfers in the host's hands.** Page-locked buffers, and copies queued on a stream beside the launches. On a discrete card the transfers are of the same order as the compute (5.4).
 - **It is where the large cards are.** A rented server is an NVIDIA card on NVIDIA's driver, often headless in a container, where Vulkan may not be set up.
 
@@ -776,9 +902,9 @@ The 30-bit tier is 3.6's table as it stands: 1 GiB at the most, on any card. The
 | All three primes resident | 32 * S |
 | One prime at a time, the earlier primes' results kept | 14 * S |
 
-- 4.5's figures (12 * S and 4 * S) count the residue arrays alone, and were written when a root was one word.
+- The sketch's figures of 2026-11-19 (12 * S and 4 * S, all primes resident and one at a time) counted the residue arrays alone, and were written when a root was one word.
 - The largest operand is then about 0.5 GB with every prime resident and 1.1 GB a prime at a time on a 16 GB card, 0.75 and 1.7 GB on 24 GB, 2.5 and 5.7 GB on 80 GB.
-- Where the tier begins (operands of 32 to 64 MB) everything is resident on any card. So the build order's transforms across several buffers are wgpu's alone, and CUDA goes from a prime at a time to the six-step (4.6).
+- Where the tier begins (operands of 32 to 64 MB) everything is resident on any card. So the build order's transforms across several buffers are wgpu's alone, and CUDA goes from a prime at a time to the six-step (4.5's rows out of core).
 - Tables of one word (5.2's Montgomery roots) make those 26 * S and 12 * S. The smaller table of `ntt-60bit.md` 11.4 (a leaf's root times a small table's entry) takes the tables out of the count nearly whole: 20 * S and 10 * S. On the CPU it was a memory measure and not a speed one; here memory is what bounds the operand.
 
 **The bus.** At the top of the 30-bit tier a product uploads 64 MiB of limbs and downloads 192 MiB, three limbs a coefficient.
@@ -869,8 +995,8 @@ The 30-bit kernel:
 
 The 60-bit kernel:
 
-8. Test `redc` and `mul64` in WGSL against the CPU Montgomery, including boundary values. The emulation passed (4.2); a shader has not run.
-9. Prototype six-step with a blocked transpose and measure transfer against compute.
+8. Test `redc` and `mul64` in WGSL against the CPU Montgomery, including boundary values. **Not built**: the tier as built takes Shoup's product for its roots, as the CPU's does (4.2), and its 64-bit words, both forms, are held to the CPU's word for word on 4,096 cases a prime (4.6). Montgomery's one-word roots stay a candidate for the tables' memory (4.10).
+9. Prototype six-step with a blocked transpose and measure transfer against compute. **Built as rows** (4.5): a batch of columns is the column pass, and a row's own table holds the twiddle scaling. Out of core it runs on the M1 with two batches in flight; its transfers against its compute want a discrete card.
 
 The CUDA backend:
 
@@ -879,7 +1005,7 @@ The CUDA backend:
 12. The second form of a pass, a tile in a thread block's shared memory, against four layers in registers; and the threads a block (5.3).
 13. Twiddles made on the way and not read. The paper of 5.3 cut its memory traffic by a quarter that way and its time by 9%. Here it also changes a transform's lazy words, so it comes after the forms that are held to the CPU's with `==`.
 14. The transfers: the crate's page-locked staging against the driver's (5.4), and whether the sums and carries of 5.5 are worth a second contract (with item 2).
-15. `device_from`, and whether the device wants a tier boundary of its own (5.6).
+15. `device_from`, and whether the device wants a tier boundary of its own (5.6). **It has one, `device_wide`** (4.1), and on the M1 it is never: inside the pool's reach the device's 30-bit tier is the faster at every size measured (4.7).
 16. Several cards. A server often has more than one, and the 60-bit tier's three primes share nothing. Not planned.
 
 ## 8. Build order
@@ -895,6 +1021,8 @@ The 30-bit kernel first, then the 60-bit one on the same plumbing. Steps 1 to 5 
 7. 60-bit: fused high-radix passes, radix-3/5 outer stages, on-device pointwise and Garner.
 8. 60-bit: one prime at a time, multi-buffer transforms.
 9. 60-bit: six-step out-of-core.
+
+Steps 6 to 9 were built on 2026-11-27 (section 4), on the 30-bit tier's lessons from the start: Shoup's roots where step 6 says `redc`, the CPU's two-layer steps in tiles where step 7 says high-radix passes, rows across buffers for step 8's multi-buffer transforms, and the same rows in host memory for step 9.
 
 CUDA, beside these. Each step says where it is checked, since only a rented machine has a device (5.7). The first run comes early and small: an hour on the cheapest card settles what everything after it is built on.
 

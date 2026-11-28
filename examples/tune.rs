@@ -767,9 +767,10 @@ impl Tuner {
         }
     }
 
-    // The GPU (built with the `wgpu` feature): the layers of the core a pass and the threads a
-    // workgroup, on products sent there, then the product from which the device is the faster
-    // beside this pool. No preset sends a product to the device (the caller opts in), so the
+    // The GPU (built with the `wgpu` feature): each tier's shape on products sent there (the layers
+    // of the core a thread holds, the threads a workgroup, the columns a strided pass takes, the
+    // device's own 64-bit integers, and the 60-bit tier's trips), where the device changes tier, and
+    // the product from which the device is the faster beside this pool. No preset sends a product to the device (the caller opts in), so the
     // crossover is printed for a caller to pass and the row keeps the field shut.
     #[cfg(feature = "wgpu")]
     fn device(&self, t: &mut Tuning) {
@@ -786,6 +787,27 @@ impl Tuner {
         self.sweep(&mut on, "device_group", &[64, 128, 256], large(), false);
         self.sweep(&mut on, "device_columns", &[16, 32, 64], large(), false);
         *t = t.with_device_layers(on.device_layers()).with_device_group(on.device_group()).with_device_columns(on.device_columns()).with_device_int64(on.device_int64());
+        // The 60-bit tier's own shape, on products every one of which it takes and of the sizes it
+        // is the device's for (millions of limbs: a field that sets how many trips a transform
+        // takes reads level at 2^20 limbs and 1.13x at 2^21), the trips on sizes with odd parts;
+        // then the product from which it is the faster of the device's two tiers.
+        let large64 = || [1usize << 18, 1 << 20, 1 << 21, 1 << 22].into_iter().map(|l| Figure::product(l, max)).collect::<Vec<_>>();
+        let mut wide = t.with_device_from(0).with_device_wide(0);
+        self.sweep(&mut wide, "device_native64", &[0, 1], large64(), false);
+        self.sweep(&mut wide, "device_layers64", &[2, 3, 4], large64(), false);
+        self.sweep(&mut wide, "device_group64", &[64, 128, 256, 512], large64(), false);
+        self.sweep(&mut wide, "device_columns64", &[8, 16, 32], large64(), false);
+        let odd = [3usize << 16, 45 << 13, 135 << 11].into_iter().map(|l| Figure::product(l, max)).collect();
+        self.sweep(&mut wide, "device_trip64", &[9, 15, 27, 45], odd, false);
+        *t = t
+            .with_device_native64(wide.device_native64())
+            .with_device_layers64(wide.device_layers64())
+            .with_device_group64(wide.device_group64())
+            .with_device_columns64(wide.device_columns64())
+            .with_device_trip64(wide.device_trip64());
+        let mut tiers = t.with_device_from(0);
+        self.products_threshold(&mut tiers, "device_wide", 12);
+        *t = t.with_device_wide(tiers.device_wide());
         let mut crossing = *t;
         // Its buffers and tables are memory beside the host's, so by five percent, as `wide`.
         self.products_threshold(&mut crossing, "device_from", 12);

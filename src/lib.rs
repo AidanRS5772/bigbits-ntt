@@ -4,8 +4,8 @@
 //! product.
 //!
 //! The caller passes every buffer and a [`Tuning`]; the twiddle tables are cached for the process.
-//! Built with the `wgpu` feature, a product on the first can run on a GPU where the caller's
-//! tuning asks ([`Tuning::device_from`]).
+//! Built with the `wgpu` feature, a product on either can run on a GPU where the caller's tuning
+//! asks ([`Tuning::device_from`]).
 
 // The primes' constants are worked out at compile time.
 #![allow(long_running_const_eval)]
@@ -252,10 +252,19 @@ tuning! {
     /// The least block of the 60-bit core whose two-layer pass and its quarters' passes share one
     /// trip where the core splits. `usize::MAX`: never. At least 16.
     trip, with_trip: usize = |v| within(v, 16, usize::MAX);
+    /// The layers such a trip takes: the block's pass and the passes under it, as many as this (and
+    /// the block has), a tile of each of its 2^this legs at a time. 4 (its pass and its quarters')
+    /// or 6. The same words at either.
+    trip_layers, with_trip_layers: u32 = |v| (within(v as usize, 4, 6) & !1) as u32;
     /// The least block of the 60-bit tier whose radix-3 stage and its thirds' share one trip over
     /// it, a tile at a time (a radix-9 trip: the same steps as a trip each). `usize::MAX`: never.
     /// At least 9.
     trip9, with_trip9: usize = |v| within(v, 9, usize::MAX);
+    /// Points a prime from which a 60-bit product's three primes run in turn on the pool, each
+    /// convolution splitting on its own, sharing one buffer for the second operand's points: there
+    /// `ntt_product_scratch_len` asks 4 words a point, not 6. Off the pool they always run in turn.
+    /// `usize::MAX`: side by side on the pool at every size.
+    turn64, with_turn64: usize = |v| v;
     /// How a load or a pointwise product is cut for the pool.
     cut_light, with_cut_light: Cut = |v| cut(v);
     /// How a radix stage's butterflies are cut for the pool.
@@ -288,6 +297,11 @@ tuning! {
     /// The 60-bit tier's leaf, in points: the largest block done a pass at a time. A power of four,
     /// at least 4.
     leaf64, with_leaf64: usize = |v| 1 << ((usize::BITS - 1 - within(v, 4, usize::MAX).leading_zeros()) & !1);
+    /// Points of a 60-bit product's core from which its leaves make their own roots, of a leaf's
+    /// table and a root a layer, and its tables hold only what the passes above them read (a 64th of
+    /// a leaf from the top): of the tables' 16 bytes a point a prime, and their reads, nearly
+    /// nothing, for the arithmetic of the leaves' roots. The same words. `usize::MAX`: never.
+    leaf_roots64, with_leaf_roots64: usize = |v| v;
     /// The points of each leg in a tile where the 60-bit tier makes several passes in one trip. At
     /// least 1.
     tile64, with_tile64: usize = |v| within(v, 1, usize::MAX);
@@ -297,10 +311,11 @@ tuning! {
     /// The most 64-bit lanes the 60-bit kernels take of those the machine has (`ntt_lanes64`). At
     /// least 1.
     lanes64, with_lanes64: usize = |v| within(v, 1, usize::MAX);
-    /// Coefficients from which `ntt_product` runs on a GPU (built with the `wgpu` feature) where the
-    /// 30-bit tier has sizes, whichever tier it would take on the CPU. `usize::MAX`: never, as in
-    /// every preset. Without the feature, with no device, or where the device declines a product
-    /// (its limits, its memory, an error), the product runs on the CPU.
+    /// Coefficients from which `ntt_product` runs on a GPU (built with the `wgpu` feature),
+    /// whichever tier it would take on the CPU: there on the 30-bit tier where that has sizes and
+    /// the product is under [`device_wide`](Self::device_wide), and on the 60-bit tier otherwise.
+    /// `usize::MAX`: never, as in every preset. Without the feature, with no device, or where the
+    /// device declines a product (its limits, its memory, an error), the product runs on the CPU.
     device_from, with_device_from: usize = |v| v;
     /// The layers of the core a GPU thread holds in registers at once, in a pass of its own or
     /// between two exchanges of a tile in workgroup memory: 1 to 4.
@@ -317,6 +332,37 @@ tuning! {
     /// Whether the GPU's kernels make a product's high half of one 64-bit product, where the device
     /// has 64-bit integers, rather than of four 16-bit ones: 0 or 1. The words are the same.
     device_int64, with_device_int64: u32 = |v| within(v as usize, 0, 1) as u32;
+    /// Coefficients from which a product on a GPU runs on the 60-bit tier where the 30-bit tier also
+    /// has sizes for it. `usize::MAX`: only past the 30-bit tier's reach, where the device always
+    /// runs the 60-bit tier.
+    device_wide, with_device_wide: usize = |v| v;
+    /// The layers of the 60-bit core a GPU thread holds in registers between two exchanges of a
+    /// tile: 2 to 4. A thread holds 2^`device_layers64` points, and runs whole two-layer passes on
+    /// them.
+    device_layers64, with_device_layers64: u32 = |v| within(v as usize, 2, 4) as u32;
+    /// The threads a workgroup on the GPU in the 60-bit tier: a power of two from 1 to 1,024, and no
+    /// more than the device takes.
+    device_group64, with_device_group64: u32 = |v| 1 << (usize::BITS - 1 - within(v as usize, 1, 1024).leading_zeros());
+    /// The least columns of a tile a 60-bit core pass on the GPU strides over: a power of two from 1
+    /// to 256.
+    device_columns64, with_device_columns64: u32 = |v| 1 << (usize::BITS - 1 - within(v as usize, 1, 256).leading_zeros());
+    /// Whether the 60-bit tier's GPU kernels hold a word as one of the device's 64-bit integers,
+    /// where it has them, rather than as two 32-bit ones: 0 or 1. The words are the same.
+    device_native64, with_device_native64: u32 = |v| within(v as usize, 0, 1) as u32;
+    /// The most points a GPU thread holds in one trip over a 60-bit transform's outer stages: they
+    /// run in trips of as many whole stages as that holds, outermost first. 7 to 135.
+    device_trip64, with_device_trip64: usize = |v| within(v, 7, 135);
+    /// The most points of a 60-bit array the GPU holds in one buffer: past it, or past what the
+    /// device's buffers hold, an array is held as rows, the blocks its first levels leave. At least
+    /// 16.
+    device_chunk64, with_device_chunk64: usize = |v| within(v, 16, usize::MAX);
+    /// The columns of every row that a GPU pass over rows takes at once, where an array is held as
+    /// rows or a product runs out of core. At least 1.
+    device_batch64, with_device_batch64: usize = |v| within(v, 1, usize::MAX);
+    /// The most bytes a 60-bit product holds on the GPU, the tables kept for the process among them.
+    /// Past it a product holds one prime's tables at a time, and past that it runs out of core,
+    /// through the scratch. `usize::MAX`: what the device has.
+    device_memory64, with_device_memory64: usize = |v| v;
 }
 
 impl Tuning {
@@ -363,7 +409,9 @@ impl Tuning {
         split_from: usize::MAX,
         wide: usize::MAX,
         trip: usize::MAX,
+        trip_layers: 4,
         trip9: usize::MAX,
+        turn64: usize::MAX,
         cut_light: Cut { least: 1, count: 1 },
         cut_stage: Cut { least: 1, count: 1 },
         cut_core: Cut { least: 1, count: 1 },
@@ -378,6 +426,7 @@ impl Tuning {
         tile_ask_from: usize::MAX,
         line: 8,
         leaf64: 4,
+        leaf_roots64: usize::MAX,
         tile64: 1,
         top8_min: 8,
         lanes64: 1,
@@ -386,6 +435,15 @@ impl Tuning {
         device_group: 1,
         device_columns: 1,
         device_int64: 0,
+        device_wide: usize::MAX,
+        device_layers64: 2,
+        device_group64: 1,
+        device_columns64: 1,
+        device_native64: 0,
+        device_trip64: 7,
+        device_chunk64: usize::MAX,
+        device_batch64: 1,
+        device_memory64: usize::MAX,
         on_pool: false,
     };
 }

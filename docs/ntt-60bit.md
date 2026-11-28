@@ -246,7 +246,7 @@ The gain grows with size because the 63-bit code's shuffles and strided table ar
 - **The boundary between the tiers** is the tuning's `wide` since 11.8: the coefficients from which `ntt_product` takes this tier inside the pool's reach, a row a thread count in the presets.
 - Timing on x86-64, of everything: the scalar kernels, and the vector ones of 11.5, none of which has been timed there. AVX-512 has not been run at all.
 - A smaller table. A root is two words since 11.5, so a prime's tables are 2n words, as large as its share of the scratch. An entry is its leaf's root times a small table's entry, which would cut that to about n/150 for one more multiply a block.
-- The GPU kernel (`ntt-gpu.md`). Its plan assumes Montgomery-form twiddles and was written before 11.5; it needs reading again against the roots as they are now.
+- The GPU kernel (`ntt-gpu.md`). Its plan assumed Montgomery-form twiddles and was written before 11.5. **Built on 2026-11-27 against the roots as they are now** (`ntt-gpu.md` section 4): the device runs `transform.rs`'s steps, listed level by level (`steps64`), on Shoup's roots and the same lazy schedule, and leaves this tier's words exactly on every host.
 
 ### 11.5 The profiling pass (2026-11-24)
 
@@ -430,7 +430,7 @@ The primes of section 3 were changed again, to the user's 51975 · {57, 59, 61} 
 
 With radix 11 gone (11.10), the user gave primes made of the kept odd parts alone: 4725 · {63, 73, 89} · 2^41 + 1, 4725 = 3^3 · 5^2 · 7 being the least common multiple of 3, 5, 7, 9, 15, 21, 25, 45 and 135. They have three more twos than the primes before (the longest size is 135 · 2^41) and the terms a coefficient may sum fall to about 2^50.26, which the test's 2^50 still holds. Against the primes before, odd parts unchanged, one thread, paired: the CRT 1.001, convolutions 0.997 to 1.001, products 0.999 to 1.000. Nothing moved. The user then asked for a fused radix-3 stage, a radix-9 stage, to cheapen the parts that run two radix-3 stages in turn (9, 45, 135), and for 27 to be tested with it. Figures in `.prof-opt/2026-11-26-radix9/results.md`.
 
-**The radix-9 trip.** Where a block's radix is 3 and its thirds' too, the two stages run as one trip over the block, a tile of its ninths at a time, as `double64` runs the core's two passes: the block's stage on ninths (j, 3 + j, 6 + j), then each third's on (3j, 3j + 1, 3j + 2), backward the other way about. The steps and the words are the two passes' (a test holds them equal word for word), so nothing else about a size changes. A Winograd 9-point butterfly would save no products: untwisted it is about ten, which the trip is too (the multiply by one of the first third is what brings its legs under 2p, and costs what the fold it stands for would), and twisted eighteen either way. So what the trip can save is a trip over the buffer, which is what a pass on the pool waits for (11.7), and nothing on one thread.
+**The radix-9 trip.** Where a block's radix is 3 and its thirds' too, the two stages run as one trip over the block, a tile of its ninths at a time, as `multi64` runs the core's passes: the block's stage on ninths (j, 3 + j, 6 + j), then each third's on (3j, 3j + 1, 3j + 2), backward the other way about. The steps and the words are the two passes' (a test holds them equal word for word), so nothing else about a size changes. A Winograd 9-point butterfly would save no products: untwisted it is about ten, which the trip is too (the multiply by one of the first third is what brings its legs under 2p, and costs what the fold it stands for would), and twisted eighteen either way. So what the trip can save is a trip over the buffer, which is what a pass on the pool waits for (11.7), and nothing on one thread.
 
 - As first written its radix-3 butterflies read their `unit` and `fold` flags from fields. A pass's single loop is split on them by the compiler; the trip's six loops in one closure were not, so every loop tested them a point (36 instructions where a pass's loop is 30) and the trip took 13 to 35% longer than two passes on one thread. With the flags as types (`Stage3FwdAs<FOLD, UNIT>`, dispatched once a trip) it is level: 0.943 against 0.934 ns a point for the whole transform's two stages forward in the cache, 1.128 against 1.129 backward over 64 MB.
 - On eight threads over 64 MB it is 0.30 to 0.37 ns a point where the two passes take 0.51 to 0.55: 1.47 to 1.71 times as fast.
@@ -444,3 +444,26 @@ With radix 11 gone (11.10), the user gave primes made of the kept odd parts alon
 **A profiling pass over the day's changes** (`.prof-opt/2026-11-26-uncommitted/`, the report and `final.md` there). Against HEAD the sizes HEAD has read level on one thread but 9 2^17, 0.8% slower for the trip, and level on eight threads (a first reading of 2 to 3% did not survive nine pairs and a bisect over the day's snapshots). A one-thread product's samples put the composites' outer stages at a fifth to a third of it (135 2^14: radix 3 21.9%, radix 5 8.6%), every one bound by its instructions. Two changes were kept, each measured against the build before it: radix 3 and radix 5 backward take their legs under 4p as they come (`WIDE`, as radix 7's does since 11.9), so only what adds to leg 0 is brought into range. A twisted radix-3 stage backward 0.740 to 0.647 ns a point and radix 5's 1.017 to 0.926, its untwisted one 0.769 to 0.683; radix 3's untwisted last step kept its folds, which as fewer instructions read 9 to 16% slower. A caller's backward transform is 1.011 to 1.031x faster at every size with a 3 or a 5, a product 1.003 to 1.012x on one thread, level on eight.
 
 **Left.** Neither the trip nor 27 has been timed on x86-64. The `wide` boundaries of the M1's rows were settled before any of 11.10 and 11.11. A trip of a block's radix-5 stage and its thirds' (45, 135) or of a radix-7 or radix-5 stage and a power of two's top pass is the same idea one level over and is not built.
+
+### 11.12 Memory traffic past the cache (2026-11-27)
+
+The I/O pass (`.prof-opt/2026-11-27-io/`) counted what a product moves through DRAM: at 2^30 limbs
+about 126S, S one prime's array, for (18T + 36)S with T trips a transform. Of its CPU candidates:
+
+- **Trips of six layers** (`multi64`, `trip_layers`): a block's pass and the four passes under it,
+  64 legs a tile at a time, the same words. 1.024 to 1.028x over four at 2^23 limbs on eight
+  threads, level at 2^21; eight layers lost 4 to 6% and ten overflowed a pool thread's stack. The
+  run of a leg in a tile decides it: under 256 points a leg every depth lost.
+- **The convolution fused below the cache** (each block's x and y forward, their product and x's
+  backward while it is cached): the same words, and within 2% either way here. Reverted.
+- **The primes in turn sharing one second buffer** (`turn64`): 4n words of scratch off the pool,
+  at no cost there; on the pool 1.4 to 3.2% slower, so never there.
+- **The leaves' own roots** (`leaf_roots64`, `ShortNTTTwidles64`): the tables to a 64th of a leaf
+  from the top, each leaf's roots made in its thread's buffer, the same words. 12 to 18% slower
+  (a root a point of a leaf at about 16 instructions, where a leaf does about 5 a point a layer),
+  and a product of 2^24 limbs on one thread holds 2.18 GB where it held 3.77 (4.30 before the
+  pass). With it the tier runs from files past memory: 2^26 limbs in 93 s, 111 MB of its own.
+
+On the M1 a byte saved comes back as about a quarter of its share in time on eight threads, and
+less on one, so the byte counts are what to carry to a machine with less bandwidth a core.
+

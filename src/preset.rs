@@ -49,6 +49,24 @@ mod m1 {
         .with_device_group(256)
         .with_device_columns(32)
         .with_device_int64(1)
+        // The 60-bit tier on the GPU, by the tuner on one thread and on eight alike (2026-11-27,
+        // `.prof-opt/2026-11-27-gpu64/raw/tune_device.txt`, products of 65,536 to 2^20 limbs): a
+        // thread a two-layer pass (three 41% slower, four 25%), workgroups of 128 (256 3.9%
+        // slower), trips to 27 points (15 won once and not again), the device's 64-bit integers
+        // (pairs 57% slower). Strided tiles of 8 columns, from paired products past the tuner's
+        // sizes then: a strided pass takes six layers where 16 columns let it take four, so 2^21
+        // limbs an operand take 27 trips over the buffer where they took 36 (1.13x faster), and
+        // 2^20 limbs read level.
+        // `device_wide` is never: inside the pool's reach the device's 30-bit tier is the faster
+        // at every size to 4M limbs (by 29% at 2M, 5% at 4M), so the 60-bit tier is the device's
+        // past it. Batches are as many columns as fit (`device_batch64`), not measured: rows and
+        // out of core only ever run here when a tuning forces them.
+        .with_device_layers64(2)
+        .with_device_group64(128)
+        .with_device_columns64(8)
+        .with_device_native64(1)
+        .with_device_trip64(27)
+        .with_device_batch64(usize::MAX)
         .with_cut_light(Cut { least: 1 << 15, count: 8 })
         .with_cut_stage(Cut { least: 1 << 12, count: 4 })
         .with_cut_core(Cut { least: 1 << 12, count: 1 })

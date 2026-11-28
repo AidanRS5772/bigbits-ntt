@@ -6,11 +6,11 @@
 //! for w a primitive 2h-th root. Every root is a power of one generator, and backward is forward's
 //! transpose on the same tables: there is no inverse table.
 use super::field::{
-    by_arch, factor, mod_mul32, mul_shoup, mul_shoup64, ntt_pool, ntt_primes64, root64, rounded_from,
+    by_arch, factor, mod_mul32, mod_mul64, mul_shoup, mul_shoup64, ntt_pool, ntt_primes64, root64, rounded_from,
     shoup_of64, shoup_pre, shoup_under, size_parts, size_parts64, Lanes, Montgomery, NTTPrime32,
     NTTPrime64, Red, Reduce, NTT_ODD_PARTS,
 };
-use super::transform::{frequency, ntt_radix};
+use super::transform::{frequency, ntt_radix, under};
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::sync::{Arc, RwLock};
@@ -411,11 +411,43 @@ pub trait Tables64<Q: NTTPrime64>: Send + Sync {
     // The core's roots under outer block `block`: at `[m + i]`, the root that splits block i of the
     // layer with m blocks, with its second word.
     fn core(&self, block: usize) -> &[[u64; 2]];
+    // Where the core's table stops above its leaves, what they make their roots of.
+    fn leaves(&self, _block: usize) -> Option<&LeafRoots64> {
+        None
+    }
+}
+
+// What a core's leaves make their roots of where its table stops above them (`ShortNTTTwidles64`):
+// the first root of each layer of the core's kind (`spine`, its root 2^d), the step of each bit of
+// a root's index (`steps`, `fill_core64`'s), and a leaf's table of the untwisted kind (`unit`).
+pub struct LeafRoots64 {
+    spine: Vec<[u64; 2]>,
+    steps: Vec<[u64; 2]>,
+    unit: Arc<Vec<[u64; 2]>>,
+}
+
+impl LeafRoots64 {
+    // Block i of the layer with m blocks' roots, a block of `out.len()` points, as its own table: at
+    // [2^d + j] root (m + i) 2^d + j of its core's (for d under the block's layers and j under 2^d).
+    // That root is the layer's first, (m + i) 2^d, times the unit table's 2^d + j, and the first is
+    // the spine's at that depth times the step of each bit of i moved up d: each product brought
+    // under p, so the residues, and the second words, are the table's.
+    pub(crate) fn leaf<Q: NTTPrime64>(&self, m: usize, i: usize, out: &mut [[u64; 2]]) {
+        let (layers, dm) = (out.len().trailing_zeros() as usize, m.trailing_zeros() as usize);
+        debug_assert!(out.len().is_power_of_two() && self.unit.len() >= out.len() && self.spine.len() > dm + layers.saturating_sub(1));
+        for d in 0..layers {
+            let first = shoup_of64::<Q>(times_steps64::<Q>(self.spine[dm + d][0], i, &self.steps[d..]));
+            out[1 << d] = first;
+            for (root, unit) in out[(1 << d) + 1..2 << d].iter_mut().zip(&self.unit[(1 << d) + 1..2 << d]) {
+                *root = shoup_of64::<Q>(under(mul_shoup64(unit[0], first, Q::P), Q::P));
+            }
+        }
+    }
 }
 
 // A core table's kind: its blocks' twist w_odd^freq as w_den^num in lowest terms, which is its key
 // in the cache. Blocks of different odd parts with one twist share a table.
-fn core_kind(odd: usize, freq: usize) -> (u64, u64) {
+pub(crate) fn core_kind(odd: usize, freq: usize) -> (u64, u64) {
     let (mut a, mut b) = (freq, odd);
     while b != 0 {
         (a, b) = (b, a % b);
@@ -423,27 +455,53 @@ fn core_kind(odd: usize, freq: usize) -> (u64, u64) {
     ((freq / a) as u64, (odd / a) as u64)
 }
 
+// The first root of each layer [2^d, 2^(d + 1)) of a core table of blocks twisted by w_den^num, d
+// under `layers`: a 2^(d + 1)-th root of the twist, root64(num, den 2^(d + 1)). The deepest is
+// worked out and each above it is the square of the one under it, the same residue.
+pub(crate) fn layer_roots64<Q: NTTPrime64>((num, den): (u64, u64), layers: u32) -> Vec<u64> {
+    let mut roots = vec![0; layers as usize];
+    let mut w = root64::<Q>(num, den << layers);
+    for root in roots.iter_mut().rev() {
+        *root = w;
+        w = mod_mul64(w, w, Q::P);
+    }
+    roots
+}
+
+// The step of bit t of a core table's index, for t under `bits`: the primitive 2^(t + 2)-th root
+// (the first roots of an untwisted kind's layers from the second).
+pub(crate) fn core_steps64<Q: NTTPrime64>(bits: u32) -> Vec<[u64; 2]> {
+    layer_roots64::<Q>((1, 2), bits).into_iter().map(shoup_of64::<Q>).collect()
+}
+
+// Root m + i of a core table from root m: times the step of each set bit of i (`steps[t]` for bit
+// t), each product brought under p, so the residue and its second word are the table's.
+#[inline]
+pub(crate) fn times_steps64<Q: NTTPrime64>(mut w: u64, i: usize, steps: &[[u64; 2]]) -> u64 {
+    let mut rest = i;
+    while rest != 0 {
+        w = under(mul_shoup64(w, steps[rest.trailing_zeros() as usize], Q::P), Q::P);
+        rest &= rest - 1;
+    }
+    w
+}
+
 // A core table past its first `have` entries, for blocks twisted by w_den^num. Layer [m, 2m): its
 // first block's root is a 2m-th root of the twist, and block i + l has block i's root times the
 // primitive 4l-th root (the roots in bit-reversed order).
-pub(crate) fn fill_core64<Q: NTTPrime64>((num, den): (u64, u64), have: usize, table: &mut [[u64; 2]]) {
+pub(crate) fn fill_core64<Q: NTTPrime64>(kind: (u64, u64), have: usize, table: &mut [[u64; 2]]) {
     let len = table.len();
     debug_assert!(len.is_power_of_two() && (have == 0 || have.is_power_of_two()));
-    // At [t], the primitive 2^(t + 2)-th root.
-    let mut steps = [[0u64; 2]; usize::BITS as usize];
-    for (t, step) in steps.iter_mut().enumerate().take(len.trailing_zeros().saturating_sub(1) as usize) {
-        *step = shoup_of64::<Q>(root64::<Q>(1, 4 << t));
-    }
+    let (firsts, steps) = (layer_roots64::<Q>(kind, len.trailing_zeros()), core_steps64::<Q>(len.trailing_zeros().saturating_sub(1)));
     let mut m = have.max(1);
     while m < len {
-        table[m] = shoup_of64::<Q>(root64::<Q>(num, den * 2 * m as u64));
+        table[m] = shoup_of64::<Q>(firsts[m.trailing_zeros() as usize]);
         let mut l = 1;
         while l < m {
             let step = steps[l.trailing_zeros() as usize];
             let (done, rest) = table[m..2 * m].split_at_mut(l);
             for (next, &[root, _]) in rest[..l].iter_mut().zip(done.iter()) {
-                let w = mul_shoup64(root, step, Q::P);
-                *next = shoup_of64::<Q>(w.min(w.wrapping_sub(Q::P)));
+                *next = shoup_of64::<Q>(under(mul_shoup64(root, step, Q::P), Q::P));
             }
             l *= 2;
         }
@@ -512,6 +570,49 @@ macro_rules! caches64 {
     };
 }
 ntt_primes64!(caches64);
+
+// A product's 60-bit tables where its leaves make their own roots (`Tuning::leaf_roots64`): each
+// outer block's core table as far as a 64th of its leaf's points from the top, and at least 64
+// roots (the passes above the leaves read no further, the trips of `trip_layers` included), from
+// the prime's cache, and what the leaves make the rest of. About a 64th of the tables' memory and
+// of their reads.
+pub(crate) struct ShortNTTTwidles64<Q: NTTPrime64> {
+    table: DynNTTTwidles64<Q>,
+    kept: usize,
+    leaves: Vec<LeafRoots64>,
+}
+
+impl<Q: NTTPrime64> NTTTwidles64<Q> for ShortNTTTwidles64<Q> {}
+
+impl<Q: NTTPrime64> Tables64<Q> for ShortNTTTwidles64<Q> {
+    // The cache's table may be longer (another call's): the front of it, which the leaves go by.
+    fn core(&self, block: usize) -> &[[u64; 2]] {
+        &self.table.core(block)[..self.kept]
+    }
+    fn leaves(&self, block: usize) -> Option<&LeafRoots64> {
+        Some(&self.leaves[block])
+    }
+}
+
+// A transform of n points' tables with leaves of `leaf` points (`Tuning::leaf64`) making their own.
+pub(crate) fn short_ntt_table64<Q: NTTPrime64>(n: usize, leaf: usize) -> ShortNTTTwidles64<Q> {
+    let k = n.max(1).trailing_zeros();
+    let (core, odd) = (1usize << k, n.max(1) >> k);
+    // A pass above the leaves reads a block's roots at its depth and the layers it takes (six at
+    // most, a trip of `trip_layers`), so under core / leaf blocks it reads under 64 core / leaf;
+    // the whole core's top, which is above the leaves however long they are, under 64.
+    let kept = (core / leaf.max(1)).saturating_mul(64).clamp(64.min(core), core);
+    let table = dyn_ntt_table64::<Q>(odd * kept);
+    let unit = dyn_ntt_table64::<Q>(leaf.min(core)).cores[0].clone();
+    let steps = core_steps64::<Q>(k.saturating_sub(1));
+    let leaves = (0..odd)
+        .map(|block| {
+            let spine = layer_roots64::<Q>(core_kind(odd, frequency(odd, block)), k).into_iter().map(shoup_of64::<Q>).collect();
+            LeafRoots64 { spine, steps: steps.clone(), unit: unit.clone() }
+        })
+        .collect();
+    ShortNTTTwidles64 { table, kept, leaves }
+}
 
 /// The 60-bit tier's tables for a transform of n points, from the prime's cache, as handles.
 pub fn dyn_ntt_table64<Q: NTTPrime64>(n: usize) -> DynNTTTwidles64<Q> {

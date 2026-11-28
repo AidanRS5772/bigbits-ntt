@@ -8,8 +8,8 @@
 // row`, and a thread past the kernel's count does nothing. The helpers take what they need as
 // arguments, so the CRT, which binds other things, can call them too.
 //
-// What is not here `gpu.rs` adds to each pipeline's module (`Gpu::source`): `mul32`, which is
-// `mul32_halves` or a 64-bit product where the device has 64-bit integers (`Tuning::device_int64`),
+// What is not here `gpu.rs` adds to each pipeline's module (`Gpu::source`): `mul32`, from 16-bit
+// halves or a 64-bit product where the device has 64-bit integers (`Tuning::device_int64`),
 // and the kernels written for a pipeline: the load, the outer stages' trips, the core's passes, the
 // fused pointwise product and the CRT. Those are written out with no loop (`load_kernel`,
 // `trip_kernel`, `core_kernel`, `tile_kernel`, `tile_mul_kernel`, `crt_kernel`): naga gives every
@@ -62,21 +62,6 @@ struct Params {
 // What it reads beside them: a table, an operand's limbs (two words a limb, low first), the
 // second operand's spectrum, or the probe's cases.
 @group(0) @binding(2) var<storage, read> src: array<u32>;
-
-// a b as its (low, high) words, from four 16-bit products: `mul32` where the device has no 64-bit
-// integers, or where the tuning does not ask for them.
-fn mul32_halves(a: u32, b: u32) -> vec2<u32> {
-    let a0 = a & 0xffffu;
-    let a1 = a >> 16u;
-    let b0 = b & 0xffffu;
-    let b1 = b >> 16u;
-    let p00 = a0 * b0;
-    let p01 = a0 * b1;
-    let p10 = a1 * b0;
-    let p11 = a1 * b1;
-    let mid = (p00 >> 16u) + (p01 & 0xffffu) + (p10 & 0xffffu);
-    return vec2<u32>((p00 & 0xffffu) | (mid << 16u), p11 + (p01 >> 16u) + (p10 >> 16u) + (mid >> 16u));
-}
 
 fn mulhi(a: u32, b: u32) -> u32 {
     return mul32(a, b).y;
