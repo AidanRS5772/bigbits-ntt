@@ -52,18 +52,19 @@
 //! (on an M1 it is at 2^23 limbs on one thread). `--compare A B` times two tunings against
 //! each other over a spread of work, by the same measure, and settles nothing: from this
 //! thread, or with `--inside` from one of the pool's, and with `--pause` the calls apart.
-//! `--work conv,product,transform,back,square,order` chooses the spread (the first two unless
+//! `--work conv,product,transform,back,square,order,spectrum` chooses the spread (the first two unless
 //! said): a caller's own transforms forward and backward, a square and a spectrum's
 //! reordering are each placed by a count of their own. `--sizes LEAST,MOST` keeps it to
 //! the sizes between two (points; limbs an operand for a product).
 //! Close what else is running: a tuning measured on a busy machine is that machine's while
 //! busy.
-use bigbits_ntt::{
-    dyn_ntt_table32, dyn_ntt_table64, ntt32, ntt64, ntt_convolution32, ntt_convolution64, ntt_lanes64, ntt_natural_order,
+// The pieces under the plans, from the crate's module for its own tools: not part of its API.
+use bigbits_ntt::dev::{
+    dyn_ntt_table32, dyn_ntt_table64, ntt32, ntt64, ntt_convolution32, ntt_convolution64, ntt_natural_order,
     ntt_product, ntt_product_scratch_len, ntt_sizes32, ntt_sqr_convolution32, ntt_sqr_convolution64, with_ntt_prime,
-    NTTBackward, NTTForward, NTTPrime32, NTTPrimeFn, Tuning, CRT32, NTT_POOL, NTT_PRIMES64, Q1,
+    NTTBackward, NTTForward, NTTPrime32, NTTPrimeFn, CRT32, NTT_ODD_PARTS, NTT_ODD_PARTS64, NTT_POOL, NTT_PRIMES64, Q1,
 };
-use bigbits_ntt::dev::{NTT_ODD_PARTS, NTT_ODD_PARTS64};
+use bigbits_ntt::{Bound, Sign, Spectrum, SpectrumPlan, Tuning};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::hint::black_box;
@@ -76,6 +77,12 @@ fn limbs(len: usize, seed: u64) -> Vec<u64> {
     (0..len).map(|_| rng.gen()).collect()
 }
 
+// A spectrum plan of n coefficients for the `spectrum` work, on one tier, under a tuning.
+fn term_plan(n: usize, wide: bool, tuning: &Tuning) -> SpectrumPlan<'static> {
+    let bound = Bound::Signed(170);
+    if wide { SpectrumPlan::cpu64(n, bound, tuning) } else { SpectrumPlan::cpu32(n, bound, tuning) }.unwrap()
+}
+
 // A piece of work a field is judged by, with what it works on, made once.
 enum Work {
     // A convolution on the pool of 30-bit primes, at n points on the first prime that has
@@ -86,7 +93,7 @@ enum Work {
     // A whole product of two operands of as many limbs, on the tier the tuning sends it to.
     Product { a: Vec<u64>, b: Vec<u64>, out: [Vec<u64>; 3], scratch: Vec<u64> },
     // The pool's CRT over as many coefficients.
-    Crt { res: Vec<Vec<u32>>, sizes: bigbits_ntt::NttSizes, out: [Vec<u64>; 3] },
+    Crt { res: Vec<Vec<u32>>, sizes: bigbits_ntt::dev::NttSizes, out: [Vec<u64>; 3] },
     // A spectrum of as many 64-bit words put in the frequencies' order.
     Order { buf: Vec<u64> },
     // The same of the pool's words.
@@ -98,6 +105,10 @@ enum Work {
     // A square on the pool of 30-bit primes, at n points, and one on the first 60-bit prime.
     Sqr32 { prime: usize, a: Vec<u64>, res: Vec<u32> },
     Sqr64 { a: Vec<u64>, res: Vec<u64> },
+    // A spectrum plan's shifted term into a sum (`Spectrum::mul_add_shifted`), on the pool's primes
+    // or the 60-bit ones. A plan is a tuning's, so each tuning tried gets a plan and spectra of its
+    // own, made the first time and kept (leaked) for the run: only the term is timed.
+    Term { wide: bool, n: usize, made: Vec<(Tuning, [Spectrum<'static>; 3])> },
 }
 
 struct Figure {
@@ -232,6 +243,10 @@ impl Figure {
         Self::of(format!("a spectrum of {n} words reordered"), Work::Order { buf: limbs(n, 4) })
     }
 
+    fn term(n: usize, wide: bool) -> Option<Self> {
+        Self::of(format!("a shifted term into a {}-bit spectrum, {n} points", if wide { 60 } else { 30 }), Work::Term { wide, n, made: Vec::new() })
+    }
+
     fn run(&mut self, tuning: &Tuning) {
         match &mut self.work {
             Work::Conv32 { prime, a, b, res, second } => with_ntt_prime(*prime, Conv { a: black_box(a), b, res, second, tuning }),
@@ -259,6 +274,22 @@ impl Figure {
             Work::Sqr64 { a, res } => {
                 let tw = dyn_ntt_table64::<Q1>(res.len());
                 ntt_sqr_convolution64::<Q1>(black_box(a), res, &tw, tuning)
+            }
+            Work::Term { wide, n, made } => {
+                let at = match made.iter().position(|(t, _)| t == tuning) {
+                    Some(at) => at,
+                    None => {
+                        let plan: &'static SpectrumPlan<'static> = Box::leak(Box::new(term_plan(*n, *wide, tuning)));
+                        let store = |_| -> &'static mut [u64] { Box::leak(vec![0u64; plan.spectrum_len()].into_boxed_slice()) };
+                        let (x, y) = (plan.forward(&limbs(*n / 2, 1), store(0)), plan.forward(&limbs(*n / 2, 2), store(1)));
+                        let mut sum = plan.zeroed(store(2));
+                        sum.mul_add(&x, &y);
+                        made.push((*tuning, [x, y, sum]));
+                        made.len() - 1
+                    }
+                };
+                let [x, y, sum] = &mut made[at].1;
+                sum.mul_add_shifted(black_box(x), y, 64 * 7 + 3, Sign::Plus);
             }
         }
     }
@@ -336,7 +367,7 @@ fn prime_with(n: usize) -> Option<usize> {
     if !sized(n, &NTT_ODD_PARTS) {
         return None;
     }
-    NTT_POOL.iter().position(|&p| (p as usize - 1) % n == 0)
+    NTT_POOL.iter().position(|&p| (p as usize - 1).is_multiple_of(n))
 }
 
 // Whether n is one of these odd parts times a power of two.
@@ -514,7 +545,8 @@ impl Tuner {
         // From the top step down: the field's value there, each piece of work's reading
         // against the field shut (the worse of them) with what each way of calling read,
         // and the mean of those readings.
-        let mut steps: Vec<(usize, Vec<(f64, String)>, f64)> = Vec::new();
+        type Read = (usize, Vec<(f64, String)>, f64);
+        let mut steps: Vec<Read> = Vec::new();
         let mut lost = 0;
         for (opens, figures) in ladder.into_iter().rev() {
             let mut figures = figures();
@@ -582,13 +614,15 @@ impl Tuner {
         // points, so its sizes go further up.
         type Makes = fn(usize, usize) -> [Option<Figure>; 2];
         const TRANSFORMS: &[usize] = &[1 << 13, 7 << 11, 15 << 10, 1 << 14, 9 << 11, 5 << 12, 3 << 13, 7 << 12, 15 << 11, 1 << 15, 9 << 12, 5 << 13, 3 << 14, 7 << 13, 15 << 12, 1 << 16, 9 << 13, 5 << 14, 3 << 15, 1 << 17, 1 << 18, 1 << 20, 1 << 22];
-        let kinds: [(&str, &[usize], Makes); 6] = [
+        const TERMS: &[usize] = &[1 << 12, 1 << 13, 3 << 12, 1 << 14, 3 << 13, 1 << 15, 3 << 14, 1 << 16, 3 << 15, 1 << 17, 1 << 18, 1 << 20];
+        let kinds: [(&str, &[usize], Makes); 7] = [
             ("conv", &[1 << 10, 1 << 12, 9 << 9, 5 << 10, 3 << 11, 7 << 10, 1 << 13, 9 << 10, 5 << 11, 3 << 12, 7 << 11, 15 << 10, 1 << 14, 5 << 12, 3 << 13, 7 << 12, 15 << 11, 1 << 15, 3 << 14, 1 << 16, 1 << 17, 1 << 18, 15 << 16, 1 << 20], |n, _| [Figure::conv32(n), Figure::conv64(n)]),
             ("product", &[128, 512, 2048, 8192, 32768, 131072, 1 << 20], |l, max| [Figure::product(l, max), None]),
             ("transform", TRANSFORMS, |n, _| [Figure::ntt32(n, false), Figure::ntt64(n, false)]),
             ("back", TRANSFORMS, |n, _| [Figure::ntt32(n, true), Figure::ntt64(n, true)]),
             ("square", &[1 << 12, 15 << 9, 1 << 13, 9 << 10, 3 << 12, 7 << 11, 15 << 10, 1 << 14, 9 << 11, 5 << 12, 3 << 13, 1 << 15, 9 << 12, 5 << 13, 3 << 14, 1 << 16, 1 << 18, 1 << 20], |n, _| [Figure::sqr32(n), Figure::sqr64(n)]),
             ("order", &[1 << 13, 1 << 14, 15 << 11, 1 << 15, 9 << 12, 5 << 13, 3 << 14, 7 << 13, 15 << 12, 1 << 16, 9 << 13, 5 << 14, 3 << 15, 1 << 17, 9 << 14, 5 << 15, 3 << 16, 15 << 14, 1 << 18, 3 << 17, 1 << 19, 1 << 20, 1 << 22], |n, _| [Figure::order32(n), Figure::order(n)]),
+            ("spectrum", TERMS, |n, _| [Figure::term(n, false), Figure::term(n, true)]),
         ];
         if let Some(name) = work.iter().find(|name| kinds.iter().all(|(kind, ..)| kind != name)) {
             panic!("--work takes {}, not {name:?}", kinds.map(|(kind, ..)| kind).join(","));
@@ -622,9 +656,6 @@ impl Tuner {
         self.sweep(t, "leaf64", &[1 << 8, 1 << 10, 1 << 12, 1 << 14], p2(&[14, 16, 18, 20]).into_iter().map(Figure::conv64).collect(), false);
         self.sweep(t, "top8_min", &[1 << 7, 1 << 9, 1 << 11, 1 << 13, 1 << 15], p2(&[7, 9, 11, 13, 15]).into_iter().map(Figure::conv64).collect(), false);
         self.sweep(t, "tile64", &[64, 128, 256, 512, 1024, 2048], p2(&[13, 17, 21]).into_iter().map(Figure::conv64).collect(), false);
-        // The 60-bit tier's lanes: every form the machine has, down to a word at a time.
-        let forms: Vec<usize> = [1, 2, 4, 8].into_iter().filter(|&lanes| lanes <= ntt_lanes64()).collect();
-        self.sweep(t, "lanes64", &forms, p2(&[12, 16, 20]).into_iter().map(Figure::conv64).collect(), false);
     }
 
     // How a pass is cut for this pool. Each cut is swept over the work it touches **from the
@@ -820,9 +851,9 @@ impl Tuner {
 const SLACK: f64 = 2.5;
 
 // The fields no pool changes, which `sizes` measures on one thread.
-const SIZES: [&str; 12] = [
+const SIZES: [&str; 11] = [
     "leaf_log", "load_top_from", "prefetch_from", "prefetch_ahead", "crt_block", "tile_ahead", "tile_ask_from", "line", "leaf64", "tile64",
-    "top8_min", "lanes64",
+    "top8_min",
 ];
 
 fn show(value: usize) -> String {
@@ -839,7 +870,7 @@ fn main() {
     let value = |name: &str| args.iter().position(|arg| arg == name).and_then(|at| args.get(at + 1)).cloned();
     if flag("--help") || flag("-h") {
         println!("tune [--all] [--only sizes,cuts,pool,pool64,tiers,device] [--threads 1,2,4,8] [--thorough] [--rows] [--max-limbs N] [--pause MICROSECONDS]");
-        println!("tune --compare A B [--threads 8] [--inside] [--pause MICROSECONDS] [--work conv,product,transform,back,square,order] [--sizes LEAST,MOST]    two tunings, each a list name=value,.. set on the pool's preset (\"\" for the preset)");
+        println!("tune --compare A B [--threads 8] [--inside] [--pause MICROSECONDS] [--work conv,product,transform,back,square,order,spectrum] [--sizes LEAST,MOST]    two tunings, each a list name=value,.. set on the pool's preset (\"\" for the preset)");
         return;
     }
     let only: Vec<String> = match value("--only") {

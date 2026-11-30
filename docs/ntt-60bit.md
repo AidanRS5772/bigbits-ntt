@@ -2,6 +2,8 @@
 
 Status: built on the CPU 2026-11-24, in the crate's existing modules with every item suffixed `64`; section 11 records what differs from this design and what was measured. The primes of section 3 were changed on 2026-11-25 for a radix-7 stage (11.9), and twice on 2026-11-26, for a radix-11 stage and composite odd parts (11.10) and then for the odd parts that won (11.11); the table there is the primes as they are now. What follows that sentence is the design as agreed 2026-11-19/20, before it was built. Operation counts are derived by hand, prime searches were run by script with deterministic Miller-Rabin, and the Rust code is an untested sketch. The GPU part of this design moved to `ntt-gpu.md` on 2026-11-23; this document is the tier on the CPU.
 
+> **The public API changed on 2026-11-29.** The crate's public names are now two levels of plans (`Product`, then `Convolution` and `SpectrumPlan`: the README and CLAUDE.md's "The public API"; a third, one prime's transform, was built and removed the same day and is kept at `.prof-opt/2026-11-29-level3/`; `docs/api-later.md` lists what the change left for later). The names this document uses for what the crate exported before (`ntt_product`, `ntt32`, `ntt64`, `ntt_convolution32`, `ntt_sizes32`, `ntt_natural_order`, `NttSpectrum` and the rest) are now the crate's own, reached by its tools through the hidden `dev` module. What they say about the code under the plans is unchanged.
+
 Companion documents: `ntt-30bit-simd.md` covers the tier below this one, and `ntt-gpu.md` covers running either tier on a GPU.
 
 ## 1. Role of this tier

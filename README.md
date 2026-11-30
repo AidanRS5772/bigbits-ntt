@@ -1,14 +1,154 @@
 # bigbits-ntt
 
-Number-theoretic transforms modulo a pool of primes under 2^30, in SIMD lanes, with the CRT that
-turns their residues back into integers. It is the transform core of BigBits, a big-integer
-library, split out as a crate of its own.
+Number-theoretic transforms modulo a pool of primes under 2^30, in SIMD lanes, and three primes
+under 2^60, with the CRT that turns their residues back into integers. It is the transform core
+of BigBits, a big-integer library, split out as a crate of its own.
 
-**Status: early and unstable.** This branch replaces the crate's three 63-bit primes with the
-30-bit design in `docs/ntt-30bit-simd.md`. Every signature here should be expected to change,
-and BigBits does not build against it yet. It is not on crates.io.
+**Status: early and unstable.** Every signature here should be expected to change, and BigBits
+does not build against this branch yet. It is not on crates.io.
 
-## What is in it
+## Two levels
+
+Each level is a **plan**: made for a shape, it says at once what it cannot do (an `NttError`)
+and how long every buffer is, and the caller lends every buffer. Each takes a `Tuning`
+(`Tuning::default()` is one thread, the pool never touched).
+
+| Level | Type | What it does | Chooses for you |
+|---|---|---|---|
+| 1 | `Product` | big integers' limbs in, their product's limbs out, carried | the primes, their sizes, the tier, the device |
+| 2 | `Convolution` | two sequences of `u64`, each coefficient of their linear or cyclic convolution exact as three limbs | the primes and sizes on the tier you name |
+| 2 | `SpectrumPlan` | operands kept as spectra on every prime, sums of shifted, signed products made there, one way back each | the same |
+
+### A product
+
+```rust
+use bigbits_ntt::{Product, Tuning};
+
+fn main() -> Result<(), bigbits_ntt::NttError> {
+    let (a, b) = ([3, u64::MAX, 7], [u64::MAX, 2, 5, 11]);
+    let product = Product::new(a.len(), b.len(), &Tuning::default())?;
+    let mut out = vec![0u64; product.out_len()]; // a.len() + b.len()
+    let mut scratch = vec![0u64; product.scratch_len()];
+    product.mul(&a, &b, &mut out, &mut scratch);
+    assert_eq!(out, [0xffff_ffff_ffff_fffd, 9, 4, 0x34, 0x1d, 0x58, 0]);
+    Ok(())
+}
+```
+
+The pool of 30-bit primes runs it where it reaches and the 60-bit primes past it (or from
+`Tuning::wide`). Built with the `wgpu` feature, a product of at least the tuning's
+`device_from` coefficients runs on a GPU, and on the CPU where there is none or it declines:
+the same limbs either way. `Product::new(n, n, ..)` and `sqr` square. Built with `files`,
+`Product::mul_files(a, b, out, scratch, &tuning)` runs it from files past memory.
+
+### A convolution
+
+```rust
+use bigbits_ntt::{Convolution, Shape, Tuning};
+
+fn main() -> Result<(), bigbits_ntt::NttError> {
+    let (x, y) = ([1u64, 2, 3, 4], [5u64, 6]);
+    let conv = Convolution::cpu32(Shape::Linear { a: x.len(), b: y.len() }, &Tuning::default())?;
+    let (mut lo, mut mid, mut hi) = (vec![0; conv.len()], vec![0; conv.len()], vec![0; conv.len()]);
+    conv.mul(&x, &y, &mut lo, &mut mid, &mut hi, &mut vec![0; conv.scratch_len()])?;
+    assert_eq!(lo, [5, 16, 27, 38, 24]); // coefficient k = lo[k] + mid[k] 2^64 + hi[k] 2^128
+    Ok(())
+}
+```
+
+- **The constructor names the primes and the device:** `cpu32`, `gpu32` (the pool of 30-bit
+  primes: five or six of them, to about 9 2^21 coefficients of a balanced convolution) and
+  `cpu64`, `gpu64` (the three 60-bit primes, to 135 2^41).
+- **Nothing falls back.** Past a tier is `TooLarge`, a GPU that is not there `NoDevice`, a device
+  that fails `Device`. The `gpu` constructors exist in every build.
+- **`Shape::Cyclic { n }`** runs every prime at n points: mod z^n - 1. `cyclic_len32(min)` and
+  `cyclic_len64(min)` give the least n a tier takes. On the pool five or six primes must share
+  n, so 27 2^k, which two have, is no cyclic length there.
+- **`cpu32_in(shape, &mut tables, ..)`** builds its twiddle tables in memory the caller lends
+  (`table_len32(shape)` words) instead of the process's.
+- Built with `files`, `conv.mul_files(x, y, out, scratch)` takes files; the output is `lo`, then
+  `mid`, then `hi`.
+
+### Spectra: a batch of products
+
+`SpectrumPlan` is what a batch of products that share operands runs on: each operand
+transformed once on every prime, sums of their products made in the spectrum, and one inverse
+each.
+
+```rust
+use bigbits_ntt::{Bound, Sign, SpectrumPlan, Tuning};
+
+fn main() -> Result<(), bigbits_ntt::NttError> {
+    // x y - 2^64 y^2, for x = 3 + 2^64 and y = 5: coefficients 15 and 5 - 25 = -20.
+    let (x, y) = ([3u64, 1], [5u64]);
+    let plan = SpectrumPlan::cpu64(3, Bound::Signed(140), &Tuning::default())?;
+    let mut store = vec![0u64; 3 * plan.spectrum_len()];
+    let (xs, rest) = store.split_at_mut(plan.spectrum_len());
+    let (ys, acc) = rest.split_at_mut(plan.spectrum_len());
+    let (sx, sy) = (plan.forward(&x, xs), plan.forward(&y, ys));
+    let mut sum = plan.zeroed(acc);
+    sum.mul_add(&sx, &sy);
+    sum.mul_add_shifted(&sy, &sy, 64, Sign::Minus); // the shift in bits: 64 is a limb
+    let (mut lo, mut mid, mut hi) = ([0u64; 2], [0u64; 2], [0u64; 2]);
+    plan.invert(sum, &mut lo, &mut mid, &mut hi)?;
+    assert_eq!((lo, mid, hi), ([15, (-20i64) as u64], [0, u64::MAX], [0, u64::MAX]));
+    Ok(())
+}
+```
+
+- **The plan.** A plan is made for the coefficients its results span (each prime runs at a size
+  of at least that many) and what they are under (`Bound::Terms`, `Bits` or `Signed`), which
+  sets how many primes it takes. A signed bound gives 192-bit two's complement.
+- **What is exact.** Both tiers hold a coefficient to 2^177 either side of zero. A result is exact
+  where nothing wraps onto it, which `invert` and `invert_band` assert: `invert_band` reads
+  from a coefficient on, as a middle product does.
+- **What a spectrum is.** It is lazy and in the stages' order, on each prime at the plan's size
+  for it, so only spectra of one plan combine. It lives in storage the caller lends.
+  `mul_assign` and `square` take pointwise products of spectra.
+- **On a GPU.** `SpectrumPlan::gpu32` and `gpu64` keep their spectra on the device, each in a
+  `DeviceStorage` the caller makes of the plan and holds; every call runs there, and what crosses
+  is the limbs each way and a shifted term's small tables. `invert` returns the device's first fault in any call that made the spectrum (a CPU
+  plan's is always `Ok`). On an M1 a batch like the one above, at 2^20 points, took 24 ms on the
+  device against 79 on one thread and 32 on eight.
+
+```rust
+use bigbits_ntt::{Bound, NttError, SpectrumPlan, Tuning};
+
+fn main() -> Result<(), NttError> {
+    let plan = match SpectrumPlan::gpu64(3, Bound::Bits(70), &Tuning::default()) {
+        Ok(plan) => plan,
+        Err(NttError::NoDevice) => return Ok(()), // built without `wgpu`, or no GPU here
+        Err(other) => return Err(other),
+    };
+    let (mut xs, mut ys, mut acc) = (plan.device_storage()?, plan.device_storage()?, plan.device_storage()?);
+    let (x, y) = (plan.forward(&[3, 1], &mut xs), plan.forward(&[5], &mut ys));
+    let mut sum = plan.zeroed(&mut acc);
+    sum.mul_add(&x, &y);
+    let (mut lo, mut mid, mut hi) = ([0u64; 2], [0u64; 2], [0u64; 2]);
+    plan.invert(sum, &mut lo, &mut mid, &mut hi)?;
+    assert_eq!(lo, [15, 5]);
+    Ok(())
+}
+```
+
+## Errors and panics
+
+`NttError` is what a caller cannot know before asking:
+- **`TooLarge`:** past a tier's sizes, or a bound its primes cannot hold.
+- **`NotASize`:** a cyclic length too few of the tier's primes share.
+- **`NoDevice`:** no GPU.
+- **`Device`:** the GPU failed.
+- **`Io`:** a file.
+
+A buffer of the wrong length, spectra of two plans, or storage of the wrong kind (host words for a
+GPU plan) is the caller's mistake and panics, in release builds too. The calls that can meet a
+device's fault return it: `Convolution::mul` and `sqr`, and `SpectrumPlan::invert` and
+`invert_band`.
+
+## The primes
+
+The primes are the crate's own: a caller never names one, and none is exported.
+
 
 - **A pool of eight primes** between 2^29 and 2^30, so four times a prime fits a 32-bit lane:
 
@@ -23,326 +163,23 @@ and BigBits does not build against it yet. It is not on crates.io.
   | `P7` | 924844033 | 49 · 2^21 · 3^2 |
   | `P8` | 962592769 | 17 · 2^21 · 3^3 |
 
-  A product runs on five or six of them. They are the fewest that give every product up to
-  2^23 coefficients (two operands of 32 MB) that many transforms, each costing within a
-  quarter of the cheapest size of 1, 3, 5, 9 or 15 times a power of two: `examples/pool_search.rs`
-  finds them and proves no seven do. `P6` and `P8` also run 27 times a power of two, where it is
-  the cheapest.
-- **Transforms of 1, 3, 5, 9, 15 or 27 times a power of two points** (`ntt32`): radix 3 and 5 as the
-  outer stages (up to three of them), a power-of-two core under them, all in place and with no scratch. Multiplying
-  by a twiddle is Shoup's method (one high multiply), or on AArch64 a rounded form of it that
-  NEON has an instruction for, and the butterflies are Harvey's lazy ones, which keep values
-  under 4p and correct once where full reduction corrects three times. A caller's transform
-  takes residues and leaves residues, and backward is the inverse; the lazy networks under
-  it are what a convolution runs.
-- **SIMD kernels**: NEON on AArch64, AVX-512 or AVX2 on x86-64 where the CPU has them (asked
-  at run time), WebAssembly's SIMD where the module is built with `simd128`, and one lane at a
-  time anywhere else. `ntt_lanes()` says which. They are one set of kernels written over a
-  small vector trait, and every form gives the same values to the bit. The AVX-512 form has
-  not been run yet: no machine it was written on has it.
-- **Twiddle tables**, either built in a buffer the caller lends (`SliceNTTTwidles`) or kept
-  for the process and shared by its threads (`dyn_ntt_table32`). One table serves both
-  directions.
-- **Cyclic convolutions** mod one prime: `ntt_convolution32` of two sequences, and
-  `ntt_sqr_convolution32` of one with itself on a single forward transform.
-- **Size and prime selection** (`ntt_sizes32`), by measured cost: each prime at the cheapest of
-  its sizes for a product, which is often not the least, and the five or six primes that
-  hold a coefficient and cost the least together.
-- **The CRT** (`CRT32`, `ScaledCrt32`): a coefficient's five or six residues to its three limbs, in
-  lanes, with each transform's scale folded into the constants.
-
-## Past the pool's reach: the 60-bit tier
-
-The pool's guarantee stops at 2^23 coefficients. Past that a product runs on three primes
-under 2^60 (`Q1`, `Q2`, `Q3`), with whole 64-bit limbs as coefficients and all three at one
-size. All three have 4725 2^41 (3^3 5^2 7 2^41) in p - 1, and the tier's sizes are 1, 3, 5, 7,
-9, 15, 21, 25, 27, 45 or 135 times a power of two: the pool's, 7 2^k, whose radix-7 stage is
-the outermost and is eight multiplies for seven points, and composites that run those radices
-in turn, the largest prime first (two radix-3 stages in turn can share one pass over the
-buffer, `Tuning::with_trip9`). On an M1 a product that just fits 7 2^k is 4 to 6% faster
-there than at the power of two above on one thread (from 57,000 limbs an operand), and 7 to
-17% on four and eight threads from half a million; one that just fits 25 2^k or 21 2^k is 4
-to 15% faster than at the size above it on one thread and on the pool (25 2^k from 200,000
-limbs under the eight-thread preset); 27 2^k 1 to 3% on one thread and 2 to 8% on the pool
-from about 220,000 limbs; and 45 2^k and 135 2^k are level on one thread and up to 4 to 11%
-faster on four and eight threads from about a million limbs. It runs a word at a time on AArch64 (NEON has no 64-bit multiply) and in vectors of
-64-bit lanes with AVX2, AVX-512 or WebAssembly's SIMD. It is slower than the pool up to a few
-million limbs an operand and faster at the top of the pool's reach (on an M1 they cross near
-2^23 limbs on one thread and near 2^22 on eight); `ntt_product` takes the pool wherever it has
-sizes all the same. Its items are the same ones suffixed `64`:
-
-`ntt_size64(n, terms)` gives the size, the least of those at or above n, or
-`Err(NttTooLarge)` where no size reaches n (the longest is 135 2^41 points) or a coefficient
-has more terms than the three primes hold (`NTT_MAX_TERMS64`, about 2^50.3). The example below
-runs a product on either tier.
-
-A convolution leaves each coefficient times n over 2^64, anywhere in [0, 16p);
-`CRT64::scaled` undoes both. The tables are the process's (two words a root, about 2n words a
-prime). The design
-and what was measured are in `docs/ntt-60bit.md`.
-
-## How it is called
-
-- **It takes no memory of its own** beyond the process's twiddle cache. The caller passes
-  every buffer: a transform of n points is n `u32`s, a convolution takes a second buffer of
-  the same, and a lent twiddle table is n `u64`s. Buffers are written before they are read, so
-  they need not be zeroed.
-- **Threads are the caller's choice, call by call, and so is every number that only changes
-  speed.** Each call takes a `Tuning`. Under `Tuning::preset(1)` the crate is on one thread
-  and never touches rayon's pool: pass that wherever your own threads are already at work.
-  Under a wider preset a call with enough work (`pool_from`, or `pool_from64` for the
-  60-bit tier's own calls: about a hundred microseconds of it) runs on the pool, split as
-  far down as `split_from`: pass that where the call is the widest thing running. The rest of a tuning is how a pass is cut for the pool, where a
-  product changes tier, and the sizes the kernels go by. See "Tuning" below.
-- **Operands are plain `u64` limbs** of any value; they are reduced mod each prime on the way in.
-- **A convolution leaves each coefficient times the transform's length, over 2^32, anywhere in
-  [0, 4p).** The CRT takes that scale off and brings the value into range.
-- **A transform on its own keeps the usual contract** (`ntt32`, `ntt64`): residues under p in,
-  residues under p out, and backward after forward is the input, the 1/n included. Forward
-  leaves the sums of x[j] w^(j k), for the root w = `ntt_root32::<P>(n)`, in the order its
-  stages make, which backward takes back. That is all pointwise work needs.
-- **The frequencies' own order is asked for**, in one of two ways. `NttSpectrum::new(&buf)[k]`
-  reads the sum for frequency k where it lies, moving nothing: about a nanosecond a read.
-  `ntt_natural_order` moves the whole spectrum there, in place, so that slot k holds
-  frequency k, and `ntt_transform_order` puts it back for a backward transform. That is a
-  fifth to two thirds of a transform on the pool's primes, which is why a transform does
-  not do it unasked.
-- **A convolution pays for none of this.** It runs the lazy transforms underneath, whose scale
-  and order it makes up for in its load and its CRT.
-- **A prime is a type** (`P1` to `P8`, each an `NTTPrime32`), and a product picks its primes at
-  run time by their place in the pool. `with_ntt_prime` goes from one to the other: it calls an
-  `NTTPrimeFn` with the type of the prime at an index.
-- **Past 2^23 coefficients** `ntt_sizes32` still answers while enough primes have a size, at more
-  cost, and returns `None` once they do not.
-
-It is not a big-integer multiplier: nothing here carries from one coefficient into the next.
-That, the scratch and the choice of thresholds are BigBits' side. Nor is it a transform over a
-modulus of your choosing: the pool is fixed.
-
-## Example
-
-A whole product is one call, and it is the one call that chooses its tier: the pool of 30-bit
-primes where that reaches, the three 60-bit primes past it. The caller lends the scratch and
-sums the result's three limbs a coefficient into the product.
-
-```rust
-use bigbits_ntt::{ntt_product, ntt_product_scratch_len, NttTooLarge, Tuning};
-
-fn main() -> Result<(), NttTooLarge> {
-    let a = [3, u64::MAX, 7];
-    let b = [u64::MAX, 2, 5, 11];
-    let len = a.len() + b.len() - 1;
-    // This call is all the program does, so it may use the pool: what this target has
-    // measured for one this wide. `Tuning::preset(1)` never touches the pool.
-    let tuning = Tuning::preset(rayon::current_num_threads());
-
-    // Each coefficient of a times b as three limbs. The crate picks the tier: the pool of
-    // 30-bit primes where it reaches, the three 60-bit primes past it (or from where the
-    // tuning says, `Tuning::wide`).
-    let mut scratch = vec![0u64; ntt_product_scratch_len(a.len(), b.len(), &tuning)?];
-    let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
-    ntt_product(&a, Some(&b), &mut lo, &mut mid, &mut hi, &mut scratch, &tuning)?;
-    for k in 0..len {
-        println!("c[{k}] = {:#x} {:016x} {:016x}", hi[k], mid[k], lo[k]);
-    }
-
-    // The product's own limbs are those summed a limb apart, which is the caller's to do.
-    let mut product = vec![0u64; len + 2];
-    let mut carry = 0u128;
-    for k in 0..len + 2 {
-        let at = |limbs: &[u64], back: usize| k.checked_sub(back).and_then(|i| limbs.get(i)).copied().unwrap_or(0);
-        carry += at(&lo, 0) as u128 + at(&mid, 1) as u128 + at(&hi, 2) as u128;
-        product[k] = carry as u64;
-        carry >>= 64;
-    }
-    println!("a b = {product:x?}");
-
-    // A product too large for either tier is an error, not a panic.
-    println!("{:?}", ntt_product_scratch_len(1 << 60, 1 << 60, &Tuning::preset(1)));
-    Ok(())
-}
-```
-
-It prints the six coefficients, the first as `c[0] = 0x0 0000000000000002 fffffffffffffffd`
-(3 times 2^64 - 1), then the product `[fffffffffffffffd, 9, 4, 34, 1d, 58, 0, 0]`, then the
-error for the product that is too large. A product with enough work for the pool
-(`Tuning::pool_from`) runs its primes' convolutions side by side there.
-
-## The tiers' own calls
-
-Everything under a product is a tier's own, and carries its tier in its name: `...32` on the
-pool, `...64` on the 60-bit primes. A caller that wants its own buffers, tables or threading
-drives a tier itself. `ntt_sizes32` returns `Err(NttTooLarge)` for a product past the pool's
-reach, which is how to tell which tier a product is for. This is what `ntt_product` does:
-
-```rust
-use bigbits_ntt::*;
-
-// One thread: the preset that splits nothing.
-const TUNING: Tuning = Tuning::preset(1);
-
-// One prime's cyclic convolution of a and b at n points. A product picks its primes at run
-// time, by their place in the pool, and `with_ntt_prime` calls this with the prime's type.
-struct Residues<'a> {
-    a: &'a [u64],
-    b: &'a [u64],
-    n: usize,
-}
-
-impl NTTPrimeFn for Residues<'_> {
-    type Out = Vec<u32>;
-    fn call<P: NTTPrime32>(self) -> Vec<u32> {
-        let tw = dyn_ntt_table32::<P>(self.n);
-        let (mut res, mut second) = (vec![0u32; self.n], vec![0u32; self.n]);
-        ntt_convolution32::<P>(self.a, self.b, &mut res, &tw, &mut second, &TUNING);
-        res
-    }
-}
-
-type Limbs = (Vec<u64>, Vec<u64>, Vec<u64>);
-
-// On the pool of 30-bit primes: five or six of them, each at a size of its own.
-fn product32(a: &[u64], b: &[u64], sizes: &NttSizes) -> Limbs {
-    let len = a.len() + b.len() - 1;
-    let res: Vec<Vec<u32>> = sizes
-        .primes()
-        .iter()
-        .zip(sizes.sizes())
-        .map(|(&prime, &n)| with_ntt_prime(prime, Residues { a, b, n }))
-        .collect();
-    let res: Vec<&[u32]> = res.iter().map(|r| &r[..]).collect();
-    let (mut lo, mut mid, mut hi) = (vec![0; len], vec![0; len], vec![0; len]);
-    CRT32.scaled(sizes).crt(&res, &mut lo, &mut mid, &mut hi, &TUNING);
-    (lo, mid, hi)
-}
-
-// On the three 60-bit primes, all at the one size n.
-fn product64(a: &[u64], b: &[u64], n: usize) -> Limbs {
-    let len = a.len() + b.len() - 1;
-    let (mut r1, mut r2, mut r3) = (vec![0u64; n], vec![0u64; n], vec![0u64; n]);
-    let mut second = vec![0u64; n];
-    ntt_convolution64::<Q1>(a, b, &mut r1, &dyn_ntt_table64(n), &mut second, &TUNING);
-    ntt_convolution64::<Q2>(a, b, &mut r2, &dyn_ntt_table64(n), &mut second, &TUNING);
-    ntt_convolution64::<Q3>(a, b, &mut r3, &dyn_ntt_table64(n), &mut second, &TUNING);
-    let (mut lo, mut mid, mut hi) = (vec![0; len], vec![0; len], vec![0; len]);
-    CRT64.scaled(n).crt([&r1, &r2, &r3], &mut lo, &mut mid, &mut hi, &TUNING);
-    (lo, mid, hi)
-}
-
-// Each coefficient of a times b as three limbs. The pool where it reaches, the 60-bit tier
-// past it, and that tier's error for what is past both.
-fn product(a: &[u64], b: &[u64]) -> Result<Limbs, NttTooLarge> {
-    let (len, terms) = (a.len() + b.len() - 1, a.len().min(b.len()));
-    match ntt_sizes32(len, terms) {
-        Ok(sizes) => Ok(product32(a, b, &sizes)),
-        Err(_) => Ok(product64(a, b, ntt_size64(len, terms)?)),
-    }
-}
-
-fn main() {
-    let a = [3, u64::MAX, 7];
-    let b = [u64::MAX, 2, 5, 11];
-    let (lo, mid, hi) = product(&a, &b).unwrap();
-    for k in 0..lo.len() {
-        println!("c[{k}] = {:#x} {:016x} {:016x}", hi[k], mid[k], lo[k]);
-    }
-    // The same on the other tier, to the same limbs.
-    let n = ntt_size64(a.len() + b.len() - 1, a.len()).unwrap();
-    println!("the 60-bit tier agrees: {}", product64(&a, &b, n) == (lo, mid, hi));
-    // What a request too large for the pool gets.
-    println!("{:?}", ntt_sizes32(20_000_000, 1000));
-    println!("{}", ntt_sizes32(20_000_000, 1000).unwrap_err());
-    println!("{:?}", ntt_size64(20_000_000, 1000));
-}
-```
-
-On the pool a caller can also lend the tables' memory instead of using the process's cache
-(`SliceNTTTwidles::build` over n limbs of its own scratch).
-
-## A transform on its own
-
-`ntt32` and `ntt64` are transforms as a caller expects them: residues both ways, and a
-backward transform that undoes the forward one. The spectrum is in the order the stages
-leave. A caller who reads it either looks a frequency up where it lies (`NttSpectrum`) or
-has it all put in the frequencies' own order (`ntt_natural_order`).
-
-```rust
-use bigbits_ntt::*;
-
-fn main() {
-    let (n, p) = (12, P1::P as u64); // 3 times 2^2 points: one of P1's sizes
-    let x: Vec<u32> = (1..=n as u32).collect();
-    let tw = dyn_ntt_table32::<P1>(n);
-    let tuning = Tuning::preset(1); // one thread
-
-    // Forward, a pointwise step, and back: the spectrum's order does not matter here.
-    let mut buf = x.clone();
-    ntt32::<P1, NTTForward>(&mut buf, &tw, &tuning);
-    let spectrum = buf.clone();
-    ntt32::<P1, NTTBackward>(&mut buf, &tw, &tuning);
-    assert_eq!(buf, x); // backward is the inverse, 1 / n and all
-
-    // To read some of the spectrum, look a frequency up where it lies: read[k] is the sum of
-    // x[j] w^(j k), for the root w that `ntt_root32` gives, and nothing is moved.
-    let read = NttSpectrum::new(&spectrum);
-    // To have all of it in order, put it there: natural[k] is then the same sum.
-    let mut natural = spectrum.clone();
-    ntt_natural_order(&mut natural, &tuning);
-    let w = ntt_root32::<P1>(n) as u64;
-    let mut wk = 1; // w^k
-    for k in 0..n {
-        let (mut sum, mut pow) = (0, 1); // pow runs over w^(j k)
-        for j in 0..n {
-            sum = (sum + x[j] as u64 * pow) % p;
-            pow = pow * wk % p;
-        }
-        assert_eq!(read[k] as u64, sum);
-        assert_eq!(natural[k] as u64, sum);
-        wk = wk * w % p;
-    }
-
-    // And back to the order a transform takes.
-    ntt_transform_order(&mut natural, &tuning);
-    assert_eq!(natural, spectrum);
-
-    // The same on a prime of the 60-bit tier.
-    let y: Vec<u64> = (1..=n as u64).collect();
-    let tw = dyn_ntt_table64::<Q1>(n);
-    let mut buf = y.clone();
-    ntt64::<Q1, NTTForward>(&mut buf, &tw, &tuning);
-    assert_eq!(buf[0], y.iter().sum::<u64>()); // frequency 0 is at slot 0 in either order
-    ntt64::<Q1, NTTBackward>(&mut buf, &tw, &tuning);
-    assert_eq!(buf, y);
-    println!("backward after forward gives the input back, on both tiers");
-}
-```
-
-What each costs, on an M1 and one thread. The residues and the inverse are one pass after a
-transform; against the lazy transform alone:
-
-| | 4,096 points | 2^20 | 2^24 |
-|---|---:|---:|---:|
-| `ntt32` forward | +9% | +5% | +6 to 12% |
-| `ntt32` backward | +16% | +9% | +6% |
-| `ntt64` forward | +9% | +6% | +5% |
-| `ntt64` backward | +15% | +9% | +7% |
-
-(More of a short one: 11 to 24% at 64 points.) The frequencies' order is a pass of moves that
-no vector helps; as a share of the forward transform before it:
-
-| `ntt_natural_order` | 64 points | 4,096 | 3 · 2^10 | 2^20 | 15 · 2^16 | 2^24 |
-|---|---:|---:|---:|---:|---:|---:|
-| after `ntt32` | 47% | 24% | 62% | 19% | 50% | 23% |
-| after `ntt64` | 14% | 8% | 21% | 10% | 24% | 13% |
-
-`ntt_transform_order` costs the same. A size with an odd part costs more, as its blocks have
-to be laid a frequency apart as well.
-
-A read through `NttSpectrum` is 0.9 to 1.0 ns to 2^20 points (6 ns at 2^24, where each one
-misses the cache), against 0.3 to 0.7 ns a point for the reordering. So it is the cheaper
-way to anything under a third or so of a spectrum, and the reordering the cheaper way to all
-of it. A caller that only multiplies should call a convolution, which does without any of
-this.
+  - A product runs on five or six of them, each at the cheapest of its sizes of 1, 3, 5, 9, 15
+    or 27 times a power of two (by measured cost, which is often not the least size).
+  - They are the fewest that give every product up to 2^23 coefficients that many transforms,
+    each within a quarter of the cheapest size: `examples/pool_search.rs` finds them and proves
+    no seven do.
+  - The kernels are NEON on AArch64, WebAssembly's SIMD with `simd128`, and AVX-512 or AVX2 on
+    x86-64, all to the same words: the build's form, chosen at compile time. Build with
+    `RUSTFLAGS="-C target-cpu=native"` (or `-C target-feature=+avx2`) to fix AVX2 or AVX-512
+    in; a generic x86-64 build asks the CPU instead and takes the widest it has. One lane at a
+    time elsewhere. The AVX-512 form has not been run yet.
+- **Three 60-bit primes**, `Q1`, `Q2`, `Q3`: 4725·{63, 73, 89}·2^41 + 1, all at one size, with
+  whole 64-bit limbs as coefficients.
+  - Their sizes are 1, 3, 5, 7, 9, 15, 21, 25, 27, 45 or 135 times a power of two, to 135 2^41
+    points. The design is in `docs/ntt-60bit.md`.
+  - It is slower than the pool up to a few million limbs an operand and faster at the top of the
+    pool's reach. On an M1 they cross near 2^23 limbs on one thread and near 2^22 on eight, and
+    `Tuning::wide` is where a product changes tier.
 
 ## Tuning
 
@@ -371,18 +208,19 @@ tuning do not check, and a field is not public for that reason.
 
 | Fields | What they are |
 |---|---|
-| `pool_from` | The work from which a call runs on rayon's pool, in the points its transforms go over (a transform of n points is n, a convolution 3 n, a square 2 n, a product its primes' convolutions together, and a spectrum's reordering what a transform of as long would be: three eighths of its points for a power of two, three quarters for any other size). `usize::MAX`, which the one-thread preset has: never. |
-| `pool_from64` | The same for the 60-bit tier's calls (`ntt64`, its convolutions, a product on that tier), in its points. A 60-bit point is three times the work, so this is the lower of the two. |
+| `pool_from` | The work from which a call runs on rayon's pool, in the points its transforms go over (a transform of n points is n, a convolution 3 n, a square 2 n, a product its primes' convolutions together, a spectrum's pointwise term a fraction of its primes' points). `usize::MAX`, which the one-thread preset has: never. |
+| `pool_from64` | The same for the 60-bit tier's calls (a 64-bit convolution or spectrum, a product on that tier), in its points. A 60-bit point is three times the work, so this is the lower of the two. |
 | `split_from` | In a call that is on the pool, the points from which a block of one transform is split into pieces that run side by side: a radix stage's sub-transforms, the core's quarters. (Whole transforms need no number: on the pool a product's primes run side by side, and so do a convolution's two forward transforms.) |
-| `wide` | Coefficients from which `ntt_product` takes the 60-bit tier where the pool of 30-bit primes would also reach. Its tables are twice the pool's. |
+| `wide` | Coefficients from which a `Product` takes the 60-bit tier where the pool of 30-bit primes would also reach. Its tables are twice the pool's. |
 | `trip`, `trip_layers` | The least block of the 60-bit core whose pass and the passes under it are one trip over it, and how many layers that trip takes (4: its pass and its quarters'; or 6). It pays on a wide pool, where a pass waits on memory, and costs on a narrow one. |
 | `turn64` | Points a prime from which a 60-bit product's primes run in turn on the pool, sharing one buffer for the second operand: its scratch is then 4 words a point where it is 6. Off the pool they always run in turn. |
-| `cut_light`, `cut_stage`, `cut_core`, `cut_crt`, `cut_last` | How a pass over a piece that splits is cut into stretches for the pool (`Cut`: the points of a stretch, the fewest stretches a pass): a load or a pointwise product, a radix stage, the core's widest layers, a product's CRT, and the pass a caller's own transform ends in. |
+| `cut_light`, `cut_stage`, `cut_core`, `cut_crt`, `cut_last` | How a pass over a piece that splits is cut into stretches for the pool (`Cut`: the points of a stretch, the fewest stretches a pass): a load or a pointwise product, a radix stage, the core's widest layers, a product's CRT, and the last pass of a reduced transform (which only the crate's own tools run). |
 | `leaf_log`, `load_top_from`, `prefetch_from`, `prefetch_ahead`, `crt_block` | The 30-bit tier's sizes: its leaf, where the load joins the first layer, when and how far the radix-5 stage asks ahead, the CRT's block. |
-| `leaf64`, `tile64`, `top8_min`, `lanes64` | The 60-bit tier's: its leaf, a tile's points where several passes share a trip, where an odd count of layers takes its top three in one, and the most lanes its kernels take of those the machine has. |
+| `twist_run` | The points a spectrum's shifted term goes over on one table of its twist (`SpectrumPlan`). |
+| `leaf64`, `tile64`, `top8_min` | The 60-bit tier's: its leaf, a tile's points where several passes share a trip, and where an odd count of layers takes its top three in one. |
 | `leaf_roots64` | Points of a 60-bit product's core from which its leaves make their own roots, so that its tables hold only the layers above them: about a 64th of their 16 bytes a point a prime, for 12 to 18% of the time on the M1. For a caller short of memory; never in every preset. |
-| `tile_ahead`, `tile_ask_from`, `line` | A spectrum's reordering: how far ahead it asks, from what buffer, and a cache line's bytes. |
-| `device_from`, `device_layers`, `device_group`, `device_columns`, `device_int64` | Built with the `wgpu` feature: the coefficients from which `ntt_product` runs on a GPU (`usize::MAX`, which every preset has: never), the core's layers a thread holds in registers there, the threads a workgroup (a workgroup's tile in workgroup memory is their points), the least columns of a strided tile, and whether products are 64-bit where the device has 64-bit integers. See "On a GPU" below. |
+| `tile_ahead`, `tile_ask_from`, `line` | A transform's reordering into frequency order (which only the crate's own tools run): how far ahead it asks, from what buffer, and a cache line's bytes. |
+| `device_from`, `device_layers`, `device_group`, `device_columns`, `device_int64` | Built with the `wgpu` feature: the coefficients from which a `Product` runs on a GPU (`usize::MAX`, which every preset has: never), the core's layers a thread holds in registers there, the threads a workgroup (a workgroup's tile in workgroup memory is their points), the least columns of a strided tile, and whether products are 64-bit where the device has 64-bit integers. See "On a GPU" below. |
 | `device_wide`, `device_layers64`, `device_group64`, `device_columns64`, `device_native64`, `device_trip64` | The 60-bit tier on a GPU: the coefficients from which a product on the device takes that tier where the 30-bit one also reaches (never, in every preset), and its own shape: the core's layers a thread holds, the threads a workgroup, the least columns of a strided tile, whether a word is the device's 64-bit integer or two 32-bit ones, and the most points a thread holds in a trip over the outer stages. |
 | `device_chunk64`, `device_batch64`, `device_memory64` | How the 60-bit tier holds a product on a GPU: the most points of an array in one buffer (past it, rows), the columns of every row a pass over rows takes, and the most bytes a product may hold there (past it, one prime's tables at a time, then rows out of core in the scratch). |
 
@@ -441,8 +279,8 @@ cargo run --release --example tune -- --compare "pool_from=65536" "" --pause 200
 What the M1's rows are: `pool_from` at a convolution of 10,240 points on two threads, 16,384
 on four and 32,768 on eight (45, 73 and 156 microseconds on one thread), `pool_from64` at
 the 60-bit tier's convolution of 4,608, 9,216 and 24,576 points, and `split_from` at
-4,096 points on all three. Against the pool unused no convolution, square, product or
-transform reads slower in any way of calling (two sizes of a spectrum's reordering do:
+4,096 points on all three. Against the pool unused no convolution, square, product, spectrum term or
+transform reads slower in any way of calling (two sizes of the crate's own reordering do:
 262,144 words on eight threads, and 73,728 64-bit words on four with the calls apart),
 and from the floor a convolution takes 0.75 to 0.78 of its time on one thread back
 to back and 0.88 to 0.95 with 200 microseconds between calls. From 262,144 points a
@@ -459,13 +297,20 @@ how a word is brought under 2p on the 60-bit tier.
 Built with the `wgpu` feature, a product of either tier can run on a GPU, whole: every
 prime's convolution and the CRT on the device, through Vulkan, Metal or DX12. **You opt in,
 call by call, with `Tuning::with_device_from`**: no preset sends a product there. From that
-many coefficients `ntt_product` takes the device, whichever tier it would take on the CPU.
+many coefficients a `Product` takes the device, whichever tier it would take on the CPU.
 On the device it runs the pool of 30-bit primes where that has sizes, and the three 60-bit
 primes past the pool's reach (or from `with_device_wide`, which no preset sets). On the 60-bit
 primes a product too large for the device's memory is split into smaller pieces until it fits,
 down to about the square root of its length, with the rows kept in the scratch you pass. Where
 there is no device or it fails (an error, a lost device), the product runs on the CPU. The limbs
-are the same either way, and so is the scratch it asks for.
+are the same either way, and so is the scratch it asks for: the device carries its coefficients
+into the product's own limbs.
+
+That is a `Product`'s way, which hides the device. A `Convolution` made by `gpu32` or `gpu64`
+runs there or not at all: no device is `NoDevice` when the plan is made, and a device that fails
+is the call's `Device` error. A convolution of the 60-bit primes too large for the device's memory
+is held out of core, as a product is. A `SpectrumPlan` made by `gpu32` or `gpu64` keeps its
+spectra on the device (see "Spectra" above).
 
 ```rust
 use bigbits_ntt::Tuning;
@@ -489,7 +334,7 @@ On an M1, through Metal:
   there) and the 60-bit tier at 4M (by 10%); the device takes the 60-bit tier only past the
   pool's reach, a field (`device_wide`) not yet settled again for that.
 - A product past what the device holds is held as rows across buffers, then out of core in the
-  scratch `ntt_product` asks for anyway (`device_chunk64`, `device_memory64`). Its words are the
+  scratch a `Product` asks for anyway (`device_chunk64`, `device_memory64`). Its words are the
   CPU's in every way. Out of core it holds no table on the host and sends no row's table, so a
   caller can hand it slices mapped from files: on an 8 GB M1 a product of 2^26 limbs an operand
   (10 GiB of operands, limbs and scratch) ran that way in 44 to 51 s (`examples/out_of_ram.rs`).
@@ -512,17 +357,21 @@ bigbits-ntt = { git = "https://github.com/AidanRS5772/bigbits-ntt", rev = "<a co
 
 ## Building
 
-```
+```bash
 cargo build
 cargo test
+cargo test --features files                   # products and convolutions from files
+cargo test --features wgpu                    # with the GPU path; its tests say if there is no device
+cargo run --example api_tour                  # every name, each used once and checked
 cargo bench --bench ntt                       # against the 63-bit crate it replaces
 cargo run --release --example pool_search     # how the pool was chosen
-cargo test --features wgpu                    # with the GPU path; its tests say if there is no device
 ```
 
 For WebAssembly, build with `RUSTFLAGS="-C target-feature=+simd128"` to get the SIMD kernels,
-and give cargo a WASI runtime to run the tests under (`scripts/wasi-run.mjs` uses Node's).
+and give cargo a WASI runtime to run the tests under (`scripts/wasi-run.mjs` uses Node's). The
+`files` feature is not for WebAssembly.
 
-It depends on `rayon` alone (and with the `wgpu` feature on `wgpu` and `pollster`), and is developed on Rust 1.95. The primes' constants (a generator,
-its roots of unity) are worked out at compile time. The benchmark's other side is this
-repository at an earlier commit, fetched as a dev-dependency.
+It depends on `rayon` alone (with the `wgpu` feature on `wgpu` and `pollster`, with `files` on
+`memmap2` and `libc`), and is developed on Rust 1.95. The primes' constants (a generator, its
+roots of unity) are worked out at compile time. The benchmark's other side is this repository
+at an earlier commit, fetched as a dev-dependency.

@@ -1,9 +1,8 @@
-//! The transforms, in place: radix 3 and 5 outer stages (and 7 on the 60-bit tier) over a
-//! power-of-two core. Forward is decimation in frequency, leaving the spectrum in its stages'
-//! order; backward is its transpose.
-//! The lazy networks (`transform32`, `transform64`) are what convolutions run; `ntt32` and `ntt64`
-//! add a pass that leaves residues and makes backward the inverse.
+//! The transforms in place: radix 3, 5 (and 7 on the 60-bit tier) outer stages over a power-of-two
+//! core. Forward is decimation in frequency into the stages' order; backward is its transpose. `ntt32`
+//! and `ntt64` add a pass that leaves residues and makes backward the inverse.
 use super::field::{
+    typed, Flag,
     ahead, by_arch, mul_shoup, on_lanes64, shoup_of64, shoup_on, shoup_pre, shoup_under, splat2, splat4, Kernel64, Lanes, Lanes64,
     MAX_LANES, Modulus, Montgomery, mul_shoup64, NTTPrime32, NTTPrime64, Red, Reduce, size_parts64, unit_root64,
     NTT_ODD_PARTS64,
@@ -25,7 +24,7 @@ pub fn ntt32<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tw: &impl NTTTwidles32<P
         transform32::<P, D>(buf, tw, tuning);
         let grain = tuning.cut_last.grain(n, core_splits(n, tuning));
         if D::INV {
-            // 1 / n: n divides p - 1, and n (p - (p - 1) / n) is n p - (p - 1).
+            // 1 / n = p - (p - 1) / n, since n divides p - 1.
             let c = P::P - (P::P - 1) / n as u32;
             let cp = shoup_pre(c, P::P);
             let (first, front, middle, back) = about_zero(buf);
@@ -57,8 +56,7 @@ pub fn ntt_transform_order<T: Copy + Send>(buf: &mut [T], tuning: &Tuning) {
     placed(tuning.pool_from, reorder_work(n), tuning, |t| reorder(buf, true, pool_grain(n, t) != usize::MAX, t))
 }
 
-// A reordering's work for `placed`, in points of a transform that takes as long: 3/8 of them for a
-// power of two (one pass of swaps), 3/4 for a mixed size.
+// A reordering's work in transform points: 3/8 for a power of two, 3/4 for a mixed size.
 const fn reorder_work(n: usize) -> usize {
     if n.is_power_of_two() { n / 8 * 3 } else { n / 4 * 3 }
 }
@@ -67,7 +65,6 @@ const fn reorder_work(n: usize) -> usize {
 /// `x[j] w^(j k)`.
 pub struct NttSpectrum<'a, T> {
     points: &'a [T],
-    // The points are blocks of 2^bits, as many as the odd part at `part` of `NTT_ODD_PARTS64`.
     part: usize,
     bits: u32,
 }
@@ -83,7 +80,7 @@ impl<'a, T> NttSpectrum<'a, T> {
     /// Where among the points the sum for frequency `k` lies.
     pub fn slot(&self, k: usize) -> usize {
         assert!(k < self.points.len(), "a transform of {} points has no frequency {k}", self.points.len());
-        // Frequency a q + e is in the block holding e mod a, at q with its bits turned.
+        // Frequency a q + e is in the block holding e mod a, at q bit-reversed.
         let odd = NTT_ODD_PARTS64[self.part];
         let block = RESIDUE_BLOCKS[self.part][k % odd] as usize;
         (block << self.bits) + turned_bits(k / odd, self.bits)
@@ -98,8 +95,7 @@ impl<T> std::ops::Index<usize> for NttSpectrum<'_, T> {
     }
 }
 
-// The frequency a forward transform of `n` points leaves at `slot`: a radix-r stage leaves the
-// frequencies i mod r in its block i.
+// The frequency at `slot` after a forward transform: a radix-r stage leaves i mod r in its block i.
 pub(crate) const fn frequency(mut n: usize, mut slot: usize) -> usize {
     debug_assert!(slot < n);
     let (mut k, mut step) = (0, 1);
@@ -113,9 +109,8 @@ pub(crate) const fn frequency(mut n: usize, mut slot: usize) -> usize {
     k
 }
 
-// A transform's points from the stages' order to frequency order, or `back`. Of n = a 2^t points,
-// block d holds the frequencies `to[d]` mod a, a q + to[d] at q's bit reversal: each block is put
-// in q's order, then the a blocks interleaved (in one trip where it fits the stack).
+// Stages' order to frequency order, or `back`. Block d of a 2^t holds a q + to[d] at q's bit reversal:
+// each block is bit-reversed, then the a blocks interleaved.
 pub(crate) fn reorder<T: Copy + Send>(buf: &mut [T], back: bool, par: bool, t: &Tuning) {
     let n = buf.len();
     if n < 2 {
@@ -141,9 +136,8 @@ pub(crate) fn reorder<T: Copy + Send>(buf: &mut [T], back: bool, par: bool, t: &
     }
 }
 
-// For each odd part (by its place in `NTT_ODD_PARTS64`), the frequencies mod it that a transform's
-// blocks hold in turn.
-const BLOCK_RESIDUES: [[u8; ODD_MAX]; NTT_ODD_PARTS64.len()] = {
+// Per odd part, the frequencies mod it that a transform's blocks hold in turn.
+pub(crate) const BLOCK_RESIDUES: [[u8; ODD_MAX]; NTT_ODD_PARTS64.len()] = {
     let mut residues = [[0; ODD_MAX]; NTT_ODD_PARTS64.len()];
     let mut part = 0;
     while part < NTT_ODD_PARTS64.len() {
@@ -157,12 +151,11 @@ const BLOCK_RESIDUES: [[u8; ODD_MAX]; NTT_ODD_PARTS64.len()] = {
     residues
 };
 
-// An index of `bits` bits turned about; two shifts, since an index may have no bits.
+// Two shifts, since an index may have no bits.
 const fn turned_bits(q: usize, bits: u32) -> usize {
     q.reverse_bits() >> 1 >> (usize::BITS - 1 - bits)
 }
 
-// The other way: for each odd part, the block that holds each residue.
 const RESIDUE_BLOCKS: [[u8; ODD_MAX]; NTT_ODD_PARTS64.len()] = {
     let mut blocks = [[0; ODD_MAX]; NTT_ODD_PARTS64.len()];
     let mut part = 0;
@@ -177,8 +170,7 @@ const RESIDUE_BLOCKS: [[u8; ODD_MAX]; NTT_ODD_PARTS64.len()] = {
     blocks
 };
 
-// The greatest odd part a size has, which a block's index in a byte holds.
-const ODD_MAX: usize = {
+pub(crate) const ODD_MAX: usize = {
     let (mut most, mut part) = (0, 0);
     while part < NTT_ODD_PARTS64.len() {
         if NTT_ODD_PARTS64[part] > most {
@@ -190,14 +182,12 @@ const ODD_MAX: usize = {
     most
 };
 
-// A bit reversal's tile side in bits (4,096 points through the stack), and the tiles a pool task
-// takes.
+// Tile side in bits (4,096 points on the stack), and tiles per pool task.
 const TILE_LOG: u32 = 6;
 const TILE_GRAIN: usize = 8;
 
-// Each point to the place its index's bits name backward. An index is top, middle and low parts,
-// the ends `side` bits each: one middle's points are a tile of runs, swapped with the turned
-// middle's tile run for run.
+// Bit reversal by tiles: an index is top, middle and low parts; one middle's points are a tile of runs,
+// swapped with the turned middle's tile run for run.
 fn bit_reverse<T: Copy + Send>(x: &mut [T], par: bool, t: &Tuning) {
     let bits = x.len().trailing_zeros();
     debug_assert!(x.len().is_power_of_two());
@@ -214,20 +204,18 @@ fn bit_reverse<T: Copy + Send>(x: &mut [T], par: bool, t: &Tuning) {
     if mid > 1 {
         return tiles(x, (side, mid), &turned, (0, 1 << mid), par, t);
     }
-    // A middle of at most one bit is its own turning: swap in place.
+    // A middle of at most one bit turns to itself: swap in place.
     for b in 0..1usize << mid {
         for u in 0..len {
             for v in u + 1..len {
                 let at = |top: usize, low: usize| (top << (side + mid)) + (b << side) + low;
-                // SAFETY: both are indices of the buffer, and u is not v.
+                // SAFETY: both in bounds, u is not v.
                 unsafe { std::ptr::swap(x.0.add(at(u, turned[v])), x.0.add(at(v, turned[u]))) };
             }
         }
     }
 }
 
-// The tiles of the middles [from, to), each swapped with its pair through the stack, so every
-// access is along a run. Halved across the pool.
 fn tiles<T: Copy + Send>(x: Shared<T>, (side, mid): (u32, u32), turned: &[usize; 1 << TILE_LOG], (from, to): (usize, usize), par: bool, t: &Tuning) {
     if par && to - from > TILE_GRAIN {
         let half = (from + to) / 2;
@@ -243,11 +231,11 @@ fn tiles<T: Copy + Send>(x: Shared<T>, (side, mid): (u32, u32), turned: &[usize;
         if b > pair {
             continue;
         }
-        // SAFETY: a run is `len` points of the buffer and the stack holds a tile. A pair of middles
-        // is taken once, by its lesser.
+        // SAFETY: runs are in the buffer and the stack holds a tile; a pair of middles is taken once,
+        // by its lesser.
         unsafe {
             let run = |a: usize, b: usize| x.0.add((a << (side + mid)) + (b << side));
-            // Past the cache, ask for each run a few runs ahead, a line at a time and at its end.
+            // Past the cache, ask for runs a few ahead.
             let ask = |a: usize, b: usize| {
                 if size_of::<T>() << (2 * side + mid) < ask_from {
                     return;
@@ -262,8 +250,8 @@ fn tiles<T: Copy + Send>(x: Shared<T>, (side, mid): (u32, u32), turned: &[usize;
                 ask(a, b);
                 std::ptr::copy_nonoverlapping(run(a, b), held.add(a << side), len);
             }
-            // Point (a, c) of the pair tile is the one held at (c turned, a turned). A tile that is
-            // its own pair takes them; otherwise the two swap.
+            // Point (a, c) of the pair tile is held at (c turned, a turned); a tile that is its own
+            // pair takes them.
             for a in 0..len {
                 ask(a, pair);
                 let at = run(a, pair);
@@ -286,25 +274,26 @@ fn tiles<T: Copy + Send>(x: Shared<T>, (side, mid): (u32, u32), turned: &[usize;
     }
 }
 
-// The most points of a matrix that go through the stack (30 KB of words), and the most chunks its
-// rows are cut into past that.
+// The most points of a matrix that go through the stack, and the most chunks a row is cut into past
+// that.
 const INTERLEAVE_HELD: usize = 3840;
 const INTERLEAVE_CHUNKS: usize = 256;
 
-// `rows` rows of one length to their columns in turn: point q of row d goes to q rows + to[d] (or
-// back, with `back`). A short matrix goes through the stack (with `turn`, to the column of q
-// turned). A longer one has its rows cut into chunks, moved whole along their permutation's cycles,
-// and the smaller matrices left done the same way.
+// Rows to columns: point q of row d goes to q rows + to[d] (or back). A short matrix goes through the
+// stack (with `turn`, bit-reversing q); a longer one moves chunks along their permutation's cycles.
+// `turn` and `back` stay values: as const generics this was 1-3% slower.
 fn interleave<T: Copy + Send>(x: &mut [T], rows: usize, to: &[u8; ODD_MAX], (turn, back): (bool, bool), par: bool) {
     let len = x.len() / rows;
     if x.len() <= INTERLEAVE_HELD {
         let bits = len.trailing_zeros();
         let mut held = std::mem::MaybeUninit::<[T; INTERLEAVE_HELD]>::uninit();
-        // SAFETY: the matrix is no longer than the buffer.
+        // SAFETY: the matrix fits the buffer.
         let held = unsafe {
             std::ptr::copy_nonoverlapping(x.as_ptr(), held.as_mut_ptr() as *mut T, x.len());
             std::slice::from_raw_parts(held.as_ptr() as *const T, x.len())
         };
+        // By index: as an iterator this was 2-3% slower.
+        #[allow(clippy::needless_range_loop)]
         for d in 0..rows {
             for q in 0..len {
                 let column = if turn { turned_bits(q, bits) } else { q };
@@ -318,7 +307,6 @@ fn interleave<T: Copy + Send>(x: &mut [T], rows: usize, to: &[u8; ODD_MAX], (tur
         }
         return;
     }
-    // The longest rows the stack holds: the chunks' length.
     let reach = 1 << (INTERLEAVE_HELD / rows).ilog2();
     let chunks = (len / reach).min(INTERLEAVE_CHUNKS);
     let chunk = len / chunks;
@@ -326,8 +314,7 @@ fn interleave<T: Copy + Send>(x: &mut [T], rows: usize, to: &[u8; ODD_MAX], (tur
     if back {
         columns(x);
     }
-    // Chunk c of row d (at d chunks + c) goes to c rows + d, or back; each cycle is swapped through
-    // from its start.
+    // Chunk c of row d goes to c rows + d (or back); each cycle swapped through from its start.
     let goes = |at: usize| if back { at % rows * chunks + at / rows } else { at % chunks * rows + at / chunks };
     let mut moved = [0u64; ODD_MAX * INTERLEAVE_CHUNKS / 64];
     for start in 0..rows * chunks {
@@ -367,7 +354,6 @@ pub fn transform32<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tw: &impl NTTTwidl
     ntt_outer::<P, D>(buf, tw, tuning);
 }
 
-// What a 30-bit kernel reads of a tuning.
 #[derive(Clone, Copy)]
 pub(crate) struct Knobs32 {
     leaf_log: u32,
@@ -382,7 +368,7 @@ impl Knobs32 {
     }
 }
 
-// Whether any step of a transform of n points splits. Never off the pool.
+// Whether any step of a transform of n points splits; never off the pool.
 fn splits(mut n: usize, t: &Tuning) -> bool {
     while n > 1 {
         match ntt_radix(n) {
@@ -394,8 +380,7 @@ fn splits(mut n: usize, t: &Tuning) -> bool {
     false
 }
 
-// The smallest core that splits: a quarter of it is whole vectors (the kernels' need, not a speed
-// setting).
+// A quarter of a split core must be whole vectors.
 const CORE_SPLIT_MIN: usize = 256;
 
 #[inline(always)]
@@ -403,7 +388,6 @@ pub(crate) fn core_splits(n: usize, t: &Tuning) -> bool {
     t.splits(n) && n >= CORE_SPLIT_MIN
 }
 
-// A transform's tables: each outer stage's radix (0 for none), w and w', then the core's.
 #[derive(Clone, Copy)]
 struct Tables<'a> {
     outer: [(usize, &'a [u32], &'a [u32]); MAX_STAGES32],
@@ -411,7 +395,7 @@ struct Tables<'a> {
 }
 
 impl<'a> Tables<'a> {
-    // `twiddles::stages`' walk, written out: through it a 60-point transform is 2% slower.
+    // `twiddles::stages`' walk inlined: through it a 60-point transform is 2% slower.
     fn of<P: NTTPrime32>(mut n: usize, tw: &'a impl NTTTwidles32<P>) -> Self {
         let mut outer: [(usize, &[u32], &[u32]); MAX_STAGES32] = [(0, &[], &[]); MAX_STAGES32];
         let mut at = 0;
@@ -426,21 +410,19 @@ impl<'a> Tables<'a> {
     }
 }
 
-// The outermost stage's radix: the largest prime first, 7 (the 60-bit tier's only), then 5, then 3,
-// then the core. A size's stages run in that order, and so do any first few of them.
+// The outermost stage's radix: the largest prime first, 7 (60-bit only), 5, 3, then the core.
 pub(crate) const fn ntt_radix(n: usize) -> usize {
-    if n % 7 == 0 {
+    if n.is_multiple_of(7) {
         7
-    } else if n % 5 == 0 {
+    } else if n.is_multiple_of(5) {
         5
-    } else if n % 3 == 0 {
+    } else if n.is_multiple_of(3) {
         3
     } else {
         2
     }
 }
 
-// A twiddle and its second word (`factor`) across the lanes.
 type Tw<V> = (V, V);
 
 #[inline(always)]
@@ -448,10 +430,9 @@ unsafe fn load_tw<V: Lanes>(w: *const u32, wp: *const u32) -> Tw<V> {
     (V::load(w), V::load(wp))
 }
 
-// The butterflies, in the policy's steps (`Reduce`): forward narrow to narrow, backward wide to
-// wide, each the other's transpose.
+// Butterflies in the policy's steps: forward narrow to narrow, backward wide to wide.
 
-// Half-size 1: its twiddle is 1, so a fold stands in for the multiply.
+// Half-size 1: the twiddle is 1, so a fold stands in for the multiply.
 #[inline(always)]
 pub(crate) fn dif2_unit<V: Lanes>(x: V, y: V, m: &Modulus<V>) -> (V, V) {
     (Red::fold(Red::add(x, y, m), m), Red::fold(Red::sub(x, y, m), m))
@@ -464,9 +445,9 @@ pub(crate) fn dit2_unit<V: Lanes>(x: V, y: V, m: &Modulus<V>) -> (V, V) {
 }
 
 // With g a primitive cube root of one (g^2 = -1 - g):
-//   y0 = x0 + x1 + x2
-//   y1 = (x0 + g x1 + g^2 x2) t1 = ((x0 - x2) + g (x1 - x2)) t1
-//   y2 = (x0 + g^2 x1 + g x2) t2 = ((x0 - x1) - g (x1 - x2)) t2
+// y0 = x0 + x1 + x2
+// y1 = ((x0 - x2) + g (x1 - x2)) t1
+// y2 = ((x0 - x1) - g (x1 - x2)) t2
 #[inline(always)]
 fn dif3<V: Lanes>(x: [V; 3], t: [Tw<V>; 2], g: Tw<V>, m: &Modulus<V>) -> [V; 3] {
     let [x0, x1, x2] = x;
@@ -481,10 +462,8 @@ fn dif3<V: Lanes>(x: [V; 3], t: [Tw<V>; 2], g: Tw<V>, m: &Modulus<V>) -> [V; 3] 
     ]
 }
 
-// With b = x1 t1 and c = x2 t2:
-//   y0 = a + b + c
-//   y1 = a + g b + g^2 c = (a - c) + g (b - c)
-//   y2 = a + g^2 b + g c = (a - b) - g (b - c)
+// With b = x1 t1, c = x2 t2:
+// y0 = a + b + c, y1 = (a - c) + g (b - c), y2 = (a - b) - g (b - c)
 #[inline(always)]
 fn dit3<V: Lanes>(x: [V; 3], t: [Tw<V>; 2], g: Tw<V>, m: &Modulus<V>) -> [V; 3] {
     let a = Red::fold(x[0], m);
@@ -497,14 +476,11 @@ fn dit3<V: Lanes>(x: [V; 3], t: [Tw<V>; 2], g: Tw<V>, m: &Modulus<V>) -> [V; 3] 
     [Red::add(a, sum, m), Red::add(e1, diff, m), Red::sub(e2, diff, m)]
 }
 
-// The radix-5 butterfly's core, for both directions. With g a primitive fifth root, k = [(g +
-// g^4)/2, (g^2 + g^3)/2, (g - g^4)/2, (g^2 - g^3)/2] = [al, be, ga, de], s1 = b + e, s2 = c + d, d1
-// = b - e, d2 = c - d:
-//   a + g b + g^2 c + g^3 d + g^4 e = (a + al s1 + be s2) + (ga d1 + de d2) = u1 + v1, and with
-// g^4, g^3, g^2, g it is u1 - v1
-//   a + g^2 b + g^4 c + g d + g^3 e = (a + be s1 + al s2) + (de d1 - ga d2) = u2 + v2, and its
-// mirror u2 - v2
-// Returns a + b + c + d + e and u1, v1, u2, v2, all narrow, from narrow a..e.
+// Radix-5 core for both directions. k = [(g + g^4)/2, (g^2 + g^3)/2, (g - g^4)/2, (g^2 - g^3)/2],
+// s1 = b + e, s2 = c + d, d1 = b - e, d2 = c - d:
+// u1 = a + k0 s1 + k1 s2, v1 = k2 d1 + k3 d2 (outputs 1 and 4 are u1 +- v1),
+// u2 = a + k1 s1 + k0 s2, v2 = k3 d1 - k2 d2 (outputs 2 and 3 are u2 +- v2).
+// Returns the sum and u1, v1, u2, v2, narrow from narrow inputs.
 #[inline(always)]
 fn radix5_core<V: Lanes>(x: [V; 5], k: [Tw<V>; 4], m: &Modulus<V>) -> [V; 5] {
     let [a, b, c, d, e] = x;
@@ -530,7 +506,7 @@ fn radix5_core<V: Lanes>(x: [V; 5], k: [Tw<V>; 4], m: &Modulus<V>) -> [V; 5] {
     [y0, u1, v1, u2, v2]
 }
 
-// y_i = (sum of x_l g^(i l)) t_i, t_0 = 1.
+// y_i = (sum of x_l g^(i l)) t_i.
 #[inline(always)]
 fn dif5<V: Lanes>(x: [V; 5], t: [Tw<V>; 4], k: [Tw<V>; 4], m: &Modulus<V>) -> [V; 5] {
     let [y0, u1, v1, u2, v2] = radix5_core::<V>(x, k, m);
@@ -563,15 +539,9 @@ fn dit5<V: Lanes>(x: [V; 5], t: [Tw<V>; 4], k: [Tw<V>; 4], m: &Modulus<V>) -> [V
     ]
 }
 
-// One core layer over a block: the butterflies of x[j], y[j] for j in [from, to), a multiple of the
-// lanes.
+// One core layer over a block, j in [from, to).
 #[inline(always)]
-unsafe fn pass_2<V: Lanes, P: NTTPrime32, D: NTTDir>(
-    x: *mut u32,
-    y: *mut u32,
-    (w, wp): (*const u32, *const u32),
-    (from, to): (usize, usize),
-) {
+unsafe fn pass_2<V: Lanes, P: NTTPrime32, D: NTTDir>(x: *mut u32, y: *mut u32, (w, wp): (*const u32, *const u32), (from, to): (usize, usize)) {
     debug_assert!((to - from) % V::N == 0);
     let m = Modulus::<V>::new::<P>();
     let mut j = from;
@@ -589,14 +559,8 @@ unsafe fn pass_2<V: Lanes, P: NTTPrime32, D: NTTDir>(
     }
 }
 
-// A radix-3 stage's butterflies over `buf`'s three legs, j in [from, to).
 #[inline(always)]
-unsafe fn pass_3<V: Lanes, P: NTTPrime32, D: NTTDir>(
-    buf: *mut u32,
-    leg: usize,
-    (w, wp): (*const u32, *const u32),
-    (from, to): (usize, usize),
-) {
+unsafe fn pass_3<V: Lanes, P: NTTPrime32, D: NTTDir>(buf: *mut u32, leg: usize, (w, wp): (*const u32, *const u32), (from, to): (usize, usize)) {
     debug_assert!((to - from) % V::N == 0);
     let m = Modulus::<V>::new::<P>();
     let g = Montgomery::<P>::W3;
@@ -621,9 +585,7 @@ unsafe fn pass_3<V: Lanes, P: NTTPrime32, D: NTTDir>(
     }
 }
 
-// A radix-5 stage's butterflies over `buf`'s five legs, j in [from, to). It reads five point
-// streams and eight twiddle streams, so from legs of `prefetch_from` points it asks for each
-// `prefetch_ahead` ahead itself.
+// Reads five point and eight twiddle streams, so from legs of `prefetch_from` it prefetches itself.
 
 #[inline(always)]
 unsafe fn pass_5<V: Lanes, P: NTTPrime32, D: NTTDir>(
@@ -685,14 +647,9 @@ unsafe fn pass_5<V: Lanes, P: NTTPrime32, D: NTTDir>(
     }
 }
 
-// Two layers at once over four quarters of q points, j in [from, to), on the core's whole tables.
+// Two layers at once over four quarters of q points.
 #[inline(always)]
-unsafe fn pass_4<V: Lanes, P: NTTPrime32, D: NTTDir>(
-    x: *mut u32,
-    q: usize,
-    (w, wp): (*const u32, *const u32),
-    (from, to): (usize, usize),
-) {
+unsafe fn pass_4<V: Lanes, P: NTTPrime32, D: NTTDir>(x: *mut u32, q: usize, (w, wp): (*const u32, *const u32), (from, to): (usize, usize)) {
     debug_assert!((to - from) % V::N == 0);
     let m = Modulus::<V>::new::<P>();
     let (wide, wide_p) = (w.add(2 * q), wp.add(2 * q));
@@ -727,7 +684,7 @@ unsafe fn pass_4<V: Lanes, P: NTTPrime32, D: NTTDir>(
     }
 }
 
-// Half-size H's twiddles, in the lane order `split::<H>` leaves its points in.
+// Half-size H's twiddles in the lane order `split::<H>` leaves.
 #[inline(always)]
 unsafe fn narrow_tw<V: Lanes, const H: usize>((w, wp): (*const u32, *const u32)) -> Tw<V> {
     let mut at = [0u32; 2 * MAX_LANES];
@@ -750,14 +707,8 @@ unsafe fn narrow_tw<V: Lanes, const H: usize>((w, wp): (*const u32, *const u32))
     load_tw::<V>(tw.as_ptr(), twp.as_ptr())
 }
 
-// One layer of half-size H < N on two vectors: split the halves, the butterflies, join.
 #[inline(always)]
-fn narrow_step<V: Lanes, D: NTTDir, const H: usize>(
-    a: V,
-    b: V,
-    t: Tw<V>,
-    m: &Modulus<V>,
-) -> (V, V) {
+fn narrow_step<V: Lanes, D: NTTDir, const H: usize>(a: V, b: V, t: Tw<V>, m: &Modulus<V>) -> (V, V) {
     let (x, y) = V::split::<H>(a, b);
     let (x, y) = match (H, D::INV) {
         (1, false) => dif2_unit::<V>(x, y, m),
@@ -768,15 +719,10 @@ fn narrow_step<V: Lanes, D: NTTDir, const H: usize>(
     V::join::<H>(x, y)
 }
 
-// Every layer of half-size TOP and down over n points, two vectors at a time between one load and
-// one store.
+// Every layer from half-size TOP down, two vectors between one load and one store.
 #[inline(always)]
-unsafe fn narrow_run<V: Lanes, P: NTTPrime32, D: NTTDir, const TOP: usize>(
-    x: *mut u32,
-    n: usize,
-    tw: (*const u32, *const u32),
-) {
-    debug_assert!(TOP < V::N && n % (2 * V::N) == 0);
+unsafe fn narrow_run<V: Lanes, P: NTTPrime32, D: NTTDir, const TOP: usize>(x: *mut u32, n: usize, tw: (*const u32, *const u32)) {
+    debug_assert!(TOP < V::N && n.is_multiple_of(2 * V::N));
     let m = Modulus::<V>::new::<P>();
     let none = (V::splat(0), V::splat(0));
     let t2 = if TOP >= 2 { narrow_tw::<V, 2>(tw) } else { none };
@@ -814,7 +760,6 @@ unsafe fn narrow_run<V: Lanes, P: NTTPrime32, D: NTTDir, const TOP: usize>(
     }
 }
 
-// Half-size 1, a lane at a time.
 #[inline(always)]
 unsafe fn unit_pass_2<P: NTTPrime32, D: NTTDir>(x: *mut u32, n: usize) {
     let m = Modulus::<u32>::new::<P>();
@@ -831,14 +776,8 @@ unsafe fn unit_pass_2<P: NTTPrime32, D: NTTDir>(x: *mut u32, n: usize) {
     }
 }
 
-// Every layer of half-size `top` and down: the layers narrower than a vector.
 #[inline(always)]
-pub(crate) unsafe fn narrow_tail<V: Lanes, P: NTTPrime32, D: NTTDir>(
-    x: *mut u32,
-    n: usize,
-    top: usize,
-    tw: (*const u32, *const u32),
-) {
+pub(crate) unsafe fn narrow_tail<V: Lanes, P: NTTPrime32, D: NTTDir>(x: *mut u32, n: usize, top: usize, tw: (*const u32, *const u32)) {
     if V::N == 1 {
         debug_assert!(top == 1);
         return unit_pass_2::<P, D>(x, n);
@@ -852,14 +791,8 @@ pub(crate) unsafe fn narrow_tail<V: Lanes, P: NTTPrime32, D: NTTDir>(
     }
 }
 
-// Half-size h over every block of m points.
 #[inline(always)]
-pub(crate) unsafe fn single_layer<V: Lanes, P: NTTPrime32, D: NTTDir>(
-    x: *mut u32,
-    m: usize,
-    h: usize,
-    tw: (*const u32, *const u32),
-) {
+pub(crate) unsafe fn single_layer<V: Lanes, P: NTTPrime32, D: NTTDir>(x: *mut u32, m: usize, h: usize, tw: (*const u32, *const u32)) {
     let layer = (tw.0.add(h), tw.1.add(h));
     let mut k = 0;
     while k < m {
@@ -868,14 +801,8 @@ pub(crate) unsafe fn single_layer<V: Lanes, P: NTTPrime32, D: NTTDir>(
     }
 }
 
-// Half-sizes 2q and q over every block of m points.
 #[inline(always)]
-pub(crate) unsafe fn double_layer<V: Lanes, P: NTTPrime32, D: NTTDir>(
-    x: *mut u32,
-    m: usize,
-    q: usize,
-    tw: (*const u32, *const u32),
-) {
+pub(crate) unsafe fn double_layer<V: Lanes, P: NTTPrime32, D: NTTDir>(x: *mut u32, m: usize, q: usize, tw: (*const u32, *const u32)) {
     let mut k = 0;
     while k < m {
         pass_4::<V, P, D>(x.add(k), q, tw, (0, q));
@@ -883,15 +810,14 @@ pub(crate) unsafe fn double_layer<V: Lanes, P: NTTPrime32, D: NTTDir>(
     }
 }
 
-// The core over m points in the cache (at least two vectors): the layers from half-size `wide_from`
-// up in pairs, the narrow ones below, the unit layer last.
+// The core over m cached points: wide layers in pairs, the narrow ones, the unit layer last.
 #[inline(always)]
 unsafe fn leaf_on<V: Lanes, P: NTTPrime32, D: NTTDir>(x: *mut u32, m: usize, tw: (*const u32, *const u32)) {
     debug_assert!(m >= 2 && m >= 2 * V::N || V::N == 1);
     let wide_from = if V::N > 2 { V::N } else { 2 };
     let top = m / 2;
     // An odd one out among the wide layers is the widest.
-    let odd = top >= wide_from && (top / wide_from).trailing_zeros() % 2 == 0;
+    let odd = top >= wide_from && (top / wide_from).trailing_zeros().is_multiple_of(2);
     if !D::INV {
         let mut h = top;
         if odd {
@@ -904,7 +830,6 @@ unsafe fn leaf_on<V: Lanes, P: NTTPrime32, D: NTTDir>(x: *mut u32, m: usize, tw:
         }
         narrow_tail::<V, P, D>(x, m, h, tw);
     } else {
-        // The narrow layers reach to just under `wide_from`, or to the top of a short block.
         let mut h = if top < wide_from { top } else { wide_from / 2 };
         narrow_tail::<V, P, D>(x, m, h, tw);
         h *= 2;
@@ -918,7 +843,6 @@ unsafe fn leaf_on<V: Lanes, P: NTTPrime32, D: NTTDir>(x: *mut u32, m: usize, tw:
     }
 }
 
-// `leaf_on` for any m: a lane at a time where m is under two vectors.
 #[inline(always)]
 pub(crate) unsafe fn leaf<V: Lanes, P: NTTPrime32, D: NTTDir>(x: *mut u32, m: usize, tw: (*const u32, *const u32)) {
     if m < 2 {
@@ -931,8 +855,7 @@ pub(crate) unsafe fn leaf<V: Lanes, P: NTTPrime32, D: NTTDir>(x: *mut u32, m: us
     }
 }
 
-// The log of a core's leaves: a leaf's or half of it, whichever leaves an even count of layers
-// above.
+// A leaf's log: a leaf or half of it, whichever leaves an even count of layers above.
 #[inline(always)]
 pub(crate) const fn leaf_log(log: u32, leaf: u32) -> u32 {
     if log <= leaf {
@@ -942,15 +865,9 @@ pub(crate) const fn leaf_log(log: u32, leaf: u32) -> u32 {
     }
 }
 
-// The core over n points. Past a leaf it goes depth first: a block's two widest layers in one pass,
-// then each quarter. Backward is the reverse.
+// Past a leaf, depth first: a block's two widest layers, then each quarter. Backward the reverse.
 #[inline(always)]
-unsafe fn core_block<V: Lanes, P: NTTPrime32, D: NTTDir>(
-    x: *mut u32,
-    n: usize,
-    tw: (*const u32, *const u32),
-    k: Knobs32,
-) {
+unsafe fn core_block<V: Lanes, P: NTTPrime32, D: NTTDir>(x: *mut u32, n: usize, tw: (*const u32, *const u32), k: Knobs32) {
     debug_assert!(n.is_power_of_two());
     let log = n.trailing_zeros();
     if log <= k.leaf_log {
@@ -962,7 +879,6 @@ unsafe fn core_block<V: Lanes, P: NTTPrime32, D: NTTDir>(
     let mut at = 0;
     while at < n {
         if !D::INV {
-            // Before a leaf, the pass of every block that starts at it, widest first.
             let mut level = 0;
             while level < levels {
                 let len = n >> (2 * level);
@@ -975,7 +891,6 @@ unsafe fn core_block<V: Lanes, P: NTTPrime32, D: NTTDir>(
         leaf::<V, P, D>(x.add(at), leaf_len, tw);
         at += leaf_len;
         if D::INV {
-            // After a leaf, the pass of every block that ends at it, narrowest first.
             let mut level = levels;
             while level > 0 {
                 level -= 1;
@@ -989,26 +904,14 @@ unsafe fn core_block<V: Lanes, P: NTTPrime32, D: NTTDir>(
 }
 
 #[inline(always)]
-unsafe fn core_2_on<V: Lanes, P: NTTPrime32, D: NTTDir>(
-    buf: &mut [u32],
-    w: &[u32],
-    wp: &[u32],
-    k: Knobs32,
-) {
+unsafe fn core_2_on<V: Lanes, P: NTTPrime32, D: NTTDir>(buf: &mut [u32], w: &[u32], wp: &[u32], k: Knobs32) {
     debug_assert!(w.len() >= buf.len() && wp.len() >= buf.len());
     core_block::<V, P, D>(buf.as_mut_ptr(), buf.len(), (w.as_ptr(), wp.as_ptr()), k)
 }
 
-// The core over each block of `len` points. Blocks under two vectors have only narrow layers, taken
-// over all blocks at once; the last points a lane at a time.
+// Blocks under two vectors have only narrow layers, taken over all blocks at once.
 #[inline(always)]
-unsafe fn cores_on<V: Lanes, P: NTTPrime32, D: NTTDir>(
-    x: *mut u32,
-    n: usize,
-    len: usize,
-    tw: (*const u32, *const u32),
-    k: Knobs32,
-) {
+unsafe fn cores_on<V: Lanes, P: NTTPrime32, D: NTTDir>(x: *mut u32, n: usize, len: usize, tw: (*const u32, *const u32), k: Knobs32) {
     if len < 2 {
         return;
     }
@@ -1030,17 +933,18 @@ unsafe fn cores_on<V: Lanes, P: NTTPrime32, D: NTTDir>(
     }
 }
 
-// A whole transform on one thread: forward the outer stages outermost first, then the cores;
-// backward the reverse.
+// One thread: forward the outer stages then the cores; backward the reverse.
 #[inline(always)]
 unsafe fn ntt_on<V: Lanes, P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tables: &Tables, k: Knobs32) {
     let (x, n) = (buf.as_mut_ptr(), buf.len());
-    // lens[i]: the blocks stage i runs over; the last, the core's.
     let mut lens = [n; MAX_STAGES32 + 1];
     let mut i = 0;
     while i < MAX_STAGES32 {
         let radix = tables.outer[i].0;
-        lens[i + 1] = if radix == 0 { lens[i] } else { lens[i] / radix };
+        lens[i + 1] = match lens[i].checked_div(radix) {
+            Some(len) => len,
+            None => lens[i],
+        };
         i += 1;
     }
     let core = lens[MAX_STAGES32];
@@ -1069,9 +973,8 @@ unsafe fn ntt_on<V: Lanes, P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tables: &T
     }
 }
 
-// The butterflies [from, to) of a radix-3 or radix-5 stage over n points: in lanes while whole
-// vectors last, then a lane at a time.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 unsafe fn stage_stretch_on<V: Lanes, P: NTTPrime32, D: NTTDir>(
     x: Shared,
     n: usize,
@@ -1082,7 +985,7 @@ unsafe fn stage_stretch_on<V: Lanes, P: NTTPrime32, D: NTTDir>(
     to: usize,
     k: Knobs32,
 ) {
-    debug_assert!(n % radix == 0 && w.len() == (radix - 1) * (n / radix) && wp.len() == w.len());
+    debug_assert!(n.is_multiple_of(radix) && w.len() == (radix - 1) * (n / radix) && wp.len() == w.len());
     let whole = to - (to - from) % V::N;
     let tw = (w.as_ptr(), wp.as_ptr());
     // Each arm divides by a constant.
@@ -1096,13 +999,7 @@ unsafe fn stage_stretch_on<V: Lanes, P: NTTPrime32, D: NTTDir>(
 }
 
 #[inline(always)]
-pub(crate) unsafe fn stage_on<V: Lanes, P: NTTPrime32, D: NTTDir>(
-    buf: &mut [u32],
-    radix: usize,
-    w: &[u32],
-    wp: &[u32],
-    k: Knobs32,
-) {
+pub(crate) unsafe fn stage_on<V: Lanes, P: NTTPrime32, D: NTTDir>(buf: &mut [u32], radix: usize, w: &[u32], wp: &[u32], k: Knobs32) {
     let n = buf.len();
     let leg = if radix == 3 { n / 3 } else { n / 5 };
     stage_stretch_on::<V, P, D>(Shared(buf.as_mut_ptr()), n, radix, w, wp, 0, leg, k);
@@ -1112,29 +1009,20 @@ by_arch!(pub(crate) fn core_2<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], w: &[u3
 by_arch!(pub(crate) fn stage_stretch<P: NTTPrime32, D: NTTDir>(x: Shared, n: usize, radix: usize, w: &[u32], wp: &[u32], from: usize, to: usize, k: Knobs32) => stage_stretch_on);
 by_arch!(fn ntt_serial<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tables: &Tables<'_>, k: Knobs32) => ntt_on);
 
-// Points shared across the pool: each task takes a stretch no other touches.
+// Shared across the pool: each task has its own stretch.
 #[derive(Clone, Copy)]
 pub(crate) struct Shared<T = u32>(pub(crate) *mut T);
 unsafe impl<T> Send for Shared<T> {}
 unsafe impl<T> Sync for Shared<T> {}
 
-// The butterflies [from, to) of a block's two widest layers, its quarters q points long.
 #[inline(always)]
-unsafe fn double_stretch_on<V: Lanes, P: NTTPrime32, D: NTTDir>(
-    x: Shared,
-    q: usize,
-    w: &[u32],
-    wp: &[u32],
-    from: usize,
-    to: usize,
-) {
+unsafe fn double_stretch_on<V: Lanes, P: NTTPrime32, D: NTTDir>(x: Shared, q: usize, w: &[u32], wp: &[u32], from: usize, to: usize) {
     pass_4::<V, P, D>(x.0, q, (w.as_ptr(), wp.as_ptr()), (from, to))
 }
 
 by_arch!(fn double_stretch<P: NTTPrime32, D: NTTDir>(x: Shared, q: usize, w: &[u32], wp: &[u32], from: usize, to: usize) => double_stretch_on);
 
-// `f` over [0, len) in stretches of at most `grain` across the pool, each but the last whole
-// vectors. At `usize::MAX`, whole where it is.
+// `f` over [0, len) in stretches of at most `grain`, each but the last whole vectors.
 #[inline(always)]
 pub(crate) fn stretches(len: usize, grain: usize, f: &(impl Fn(usize, usize) + Sync)) {
     if len <= grain {
@@ -1145,19 +1033,15 @@ pub(crate) fn stretches(len: usize, grain: usize, f: &(impl Fn(usize, usize) + S
 }
 
 fn halves(from: usize, to: usize, grain: usize, f: &(impl Fn(usize, usize) + Sync)) {
-    // Nothing under two vectors is cut: its half would not end on a vector.
     if to - from <= grain.max(2 * MAX_LANES) {
         return f(from, to);
     }
-    let mid = from + ((to - from) / 2 & !(MAX_LANES - 1));
+    let mid = from + (((to - from) / 2) & !(MAX_LANES - 1));
     join(|| halves(from, mid, grain, f), || halves(mid, to, grain, f));
 }
 
-// How a pass is cut for the pool: `least` points a stretch, and only where that makes `count` of
-// them.
+// `least` points a stretch, only where that makes `count` of them.
 impl Cut {
-    // A pass of `len` points' grain: `usize::MAX` (whole) where it does not split or would be too
-    // few stretches.
     pub(crate) fn grain(&self, len: usize, splits: bool) -> usize {
         if splits && len / self.count >= self.least {
             self.least
@@ -1167,13 +1051,11 @@ impl Cut {
     }
 }
 
-// A light pass's grain over a transform of n points: cut where its core would split.
 pub(crate) fn pool_grain(n: usize, t: &Tuning) -> usize {
     t.cut_light.grain(n, core_splits(n, t))
 }
 
-// `ntt32`'s forward pass: [from, to) brought under p from under 2p, four vectors a turn (one a turn
-// was at the mercy of the loop's placement).
+// `ntt32` forward: under p from under 2p, four vectors a turn.
 #[inline(always)]
 unsafe fn reduce_range<V: Lanes, P: NTTPrime32>(x: *mut u32, (from, to): (usize, usize)) {
     debug_assert!((to - from) % V::N == 0);
@@ -1197,7 +1079,6 @@ unsafe fn reduce_range<V: Lanes, P: NTTPrime32>(x: *mut u32, (from, to): (usize,
     }
 }
 
-// That over a stretch: whole vectors, then a lane at a time.
 #[inline(always)]
 unsafe fn reduce_stretch_on<V: Lanes, P: NTTPrime32>(x: Shared, from: usize, to: usize) {
     let whole = to - (to - from) % V::N;
@@ -1207,16 +1088,9 @@ unsafe fn reduce_stretch_on<V: Lanes, P: NTTPrime32>(x: Shared, from: usize, to:
 
 by_arch!(fn reduce_stretch<P: NTTPrime32>(x: Shared, from: usize, to: usize) => reduce_stretch_on);
 
-// `ntt32`'s backward pass: points j and n - j swap, each times c = 1/n and under p. `front` and
-// `back` face each other; pairs [from, to), a vector of each with its lanes turned.
+// `ntt32` backward: points j and n - j swap, each times 1/n under p.
 #[inline(always)]
-unsafe fn mirror_range<V: Lanes, P: NTTPrime32>(
-    front: *mut u32,
-    back: *mut u32,
-    len: usize,
-    (c, cp): (u32, u32),
-    (from, to): (usize, usize),
-) {
+unsafe fn mirror_range<V: Lanes, P: NTTPrime32>(front: *mut u32, back: *mut u32, len: usize, (c, cp): (u32, u32), (from, to): (usize, usize)) {
     debug_assert!((to - from) % V::N == 0);
     let (p, c, cp) = (V::splat(P::P), V::splat(c), V::splat(cp));
     let mut i = from;
@@ -1240,8 +1114,8 @@ unsafe fn mirror_on<V: Lanes, P: NTTPrime32>(front: &mut [u32], back: &mut [u32]
 
 by_arch!(fn mirror<P: NTTPrime32>(front: &mut [u32], back: &mut [u32], c: u32, cp: u32) => mirror_on);
 
-// A transform's points split as negating the index moves them: the first and an even count's middle
-// stay; between them, two stretches facing each other.
+// Points as negating the index moves them: the first and an even count's middle stay; two stretches
+// face each other.
 fn about_zero<T>(buf: &mut [T]) -> (&mut T, &mut [T], &mut [T], &mut [T]) {
     let (first, rest) = buf.split_first_mut().expect("a transform has a point");
     let pairs = rest.len() / 2;
@@ -1250,7 +1124,6 @@ fn about_zero<T>(buf: &mut [T]) -> (&mut T, &mut [T], &mut [T], &mut [T]) {
     (first, front, middle, back)
 }
 
-// `f` over two facing stretches, cut into pieces of at most `grain` pairs across the pool.
 fn each_facing<T: Send>(front: &mut [T], back: &mut [T], grain: usize, f: &(impl Fn(&mut [T], &mut [T]) + Sync)) {
     let len = front.len();
     if len <= grain.max(1) {
@@ -1261,14 +1134,13 @@ fn each_facing<T: Send>(front: &mut [T], back: &mut [T], grain: usize, f: &(impl
     join(|| each_facing(near, facing_near, grain, f), || each_facing(far, facing_far, grain, f));
 }
 
-// The core where it splits: the two widest layers in stretches, then the quarters side by side.
 fn core_par<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], w: &[u32], wp: &[u32], t: &Tuning) {
     let n = buf.len();
     if !core_splits(n, t) {
         return core_2::<P, D>(buf, w, wp, Knobs32::of(t));
     }
     debug_assert!(n.is_power_of_two() && w.len() >= n && wp.len() >= n);
-    // Butterfly j touches points j, q + j, 2q + j and 3q + j, so stretches share nothing.
+    // Butterfly j touches j, q + j, 2q + j, 3q + j: stretches share nothing.
     let q = n / 4;
     let grain = t.cut_core.grain(q, true);
     let widest = |buf: &mut [u32]| {
@@ -1284,14 +1156,12 @@ fn core_par<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], w: &[u32], wp: &[u32], t:
     }
 }
 
-// The halves of a forward core whose widest layer is done (`load_top`).
 pub(crate) fn core_halves<P: NTTPrime32>(buf: &mut [u32], w: &[u32], wp: &[u32], t: &Tuning) {
     let half = buf.len() / 2;
     each_block(buf, half, core_splits(half, t), 0, &|_, half| core_par::<P, NTTForward>(half, w, wp, t));
 }
 
-// `f` over each block of `len` points with its index (from `at`): in turn, or halved across the
-// pool.
+// `f` over each block with its index: in turn, or halved across the pool.
 fn each_block<T: Send>(buf: &mut [T], len: usize, par: bool, at: usize, f: &(impl Fn(usize, &mut [T]) + Sync)) {
     let blocks = buf.len() / len;
     debug_assert!(buf.len() == blocks * len);
@@ -1309,12 +1179,10 @@ pub fn ntt_one_lane<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tw: &impl NTTTwid
     if buf.len() < 2 {
         return;
     }
-    // SAFETY: the tables are those of a transform of this length.
+    // SAFETY: the tables are this length's.
     unsafe { ntt_on::<u32, P, D>(buf, &Tables::of(buf.len(), tw), Knobs32::of(tuning)) }
 }
 
-// A transform with an outer radix stage and a split: the stage's butterflies, then its blocks side
-// by side.
 fn ntt_outer<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tw: &impl NTTTwidles32<P>, t: &Tuning) {
     let n = buf.len();
     let radix = ntt_radix(n);
@@ -1335,9 +1203,8 @@ fn ntt_outer<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tw: &impl NTTTwidles32<P
     }
 }
 
-// The 60-bit tier. A block of m points is a polynomial mod z^m - c, the whole buffer with c = 1
-// first; each stage splits a block by c's roots, so a twiddle belongs to a block. Forward is radix
-// 7 or 5, then 3, then the core's halvings; backward its transpose.
+// The 60-bit tier. A block of m points is a polynomial mod z^m - c (c = 1 for the whole buffer); each
+// stage splits a block by c's roots, so a twiddle belongs to a block.
 
 /// The 60-bit tier's transform in place mod Q, forward or backward by `D`, residues in and out
 /// (`ntt32`'s contract). Forward's root is `ntt_root64::<Q>(n)`. Its floor is
@@ -1352,52 +1219,46 @@ pub fn ntt64<Q: NTTPrime64, D: NTTDir>(buf: &mut [u64], tw: &impl NTTTwidles64<Q
         let grain = t.cut_last.grain(n, core_splits(n, t));
         if D::INV {
             transform64::<Q, D>(buf, tw, t, 16);
-            // 1 / n: n divides p - 1, and n (p - (p - 1) / n) is n p - (p - 1).
             let c = shoup_of64::<Q>(Q::P - (Q::P - 1) / n as u64);
             let (first, front, middle, back) = about_zero(buf);
             for x in std::iter::once(first).chain(middle) {
                 *x = under(mul_shoup64(*x, c, Q::P), Q::P);
             }
-            each_facing(front, back, grain / 2, &|front, back| on_lanes64::<Q, _>(Mirror { front, back, c }, t.lanes64));
+            each_facing(front, back, grain / 2, &|front, back| on_lanes64::<Q, _>(Mirror { front, back, c }));
         } else {
             transform64::<Q, D>(buf, tw, t, loaded_under(n));
-            pass64::<Q, 1>(buf, grain, Reduced, t);
+            pass64::<Q, 1>(buf, grain, Reduced);
         }
     })
 }
 
-// How many p's a loaded operand or a residue is under: four for a power of two, two for a mixed
-// size.
+// p's a loaded operand is under: 4 for a power of two, 2 for a mixed size.
 pub(crate) const fn loaded_under(n: usize) -> u64 {
     if n.is_power_of_two() { 4 } else { 2 }
 }
 
-// The lazy network `ntt64` is made of. Forward takes [0, 16p) to [0, 16p) (input under `takes` p's,
-// which the first step then need not reduce); backward takes [0, 4p) to [0, 16p), and after forward
-// gives n x[-j].
+// The lazy network: forward [0, 16p) to [0, 16p) (input under `takes` p's); backward [0, 4p) to [0,
+// 16p), giving n x[-j] after forward.
 pub(crate) fn transform64<Q: NTTPrime64, D: NTTDir>(buf: &mut [u64], tw: &impl NTTTwidles64<Q>, t: &Tuning, takes: u64) {
     network64::<Q, D, fn(usize, &mut [u64])>(buf, tw, t, takes, None)
 }
 
-// Fills a transform's input: `fill(slot, out)` writes the points from `slot` on.
+// `fill(slot, out)` writes the input from `slot` on.
 pub(crate) trait Fill64: Fn(usize, &mut [u64]) + Sync {}
 impl<F: Fn(usize, &mut [u64]) + Sync> Fill64 for F {}
 
-// `transform64` forward of `fill`'s points: the first pass takes them a tile at a time, one trip
-// for both.
+// Forward of `fill`'s points, the first pass filling a tile at a time.
 pub(crate) fn transform64_of<Q: NTTPrime64, F: Fill64>(buf: &mut [u64], tw: &impl NTTTwidles64<Q>, t: &Tuning, takes: u64, fill: &F) {
     debug_assert!(fills64(buf.len(), t));
     network64::<Q, NTTForward, F>(buf, tw, t, takes, Some(fill))
 }
 
-// Whether a forward transform fills as its first pass goes: where the load and that pass are both
-// cut for the pool.
+// Whether the first pass fills: where it and the load are both cut for the pool.
 #[inline]
 pub(crate) fn fills64(n: usize, t: &Tuning) -> bool {
     pool_grain(n, t) != usize::MAX
         && match ntt_radix(n) {
-            // A power of two's top pass fills, but not the lone layer of a short odd count.
-            2 => n.trailing_zeros() % 2 == 0 || n >= t.top8_min,
+            2 => n.trailing_zeros().is_multiple_of(2) || n >= t.top8_min,
             _ => t.splits(n),
         }
 }
@@ -1409,15 +1270,11 @@ fn network64<Q: NTTPrime64, D: NTTDir, F: Fill64>(buf: &mut [u64], tw: &impl NTT
     }
 }
 
-// A block of a transform, at `at` of the `blocks` the stages above it leave (the whole transform is
-// block 0 of 1): its own stage, twisted by its frequency's root, then each of its blocks, down to a
-// core. Forward from values under `bound` p's (each step adds to it along the points it does not
-// multiply, which come back down where it would pass 16p, `grows`); only the whole transform's
-// first pass fills.
+// Block `at` of `blocks`: its stage, twisted by its frequency's root, then each sub-block, down to a
+// core. Forward from values under `bound` p's, which `grows` keeps under 16p.
 fn blocks64<Q: NTTPrime64, D: NTTDir, F: Fill64>(x: &mut [u64], tw: &impl NTTTwidles64<Q>, t: &Tuning, (blocks, at): (usize, usize), mut bound: u64, fill: Option<&F>) {
     let (len, whole) = (x.len(), blocks == 1);
     let radix = ntt_radix(len);
-    // A core with no stage above it is the whole transform, mod z^n - 1.
     if radix == 2 {
         let (roots, leaves) = (tw.core(at), tw.leaves(at));
         return if D::INV { core64_bwd::<Q>(x, roots, leaves, t, whole) } else { core64_fwd::<Q, F>(x, roots, leaves, bound, t, whole, fill) };
@@ -1426,33 +1283,28 @@ fn blocks64<Q: NTTPrime64, D: NTTDir, F: Fill64>(x: &mut [u64], tw: &impl NTTTwi
         return trip9_64::<Q, D, F>(x, tw, t, (blocks, at), bound, fill);
     }
     let (freq, grain) = (frequency(blocks, at), stage_grain(radix, len, t));
-    // The whole transform's legs are twisted by one, so forward skips the twist where they come
-    // under 2p.
+    // The whole transform's legs are untwisted, so forward skips the twist where they are under 2p.
     if !D::INV {
         let unit = whole && bound <= 2;
         let fold = grows(&mut bound, stage_adds(radix));
         match fill {
             Some(fill) => first_stage64::<Q, F>(x, radix, (fold, unit), grain, fill, t),
-            None => stage64::<Q, D>(x, radix, blocks, freq, (fold, unit), grain, t),
+            None => stage64::<Q, D>(x, radix, blocks, freq, (fold, unit), grain),
         }
     }
     each_block(x, len / radix, t.splits(len), at * radix, &|at, x| blocks64::<Q, D, fn(usize, &mut [u64])>(x, tw, t, (blocks * radix, at), bound, None));
-    // Backward the whole transform's stage is last: no twist, nothing to keep in range.
     if D::INV {
-        stage64::<Q, D>(x, radix, blocks, freq, (false, whole), grain, t);
+        stage64::<Q, D>(x, radix, blocks, freq, (false, whole), grain);
     }
 }
 
-// Whether a block's radix-3 stage and its thirds' share one trip: where both are radix 3, from
-// `trip9`.
 #[inline(always)]
 fn nines64(len: usize, t: &Tuning) -> bool {
     len >= t.trip9 && ntt_radix(len) == 3 && ntt_radix(len / 3) == 3
 }
 
-// A block's radix-3 stage and its thirds' in one trip (`nine64`), then each of its ninths: the steps
-// `blocks64` takes a level at a time, with the same folds. The whole transform's block (one of
-// one) is `unit` where its legs come under 2p, and backward is the last step.
+// A radix-3 stage and its thirds' in one trip (`nine64`), then each ninth: the same steps and folds as
+// `blocks64`.
 fn trip9_64<Q: NTTPrime64, D: NTTDir, F: Fill64>(
     x: &mut [u64],
     tw: &impl NTTTwidles64<Q>,
@@ -1466,8 +1318,7 @@ fn trip9_64<Q: NTTPrime64, D: NTTDir, F: Fill64>(
     if !D::INV {
         let unit = whole && bound <= 2;
         let (fold, folds) = (grows(&mut bound, stage_adds(3)), grows(&mut bound, stage_adds(3)));
-        // A fold leaves the bound at 12p, so the second stage does not fold too; legs under 2p fold
-        // at neither.
+        // A fold leaves the bound at 12p, so the second stage does not fold too.
         debug_assert!(!(fold && folds) && !(unit && (fold || folds)));
         match (fold, unit, folds) {
             (true, ..) => nine_fwd::<Q, F, true, false, false>(x, grain, roots, fill, t),
@@ -1486,52 +1337,23 @@ fn trip9_64<Q: NTTPrime64, D: NTTDir, F: Fill64>(
     }
 }
 
-// A radix-3 stage whose flags are its type's, as a pass's `FOLD` is: where several passes share a
-// trip, their loops are too many for the compiler to split each on a field, and as fields the
-// fused trip ran 36 instructions a butterfly where a pass runs 30.
-#[derive(Clone, Copy)]
-struct Stage3FwdAs<const FOLD: bool, const UNIT: bool>([[u64; 2]; 2]);
-
-impl<const FOLD: bool, const UNIT: bool> Butterfly64<3> for Stage3FwdAs<FOLD, UNIT> {
-    #[inline(always)]
-    fn on<V: Lanes64, Q: NTTPrime64>(self, x: [V; 3]) -> [V; 3] {
-        Stage3Fwd { rho: self.0, fold: FOLD, unit: UNIT }.on::<V, Q>(x)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Stage3BwdAs<const UNIT: bool>([[u64; 2]; 2]);
-
-impl<const UNIT: bool> Butterfly64<3> for Stage3BwdAs<UNIT> {
-    #[inline(always)]
-    fn on<V: Lanes64, Q: NTTPrime64>(self, x: [V; 3]) -> [V; 3] {
-        Stage3Bwd { rho: self.0, unit: UNIT }.on::<V, Q>(x)
-    }
-}
-
-// The block's twists and its thirds'.
 type Roots9 = ([[u64; 2]; 2], [[[u64; 2]; 2]; 3]);
 
-// The twists of a radix-3 stage of block `at` of `blocks`, and of its thirds'.
 fn roots9<Q: NTTPrime64>(blocks: usize, at: usize) -> Roots9 {
     let twists = |blocks: usize, freq: usize| [unit_root64::<Q>(freq, blocks * 3), unit_root64::<Q>(2 * freq, blocks * 3)];
     (twists(blocks, frequency(blocks, at)), [0, 1, 2].map(|j| twists(blocks * 3, frequency(blocks * 3, at * 3 + j))))
 }
 
-// The trip forward: the block's stage folding as `FOLD` says (`UNIT`: untwisted, legs under 2p),
-// its thirds' as `FOLDS`.
 fn nine_fwd<Q: NTTPrime64, F: Fill64, const FOLD: bool, const UNIT: bool, const FOLDS: bool>(x: &mut [u64], grain: usize, (first, thirds): Roots9, fill: Option<&F>, t: &Tuning) {
-    nine64::<Q, _, _, F>(x, grain, (Stage3FwdAs::<FOLD, UNIT>(first), thirds.map(Stage3FwdAs::<FOLDS, false>)), false, fill, t)
+    nine64::<Q, _, _, F>(x, grain, (Stage3Fwd::<FOLD, UNIT> { rho: first }, thirds.map(|rho| Stage3Fwd::<FOLDS, false> { rho })), false, fill, t)
 }
 
-// The trip backward: the thirds' stages, then the block's (`UNIT`: the last step, untwisted).
 fn nine_bwd<Q: NTTPrime64, const UNIT: bool>(x: &mut [u64], grain: usize, (first, thirds): Roots9, t: &Tuning) {
-    nine64::<Q, _, _, fn(usize, &mut [u64])>(x, grain, (Stage3BwdAs::<UNIT>(first), thirds.map(Stage3BwdAs::<false>)), true, None, t)
+    nine64::<Q, _, _, fn(usize, &mut [u64])>(x, grain, (Stage3Bwd::<UNIT> { rho: first }, thirds.map(|rho| Stage3Bwd::<false> { rho })), true, None, t)
 }
 
-// A block's radix-3 stage (`first`) and its thirds' (`thirds`) in one trip, a tile of its ninths at
-// a time: the same steps in the same order as a trip each. Forward the block's stage first, filling
-// each tile first where `fill` says; backward its thirds' first.
+// A radix-3 stage (`first`) and its thirds' in one trip, a tile of ninths at a time: the same steps as
+// a trip each. Forward the block's stage first; backward its thirds' first.
 fn nine64<Q: NTTPrime64, A: Butterfly64<3> + Sync, B: Butterfly64<3> + Sync, F: Fill64>(
     x: &mut [u64],
     grain: usize,
@@ -1547,31 +1369,29 @@ fn nine64<Q: NTTPrime64, A: Butterfly64<3> + Sync, B: Butterfly64<3> + Sync, F: 
         }
         let [x0, x1, x2, x3, x4, x5, x6, x7, x8] = tile;
         if inv {
-            sweep64::<Q, 3>([&mut *x0, &mut *x1, &mut *x2], thirds[0], t);
-            sweep64::<Q, 3>([&mut *x3, &mut *x4, &mut *x5], thirds[1], t);
-            sweep64::<Q, 3>([&mut *x6, &mut *x7, &mut *x8], thirds[2], t);
+            sweep64::<Q, 3>([&mut *x0, &mut *x1, &mut *x2], thirds[0]);
+            sweep64::<Q, 3>([&mut *x3, &mut *x4, &mut *x5], thirds[1]);
+            sweep64::<Q, 3>([&mut *x6, &mut *x7, &mut *x8], thirds[2]);
         }
-        // The block's stage: leg i of it is ninths 3 i to 3 i + 2, so its butterflies meet ninths
-        // j, 3 + j and 6 + j.
-        sweep64::<Q, 3>([&mut *x0, &mut *x3, &mut *x6], first, t);
-        sweep64::<Q, 3>([&mut *x1, &mut *x4, &mut *x7], first, t);
-        sweep64::<Q, 3>([&mut *x2, &mut *x5, &mut *x8], first, t);
+        // Leg i is ninths 3i to 3i + 2: butterflies meet ninths j, 3 + j, 6 + j.
+        sweep64::<Q, 3>([&mut *x0, &mut *x3, &mut *x6], first);
+        sweep64::<Q, 3>([&mut *x1, &mut *x4, &mut *x7], first);
+        sweep64::<Q, 3>([&mut *x2, &mut *x5, &mut *x8], first);
         if !inv {
-            sweep64::<Q, 3>([x0, x1, x2], thirds[0], t);
-            sweep64::<Q, 3>([x3, x4, x5], thirds[1], t);
-            sweep64::<Q, 3>([x6, x7, x8], thirds[2], t);
+            sweep64::<Q, 3>([x0, x1, x2], thirds[0]);
+            sweep64::<Q, 3>([x3, x4, x5], thirds[1]);
+            sweep64::<Q, 3>([x6, x7, x8], thirds[2]);
         }
     });
 }
 
-// The stretches a radix stage's legs are cut into across the pool, where its blocks split.
 #[inline(always)]
 fn stage_grain(radix: usize, len: usize, t: &Tuning) -> usize {
     t.cut_stage.grain(len / radix, t.splits(len))
 }
 
-// Whether the points a step does not multiply come down before a step adding `by` p's (to 8p, or 4p
-// before radix 7's twelve). Moves the bound on.
+// Whether unmultiplied points come down before a step adding `by` p's (to 8p, or 4p before radix 7).
+// Moves the bound on.
 #[inline(always)]
 fn grows(bound: &mut u64, by: u64) -> bool {
     let fold = *bound + by > 16;
@@ -1582,39 +1402,27 @@ fn grows(bound: &mut u64, by: u64) -> bool {
     fold
 }
 
-// The p's a radix stage adds to its unmultiplied leg's bound: two per other leg.
 #[inline(always)]
 fn stage_adds(radix: usize) -> u64 {
     2 * (radix as u64 - 1)
 }
 
-// The network a level at a time, as the device runs it (`gpu.rs`): the passes `blocks64`,
-// `core64_fwd` and `block64_fwd` make (backward their transposes), each with its flags, every block
-// of a level taking the same. A device that runs these butterflies on the same words leaves the
-// CPU's words, however it groups them into passes. `trip`, `trip9`, `leaf64`, `tile64` and `lanes64`
-// only regroup them and change no word, so they are not in the list.
+// The network a level at a time, as the device runs it: the passes `blocks64`, `core64_fwd` and
+// `block64_fwd` make, with their flags. `trip`, `trip9`, `leaf64`, `tile64` and the lanes only regroup
+// them.
 #[cfg(any(test, feature = "wgpu"))]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Step64 {
-    // A radix stage on every block the levels above leave. Forward, `fold` brings leg 0 down first,
-    // and `unit` (the whole transform's, its legs under 2p) leaves them untwisted. Backward, `unit`
-    // is the whole transform's: its last step.
     Stage { radix: u32, fold: bool, unit: bool },
-    // The whole transform's top three layers in one trip (`top8_fwd`), from `top8_min` points at an
-    // odd count of layers.
     Top8 { fold: bool },
-    // The whole transform's top two layers (`Pass4FwdUnit`), or its lone top layer (`Pass2FwdUnit`).
     Pass4Unit { fold: bool },
     Pass2Unit { fold: bool },
-    // The lone top layer of a core that is not the whole transform, or is two points (`Pass2Fwd`).
     Pass2 { fold: bool },
-    // Two layers of every block (`Pass4Fwd`).
     Pass4 { fold: bool },
 }
 
 #[cfg(any(test, feature = "wgpu"))]
 impl Step64 {
-    // The core's layers it takes; a stage takes none.
     pub(crate) const fn layers(self) -> u32 {
         match self {
             Step64::Stage { .. } => 0,
@@ -1624,7 +1432,6 @@ impl Step64 {
         }
     }
 
-    // A stage's radix; a core step has none.
     #[cfg(feature = "wgpu")]
     pub(crate) const fn radix(self) -> Option<u32> {
         match self {
@@ -1634,10 +1441,8 @@ impl Step64 {
     }
 }
 
-// The steps of a transform of n points, outermost first, as forward runs them (backward runs them
-// the other way about). Forward from values under `takes` p's, each fold where `grows` puts it.
-// Backward (`inv`, which takes values under 4p whatever `takes` says) no folds, and `unit` the whole
-// transform's stage, which it runs last.
+// The steps of a transform, outermost first, as forward runs them. Forward from values under `takes`
+// p's, folding where `grows` says; backward (`inv`, from 4p) no folds.
 #[cfg(any(test, feature = "wgpu"))]
 pub(crate) fn steps64(n: usize, takes: u64, inv: bool, t: &Tuning) -> Vec<Step64> {
     let mut steps = Vec::new();
@@ -1689,9 +1494,8 @@ pub(crate) fn steps64(n: usize, takes: u64, inv: bool, t: &Tuning) -> Vec<Step64
     steps
 }
 
-// Each outer stage's twists, outermost first: block `at` of the `blocks` above a stage of radix r
-// twists leg l (1 to r - 1) by w^(f l), w the primitive (blocks r)-th root and f the block's
-// frequency, as `stage64` does. At [at (r - 1) + l - 1] of the stage's list.
+// Each outer stage's twists: block `at` twists leg l by w^(f l), w the primitive (blocks r)-th root, f
+// its frequency; at [at (r - 1) + l - 1].
 #[cfg(any(test, feature = "wgpu"))]
 pub(crate) fn stage_twists64<Q: NTTPrime64>(n: usize) -> Vec<Vec<[u64; 2]>> {
     let (mut len, mut blocks, mut levels) = (n.max(1), 1, Vec::new());
@@ -1707,9 +1511,7 @@ pub(crate) fn stage_twists64<Q: NTTPrime64>(n: usize) -> Vec<Vec<[u64; 2]>> {
     levels
 }
 
-// The steps run a level at a time over every block, each stage's twists from `stage_twists64` and
-// each core step's roots at [2^D + i] of its outer block's table for block i at depth D: what the
-// device does, on the CPU's butterflies, backward the steps the other way about.
+// The steps a level at a time over every block, as the device runs them on the CPU's butterflies.
 #[cfg(test)]
 pub(crate) fn run_steps64<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], tw: &impl NTTTwidles64<Q>, steps: &[Step64], t: &Tuning) {
     let n = x.len();
@@ -1718,8 +1520,6 @@ pub(crate) fn run_steps64<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], tw: &impl NTT
     }
     let (core, twists) = (1usize << n.trailing_zeros(), stage_twists64::<Q>(n));
     let odd = n / core;
-    // Each step's place: the blocks above a stage, and its level among the stages; the layers of
-    // the core above a core step.
     let (mut blocks, mut level, mut depth, mut places) = (1usize, 0usize, 0u32, Vec::new());
     for step in steps {
         places.push((blocks, level, depth));
@@ -1738,14 +1538,14 @@ pub(crate) fn run_steps64<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], tw: &impl NTT
             let r = radix as usize;
             for (at, block) in x.chunks_exact_mut(n / blocks).enumerate() {
                 let rho = |l: usize| twists[level][at * (r - 1) + l - 1];
-                match (r, D::INV) {
-                    (3, false) => pass64::<Q, 3>(block, one, Stage3Fwd { rho: [rho(1), rho(2)], fold, unit }, t),
-                    (3, true) => pass64::<Q, 3>(block, one, Stage3Bwd { rho: [rho(1), rho(2)], unit }, t),
-                    (5, false) => pass64::<Q, 5>(block, one, Stage5Fwd::of::<Q>([rho(1), rho(2), rho(3), rho(4)], fold, unit), t),
-                    (5, true) => pass64::<Q, 5>(block, one, Stage5Bwd::of::<Q>([rho(1), rho(2), rho(3), rho(4)], unit), t),
-                    (_, false) => pass64::<Q, 7>(block, one, Stage7Fwd::of::<Q>(fold, unit), t),
-                    (_, true) => pass64::<Q, 7>(block, one, Stage7Bwd::of::<Q>(), t),
-                }
+                typed!(F = fold, U = unit => match (r, D::INV) {
+                    (3, false) => pass64::<Q, 3>(block, one, Stage3Fwd::<{ F::ON }, { U::ON }> { rho: [rho(1), rho(2)] }),
+                    (3, true) => pass64::<Q, 3>(block, one, Stage3Bwd::<{ U::ON }> { rho: [rho(1), rho(2)] }),
+                    (5, false) => pass64::<Q, 5>(block, one, Stage5Fwd::<{ F::ON }, { U::ON }>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
+                    (5, true) => pass64::<Q, 5>(block, one, Stage5Bwd::<{ U::ON }>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
+                    (_, false) => pass64::<Q, 7>(block, one, Stage7Fwd::<{ F::ON }, { U::ON }>::of::<Q>()),
+                    (_, true) => pass64::<Q, 7>(block, one, Stage7Bwd::of::<Q>()),
+                })
             }
             continue;
         }
@@ -1755,20 +1555,15 @@ pub(crate) fn run_steps64<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], tw: &impl NTT
             let four = |i: usize| [roots[m + i], roots[2 * (m + i)], roots[2 * (m + i) + 1]];
             for (i, block) in part.chunks_exact_mut(core >> depth).enumerate() {
                 match (step, D::INV) {
-                    (Step64::Pass4 { fold: true }, false) => pass64::<Q, 4>(block, one, Pass4Fwd::<true> { roots: four(i) }, t),
-                    (Step64::Pass4 { fold: false }, false) => pass64::<Q, 4>(block, one, Pass4Fwd::<false> { roots: four(i) }, t),
-                    (Step64::Pass4 { .. }, true) => pass64::<Q, 4>(block, one, Pass4Bwd { roots: four(i) }, t),
-                    (Step64::Pass2 { fold: true }, false) => pass64::<Q, 2>(block, one, Pass2Fwd::<true> { s: roots[m + i] }, t),
-                    (Step64::Pass2 { fold: false }, false) => pass64::<Q, 2>(block, one, Pass2Fwd::<false> { s: roots[m + i] }, t),
-                    (Step64::Pass2 { .. }, true) => pass64::<Q, 2>(block, one, Pass2Bwd { s: roots[m + i] }, t),
-                    (Step64::Pass4Unit { fold: true }, false) => pass64::<Q, 4>(block, one, Pass4FwdUnit::<true> { u1: roots[3] }, t),
-                    (Step64::Pass4Unit { fold: false }, false) => pass64::<Q, 4>(block, one, Pass4FwdUnit::<false> { u1: roots[3] }, t),
-                    (Step64::Pass4Unit { .. }, true) => pass64::<Q, 4>(block, one, Pass4BwdUnit { u1: roots[3] }, t),
-                    (Step64::Pass2Unit { fold: true }, false) => pass64::<Q, 2>(block, one, Pass2FwdUnit::<true>, t),
-                    (Step64::Pass2Unit { fold: false }, false) => pass64::<Q, 2>(block, one, Pass2FwdUnit::<false>, t),
-                    (Step64::Pass2Unit { .. }, true) => pass64::<Q, 2>(block, one, Pass2BwdUnit, t),
-                    (Step64::Top8 { fold: true }, false) => top8_fwd::<Q, fn(usize, &mut [u64]), true>(block, roots, one, None, t),
-                    (Step64::Top8 { fold: false }, false) => top8_fwd::<Q, fn(usize, &mut [u64]), false>(block, roots, one, None, t),
+                    (Step64::Pass4 { fold }, false) => typed!(F = fold => pass64::<Q, 4>(block, one, Pass4Fwd::<{ F::ON }> { roots: four(i) })),
+                    (Step64::Pass4 { .. }, true) => pass64::<Q, 4>(block, one, Pass4Bwd { roots: four(i) }),
+                    (Step64::Pass2 { fold }, false) => typed!(F = fold => pass64::<Q, 2>(block, one, Pass2Fwd::<{ F::ON }> { s: roots[m + i] })),
+                    (Step64::Pass2 { .. }, true) => pass64::<Q, 2>(block, one, Pass2Bwd { s: roots[m + i] }),
+                    (Step64::Pass4Unit { fold }, false) => typed!(F = fold => pass64::<Q, 4>(block, one, Pass4FwdUnit::<{ F::ON }> { u1: roots[3] })),
+                    (Step64::Pass4Unit { .. }, true) => pass64::<Q, 4>(block, one, Pass4BwdUnit { u1: roots[3] }),
+                    (Step64::Pass2Unit { fold }, false) => typed!(F = fold => pass64::<Q, 2>(block, one, Pass2FwdUnit::<{ F::ON }>)),
+                    (Step64::Pass2Unit { .. }, true) => pass64::<Q, 2>(block, one, Pass2BwdUnit),
+                    (Step64::Top8 { fold }, false) => typed!(F = fold => top8_fwd::<Q, fn(usize, &mut [u64]), { F::ON }>(block, roots, one, None, t)),
                     (Step64::Top8 { .. }, true) => top8_bwd::<Q>(block, roots, one, t),
                     (Step64::Stage { .. }, _) => unreachable!(),
                 }
@@ -1777,21 +1572,18 @@ pub(crate) fn run_steps64<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], tw: &impl NTT
     }
 }
 
-// x under 2 kp, brought under kp.
 #[inline(always)]
 pub(crate) fn under(x: u64, kp: u64) -> u64 {
     x.min(x.wrapping_sub(kp))
 }
 
-// x cut into N legs of one length.
 #[inline(always)]
 fn legs64<const N: usize>(x: &mut [u64]) -> [&mut [u64]; N] {
     let mut legs = x.chunks_exact_mut(x.len() / N);
     std::array::from_fn(|_| legs.next().unwrap())
 }
 
-// `f` over legs of one length, cut at the same places into stretches of at most `grain` across the
-// pool, each with its start (from `at`).
+// `f` over legs cut at the same places into stretches of at most `grain`, each with its start.
 pub(crate) fn each_stretch<const N: usize>(legs: [&mut [u64]; N], grain: usize, at: usize, f: &(impl Fn(usize, [&mut [u64]; N]) + Sync)) {
     let len = legs[0].len();
     if len <= grain {
@@ -1805,32 +1597,23 @@ pub(crate) fn each_stretch<const N: usize>(legs: [&mut [u64]; N], grain: usize, 
     join(|| each_stretch(left, grain, at, f), || each_stretch(right, grain, at + len / 2, f));
 }
 
-// One butterfly across N legs, on a word or a vector of each; every form does the same steps.
+// One butterfly across N legs, on a word or a vector of each.
 pub(crate) trait Butterfly64<const N: usize>: Copy {
     fn on<V: Lanes64, Q: NTTPrime64>(self, x: [V; N]) -> [V; N];
 }
 
-// p, 2p, 4p and 8p in every lane.
 #[inline(always)]
 pub(crate) fn multiples<V: Lanes64, Q: NTTPrime64>() -> [V; 4] {
     [V::splat(Q::P), V::splat(2 * Q::P), V::splat(4 * Q::P), V::splat(8 * Q::P)]
 }
 
-// x times a root every lane shares, in [0, 2p).
 #[inline(always)]
 fn mul<V: Lanes64>(x: V, w: [u64; 2], p: V) -> V {
     shoup_on(x, splat2(w), p)
 }
 
-// A butterfly over N legs' points from `at`, V::N at a time while they last. Returns where it
-// stops.
 #[inline(always)]
-unsafe fn lanes_on<V: Lanes64, Q: NTTPrime64, const N: usize>(
-    legs: [*mut u64; N],
-    mut at: usize,
-    len: usize,
-    step: impl Butterfly64<N>,
-) -> usize {
+unsafe fn lanes_on<V: Lanes64, Q: NTTPrime64, const N: usize>(legs: [*mut u64; N], mut at: usize, len: usize, step: impl Butterfly64<N>) -> usize {
     let end = at + (len - at) / V::N * V::N;
     while at < end {
         let mut x = [V::splat(0); N];
@@ -1846,7 +1629,6 @@ unsafe fn lanes_on<V: Lanes64, Q: NTTPrime64, const N: usize>(
     at
 }
 
-// A butterfly over every point of N legs: vectors, then the narrower lanes, then words.
 #[inline(always)]
 pub(crate) unsafe fn sweep_on<V: Lanes64, Q: NTTPrime64, const N: usize>(legs: [&mut [u64]; N], step: impl Butterfly64<N>) {
     let len = legs[0].len();
@@ -1873,14 +1655,12 @@ impl<Q: NTTPrime64, B: Butterfly64<N>, const N: usize> Kernel64<Q> for Sweep<'_,
     }
 }
 
-// A butterfly over a block's N legs, in stretches of `grain` across the pool.
-fn pass64<Q: NTTPrime64, const N: usize>(x: &mut [u64], grain: usize, step: impl Butterfly64<N> + Sync, t: &Tuning) {
-    each_stretch(legs64::<N>(x), grain, 0, &|_, legs| on_lanes64::<Q, _>(Sweep { legs, step }, t.lanes64));
+pub(crate) fn pass64<Q: NTTPrime64, const N: usize>(x: &mut [u64], grain: usize, step: impl Butterfly64<N> + Sync) {
+    each_stretch(legs64::<N>(x), grain, 0, &|_, legs| on_lanes64::<Q, _>(Sweep { legs, step }));
 }
 
-// `ntt64`'s forward pass: a point under 16p brought under p.
 #[derive(Clone, Copy)]
-struct Reduced;
+pub(crate) struct Reduced;
 
 impl Butterfly64<1> for Reduced {
     #[inline(always)]
@@ -1891,7 +1671,6 @@ impl Butterfly64<1> for Reduced {
     }
 }
 
-// `ntt64`'s backward pass: points j and n - j swap, each times c = 1/n and under p.
 struct Mirror<'a> {
     front: &'a mut [u64],
     back: &'a mut [u64],
@@ -1913,7 +1692,6 @@ impl<Q: NTTPrime64> Kernel64<Q> for Mirror<'_> {
     }
 }
 
-// The pairs from `at` on, a vector of each with its lanes turned, while whole vectors last.
 #[inline(always)]
 unsafe fn mirror_lanes<V: Lanes64, Q: NTTPrime64>(front: *mut u64, back: *mut u64, mut at: usize, len: usize, c: [u64; 2]) -> usize {
     let (c, p) = (splat2::<V>(c), V::splat(Q::P));
@@ -1927,28 +1705,21 @@ unsafe fn mirror_lanes<V: Lanes64, Q: NTTPrime64>(front: *mut u64, back: *mut u6
     at
 }
 
-// The length-3 transform across the legs: x0 under B and t1, t2 under 2p, to values under B + 4p.
-// With `WIDE` the t come under 4p, as backward has them, and the values are under B + 8p: the
-// product takes any word, so nothing needs bringing into range first.
+// Length-3 transform: x0 under B, t under 2p (4p with `WIDE`), to values under B + 4p (B + 8p).
 #[inline(always)]
 fn dft3<V: Lanes64, Q: NTTPrime64, const WIDE: bool>(x0: V, t1: V, t2: V) -> [V; 3] {
     let [p, p2, p4, _] = multiples::<V, Q>();
-    // What a t is under, and what a t and a product are under together.
     let (one, both) = if WIDE { (p4, V::splat(6 * Q::P)) } else { (p2, p4) };
     debug_assert!(x0.top() < if WIDE { 8 } else { 12 } * Q::P && t1.top().max(t2.top()) < if WIDE { 4 } else { 2 } * Q::P);
-    // The primitive cube root, w_135^45.
     let m = mul(t1.vadd(one).vsub(t2), Q::W135[45], p);
     [x0.vadd(t1).vadd(t2), x0.vadd(one).vsub(t2).vadd(m), x0.vadd(both).vsub(t1).vsub(m)]
 }
 
-// The length-5 transform across the legs (`K5`): x0 under B and four t under 2p, to values under B
-// + 8p. The constants and p's multiples come as the butterfly's words (`k`, `m`): as constants of
-// the code the twisted loops, short of registers, built them again every turn.
-// With `WIDE` the t come under 4p, as backward has them: a product takes any word, so only the
-// sums' total, which leg 0's output takes, is brought back under 8p, one fold for four.
+// Length-5 transform (`K5`): x0 under B, t under 2p, to values under B + 8p. Constants come as words:
+// as code constants the loop rebuilt them each turn. With `WIDE` the t are under 4p; only the sums'
+// total is brought back under 8p.
 #[inline(always)]
 fn dft5<V: Lanes64, Q: NTTPrime64, const WIDE: bool>(x0: V, [t1, t2, t3, t4]: [V; 4], k: &[[u64; 2]; 5], [p, p2, p4, p8]: [V; 4]) -> [V; 5] {
-    // What a t is under, and a sum or a difference of two.
     let (one, two) = if WIDE { (p4, p8) } else { (p2, p4) };
     debug_assert!(x0.top() < 8 * Q::P && t1.top().max(t2.top()).max(t3.top()).max(t4.top()) < if WIDE { 4 } else { 2 } * Q::P);
     let (a1, a2) = (t1.vadd(t4), t2.vadd(t3));
@@ -1963,19 +1734,13 @@ fn dft5<V: Lanes64, Q: NTTPrime64, const WIDE: bool>(x0: V, [t1, t2, t3, t4]: [V
     [x0.vadd(s), v1.vadd(q1), v2.vadd(q2), v2.vadd(p4).vsub(q2), v1.vadd(p4).vsub(q1)]
 }
 
-// The length-7 transform across the legs (`K7`): x0 under B (at most 4p) and six t under 2p, to
-// values under B + 12p. The pair sums (a) and differences (b) each meet three constants as a
-// circulant, done as its mean and three products on differences: eight products, no correction
-// between.
-// With `WIDE` the t come under 4p, as backward has them. Products take any word, so only what adds
-// to leg 0 needs range: the sums' total kept under 8p by two conditional subtracts, the
-// differences' under 16p by one.
-// The constants come as words (`k`, and forward 4p and 6p) rather than `Q::K7`: this loop is short
-// of registers, and as code constants they were rebuilt every turn.
+// Length-7 transform (`K7`): x0 under B (at most 4p), t under 2p, to values under B + 12p. Pair sums
+// and differences each meet three constants as a circulant: its mean and three products, eight in all.
+// With `WIDE` the t are under 4p: the sums' total is kept under 8p, the differences' under 16p.
+// Constants are words: as code constants they were rebuilt every turn.
 #[inline(always)]
 fn dft7<V: Lanes64, Q: NTTPrime64, const WIDE: bool>(x0: V, [t1, t2, t3, t4, t5, t6]: [V; 6], k: &[[u64; 2]; 8], [p4, p6]: [V; 2]) -> [V; 7] {
     let [p, p2, _, p8] = multiples::<V, Q>();
-    // What a t is under, and a sum or a difference of two.
     let (one, two) = if WIDE { (p4, p8) } else { (p2, p4) };
     debug_assert!(x0.top() < 4 * Q::P);
     debug_assert!(t1.top().max(t2.top()).max(t3.top()).max(t4.top()).max(t5.top()).max(t6.top()) < if WIDE { 4 } else { 2 } * Q::P);
@@ -1986,12 +1751,12 @@ fn dft7<V: Lanes64, Q: NTTPrime64, const WIDE: bool>(x0: V, [t1, t2, t3, t4, t5,
     } else {
         (a1.vadd(a2).vadd(a3), b1.vadd(b2).vadd(b3))
     };
-    // What outputs k and 7 - k share, under B + 6p.
+    // Shared by outputs k and 7 - k, under B + 6p.
     let u = x0.vadd(mul(sum, k[0], p));
     let (m13, m23) = (mul(a1.vadd(two).vsub(a3), k[1], p), mul(a2.vadd(two).vsub(a3), k[2], p));
     let m12 = mul(a1.vadd(two).vsub(a2), k[3], p);
     let (g1, g2, g3) = (u.vadd(m13).vadd(m23), u.vadd(p4).vsub(m12).vsub(m13), u.vadd(m12).vadd(p2).vsub(m23));
-    // What they differ by, under 6p.
+    // Their difference, under 6p.
     let v = mul(dif, k[4], p);
     let (n13, n23) = (mul(b1.vadd(two).vsub(b3), k[5], p), mul(b2.vadd(two).vsub(b3), k[6], p));
     let n12 = mul(b1.vadd(two).vsub(b2), k[7], p);
@@ -2007,44 +1772,38 @@ fn dft7<V: Lanes64, Q: NTTPrime64, const WIDE: bool>(x0: V, [t1, t2, t3, t4, t5,
     ]
 }
 
-// A radix-3 stage forward: legs 1 and 2 twisted by the block's root and its square, then the
-// transform across the legs. `fold` brings leg 0 under 8p first; `unit` is the outermost stage,
-// whose legs are under 2p and untwisted.
+// Radix-3 forward: legs 1, 2 twisted, then the transform. `FOLD` brings leg 0 under 8p first; `UNIT` is
+// the outermost stage (untwisted, legs under 2p).
 #[derive(Clone, Copy)]
-struct Stage3Fwd {
+struct Stage3Fwd<const FOLD: bool, const UNIT: bool> {
     rho: [[u64; 2]; 2],
-    fold: bool,
-    unit: bool,
 }
 
-impl Butterfly64<3> for Stage3Fwd {
+impl<const FOLD: bool, const UNIT: bool> Butterfly64<3> for Stage3Fwd<FOLD, UNIT> {
     #[inline(always)]
     fn on<V: Lanes64, Q: NTTPrime64>(self, [x0, x1, x2]: [V; 3]) -> [V; 3] {
-        if self.unit {
+        if UNIT {
             return dft3::<V, Q, false>(x0, x1, x2);
         }
         let [p, _, _, p8] = multiples::<V, Q>();
-        let leg0 = if self.fold { x0.under(p8) } else { x0 };
+        let leg0 = if FOLD { x0.under(p8) } else { x0 };
         dft3::<V, Q, false>(leg0, mul(x1, self.rho[0], p), mul(x2, self.rho[1], p))
     }
 }
 
-// Its transpose: legs under 4p in, taken as they come (`dft3`'s `WIDE`); after the transform they
-// are twisted and leg 0, under 12p, brought under 4p. `unit` is the last step: no twist, its legs
-// brought under 2p first and left under 8p (taken as they come, that loop read 9 to 16% slower for
-// six instructions fewer).
+// Its transpose: legs under 4p in; leg 0 (12p) brought under 4p. `UNIT` is the last step: legs brought
+// under 2p first (taken as they come it was 9-16% slower).
 #[derive(Clone, Copy)]
-struct Stage3Bwd {
+struct Stage3Bwd<const UNIT: bool> {
     rho: [[u64; 2]; 2],
-    unit: bool,
 }
 
-impl Butterfly64<3> for Stage3Bwd {
+impl<const UNIT: bool> Butterfly64<3> for Stage3Bwd<UNIT> {
     #[inline(always)]
     fn on<V: Lanes64, Q: NTTPrime64>(self, [x0, x1, x2]: [V; 3]) -> [V; 3] {
         let [p, p2, p4, p8] = multiples::<V, Q>();
         debug_assert!(x0.top().max(x1.top()).max(x2.top()) < 4 * Q::P);
-        if self.unit {
+        if UNIT {
             return dft3::<V, Q, false>(x0, x1.under(p2), x2.under(p2));
         }
         let [z0, z1, z2] = dft3::<V, Q, true>(x0, x1, x2);
@@ -2052,60 +1811,55 @@ impl Butterfly64<3> for Stage3Bwd {
     }
 }
 
-// The same of radix 5, on the block's root to the first four powers. `k` is `K5` and `m` p, 2p, 4p
-// and 8p, as words (`dft5`).
+// The same of radix 5; `k` and `m` as words (`dft5`).
 #[derive(Clone, Copy)]
-struct Stage5Fwd {
+struct Stage5Fwd<const FOLD: bool, const UNIT: bool> {
     rho: [[u64; 2]; 4],
     k: [[u64; 2]; 5],
     m: [u64; 4],
-    fold: bool,
-    unit: bool,
 }
 
-impl Stage5Fwd {
-    fn of<Q: NTTPrime64>(rho: [[u64; 2]; 4], fold: bool, unit: bool) -> Self {
-        Stage5Fwd { rho, k: Q::K5, m: multiples::<u64, Q>(), fold, unit }
+impl<const FOLD: bool, const UNIT: bool> Stage5Fwd<FOLD, UNIT> {
+    fn of<Q: NTTPrime64>(rho: [[u64; 2]; 4]) -> Self {
+        Stage5Fwd { rho, k: Q::K5, m: multiples::<u64, Q>() }
     }
 }
 
-impl Butterfly64<5> for Stage5Fwd {
+impl<const FOLD: bool, const UNIT: bool> Butterfly64<5> for Stage5Fwd<FOLD, UNIT> {
     #[inline(always)]
     fn on<V: Lanes64, Q: NTTPrime64>(self, [x0, x1, x2, x3, x4]: [V; 5]) -> [V; 5] {
-        // The outermost stage keeps them as code constants: as words that loop read 5% slower.
-        if self.unit {
+        // Code constants here: as words this loop was 5% slower.
+        if UNIT {
             return dft5::<V, Q, false>(x0, [x1, x2, x3, x4], &Q::K5, multiples::<V, Q>());
         }
         let m = splat4::<V>(self.m);
         let ([p, _, _, p8], rho) = (m, &self.rho);
-        let leg0 = if self.fold { x0.under(p8) } else { x0 };
+        let leg0 = if FOLD { x0.under(p8) } else { x0 };
         let t = [mul(x1, rho[0], p), mul(x2, rho[1], p), mul(x3, rho[2], p), mul(x4, rho[3], p)];
         dft5::<V, Q, false>(leg0, t, &self.k, m)
     }
 }
 
-// Its transpose: legs under 4p in, taken as they come (`dft5`'s `WIDE`); after the transform leg 0,
-// under 12p, comes back under 4p and the four others are twisted. `unit` is the last step, every
-// leg left under 12p.
+// Its transpose: legs under 4p in; leg 0 back under 4p, the others twisted. `UNIT` leaves every leg
+// under 12p.
 #[derive(Clone, Copy)]
-struct Stage5Bwd {
+struct Stage5Bwd<const UNIT: bool> {
     rho: [[u64; 2]; 4],
     k: [[u64; 2]; 5],
     m: [u64; 4],
-    unit: bool,
 }
 
-impl Stage5Bwd {
-    fn of<Q: NTTPrime64>(rho: [[u64; 2]; 4], unit: bool) -> Self {
-        Stage5Bwd { rho, k: Q::K5, m: multiples::<u64, Q>(), unit }
+impl<const UNIT: bool> Stage5Bwd<UNIT> {
+    fn of<Q: NTTPrime64>(rho: [[u64; 2]; 4]) -> Self {
+        Stage5Bwd { rho, k: Q::K5, m: multiples::<u64, Q>() }
     }
 }
 
-impl Butterfly64<5> for Stage5Bwd {
+impl<const UNIT: bool> Butterfly64<5> for Stage5Bwd<UNIT> {
     #[inline(always)]
     fn on<V: Lanes64, Q: NTTPrime64>(self, [x0, x1, x2, x3, x4]: [V; 5]) -> [V; 5] {
         debug_assert!(x0.top().max(x1.top()).max(x2.top()).max(x3.top()).max(x4.top()) < 4 * Q::P);
-        if self.unit {
+        if UNIT {
             let m = multiples::<V, Q>();
             return dft5::<V, Q, true>(x0, [x1, x2, x3, x4], &Q::K5, m);
         }
@@ -2122,39 +1876,35 @@ impl Butterfly64<5> for Stage5Bwd {
     }
 }
 
-// A radix-7 stage forward. It is only ever outermost (mod z^n - 1), so its legs are never twisted:
-// with `unit` they are under 2p and it is the transform alone; otherwise they come from 16p to 2p,
-// and `fold` brings leg 0 under 4p.
+// Radix-7 forward, only ever outermost, so never twisted: with `UNIT` legs are under 2p; otherwise they
+// come from 16p to 2p, and `FOLD` brings leg 0 under 4p.
 #[derive(Clone, Copy)]
-struct Stage7Fwd {
+struct Stage7Fwd<const FOLD: bool, const UNIT: bool> {
     k: [[u64; 2]; 8],
-    // 4p and 6p.
     m: [u64; 2],
-    fold: bool,
-    unit: bool,
 }
 
-impl Stage7Fwd {
-    fn of<Q: NTTPrime64>(fold: bool, unit: bool) -> Self {
-        Stage7Fwd { k: Q::K7, m: [4 * Q::P, 6 * Q::P], fold, unit }
+impl<const FOLD: bool, const UNIT: bool> Stage7Fwd<FOLD, UNIT> {
+    fn of<Q: NTTPrime64>() -> Self {
+        Stage7Fwd { k: Q::K7, m: [4 * Q::P, 6 * Q::P] }
     }
 }
 
-impl Butterfly64<7> for Stage7Fwd {
+impl<const FOLD: bool, const UNIT: bool> Butterfly64<7> for Stage7Fwd<FOLD, UNIT> {
     #[inline(always)]
     fn on<V: Lanes64, Q: NTTPrime64>(self, [x0, x1, x2, x3, x4, x5, x6]: [V; 7]) -> [V; 7] {
         let m = splat2::<V>(self.m);
-        if self.unit {
+        if UNIT {
             return dft7::<V, Q, false>(x0, [x1, x2, x3, x4, x5, x6], &self.k, m);
         }
         let [_, _, p4, p8] = multiples::<V, Q>();
-        let leg0 = if self.fold { x0.under(p8).under(p4) } else { x0 };
+        let leg0 = if FOLD { x0.under(p8).under(p4) } else { x0 };
         let t = [x1.settled::<Q>(), x2.settled::<Q>(), x3.settled::<Q>(), x4.settled::<Q>(), x5.settled::<Q>(), x6.settled::<Q>()];
         dft7::<V, Q, false>(leg0, t, &self.k, m)
     }
 }
 
-// Its transpose, the transform's last step: legs under 4p in, under 16p out.
+// Its transpose, the last step: under 4p in, 16p out.
 #[derive(Clone, Copy)]
 struct Stage7Bwd {
     k: [[u64; 2]; 8],
@@ -2174,51 +1924,42 @@ impl Butterfly64<7> for Stage7Bwd {
     }
 }
 
-// One block's outer stage: a block of the `blocks` the stages above leave, mod z^m - w_blocks^freq,
-// so its legs are twisted by the powers of w_(blocks radix)^freq.
-fn stage64<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], radix: usize, blocks: usize, freq: usize, (fold, unit): (bool, bool), grain: usize, t: &Tuning) {
+// One block's outer stage: mod z^m - w_blocks^freq, legs twisted by powers of w_(blocks radix)^freq.
+fn stage64<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], radix: usize, blocks: usize, freq: usize, (fold, unit): (bool, bool), grain: usize) {
     let rho = |i: usize| unit_root64::<Q>(freq * i, blocks * radix);
-    // Radix 7 is only the whole transform's stage.
     debug_assert!(radix != 7 || (blocks == 1 && (unit || !D::INV)));
-    match (radix, D::INV) {
-        (3, false) => pass64::<Q, 3>(x, grain, Stage3Fwd { rho: [rho(1), rho(2)], fold, unit }, t),
-        (3, true) => pass64::<Q, 3>(x, grain, Stage3Bwd { rho: [rho(1), rho(2)], unit }, t),
-        (7, false) => pass64::<Q, 7>(x, grain, Stage7Fwd::of::<Q>(fold, unit), t),
-        (7, true) => pass64::<Q, 7>(x, grain, Stage7Bwd::of::<Q>(), t),
-        (_, false) => pass64::<Q, 5>(x, grain, Stage5Fwd::of::<Q>([rho(1), rho(2), rho(3), rho(4)], fold, unit), t),
-        (_, true) => pass64::<Q, 5>(x, grain, Stage5Bwd::of::<Q>([rho(1), rho(2), rho(3), rho(4)], unit), t),
-    }
+    typed!(F = fold, U = unit => match (radix, D::INV) {
+        (3, false) => pass64::<Q, 3>(x, grain, Stage3Fwd::<{ F::ON }, { U::ON }> { rho: [rho(1), rho(2)] }),
+        (3, true) => pass64::<Q, 3>(x, grain, Stage3Bwd::<{ U::ON }> { rho: [rho(1), rho(2)] }),
+        (7, false) => pass64::<Q, 7>(x, grain, Stage7Fwd::<{ F::ON }, { U::ON }>::of::<Q>()),
+        (7, true) => pass64::<Q, 7>(x, grain, Stage7Bwd::of::<Q>()),
+        (_, false) => pass64::<Q, 5>(x, grain, Stage5Fwd::<{ F::ON }, { U::ON }>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
+        (_, true) => pass64::<Q, 5>(x, grain, Stage5Bwd::<{ U::ON }>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
+    })
 }
 
-// The outermost stage forward, on points from `fill`.
 fn first_stage64<Q: NTTPrime64, F: Fill64>(x: &mut [u64], radix: usize, (fold, unit): (bool, bool), grain: usize, fill: &F, t: &Tuning) {
     let one = unit_root64::<Q>(0, radix);
-    match radix {
-        3 => filled_pass64::<Q, F, 3>(x, grain, Stage3Fwd { rho: [one; 2], fold, unit }, fill, t),
-        7 => filled_pass64::<Q, F, 7>(x, grain, Stage7Fwd::of::<Q>(fold, unit), fill, t),
-        _ => filled_pass64::<Q, F, 5>(x, grain, Stage5Fwd::of::<Q>([one; 4], fold, unit), fill, t),
-    }
+    typed!(G = fold, U = unit => match radix {
+        3 => filled_pass64::<Q, F, 3>(x, grain, Stage3Fwd::<{ G::ON }, { U::ON }> { rho: [one; 2] }, fill, t),
+        7 => filled_pass64::<Q, F, 7>(x, grain, Stage7Fwd::<{ G::ON }, { U::ON }>::of::<Q>(), fill, t),
+        _ => filled_pass64::<Q, F, 5>(x, grain, Stage5Fwd::<{ G::ON }, { U::ON }>::of::<Q>([one; 4]), fill, t),
+    })
 }
 
-// One butterfly over a block's N legs on points from `fill`: each tile filled, then swept.
 fn filled_pass64<Q: NTTPrime64, F: Fill64, const N: usize>(x: &mut [u64], grain: usize, step: impl Butterfly64<N> + Sync, fill: &F, t: &Tuning) {
     let leg = x.len() / N;
     tiles64(legs64::<N>(x), grain, t.tile64, &|at, mut tile| {
         tile.iter_mut().enumerate().for_each(|(k, part)| fill(k * leg + at, part));
-        sweep64::<Q, N>(tile, step, t)
+        sweep64::<Q, N>(tile, step)
     });
 }
 
-// Core blocks up to `leaf64` points go a pass at a time; larger ones depth first.
-
-// A two-layer pass's roots for block i of the layer with m blocks: its own, then its halves'.
 #[inline(always)]
 fn roots4(roots: &[[u64; 2]], m: usize, i: usize) -> [[u64; 2]; 3] {
     [roots[m + i], roots[2 * (m + i)], roots[2 * (m + i) + 1]]
 }
 
-// A two-layer pass's butterfly, made from a block's three roots; `each` runs it on roots that may
-// differ by lane.
 trait Pass4: Copy {
     fn of(roots: [[u64; 2]; 3]) -> Self;
     fn roots(self) -> [[u64; 2]; 3];
@@ -2233,8 +1974,7 @@ impl<B: Pass4> Butterfly64<4> for B {
     }
 }
 
-// A two-layer pass over blocks of four points from block `b`, V::N blocks at a time: a vector a
-// leg, a lane a block.
+// Blocks of four points from block `b`, V::N at a time: a vector a leg, a lane a block.
 #[inline(always)]
 unsafe fn quads_on<V: Lanes64, Q: NTTPrime64, B: Pass4>(x: *mut u64, s: *const u64, u: *const u64, mut b: usize, blocks: usize) -> usize {
     let end = b + (blocks - b) / V::N * V::N;
@@ -2247,7 +1987,6 @@ unsafe fn quads_on<V: Lanes64, Q: NTTPrime64, B: Pass4>(x: *mut u64, s: *const u
     b
 }
 
-// A two-layer pass over a leaf's blocks of `block` points, which lie in order with their roots.
 #[inline(always)]
 unsafe fn leaf_pass<V: Lanes64, Q: NTTPrime64, B: Pass4>(x: &mut [u64], block: usize, roots: &[[u64; 2]], m: usize, i: usize) {
     let (blocks, at) = (x.len() / block, (m + i) * (x.len() / block));
@@ -2268,8 +2007,7 @@ unsafe fn leaf_pass<V: Lanes64, Q: NTTPrime64, B: Pass4>(x: &mut [u64], block: u
     }
 }
 
-// A forward layer over a block's halves: (x, y) -> (x + s y, x - s y), x under 14p (folded under 8p
-// first with `FOLD`, a type so no loop tests it).
+// (x, y) -> (x + s y, x - s y), x under 14p (folded under 8p first with `FOLD`).
 #[derive(Clone, Copy)]
 struct Pass2Fwd<const FOLD: bool> {
     s: [u64; 2],
@@ -2286,8 +2024,7 @@ impl<const FOLD: bool> Butterfly64<2> for Pass2Fwd<FOLD> {
     }
 }
 
-// Two forward layers over a block's quarters. The first two come under 12p (folded under 8p first
-// with `FOLD`); all four leave under that and 4p.
+// Two layers over quarters: the first two under 12p (8p with `FOLD`); leaves them under that and 4p.
 #[derive(Clone, Copy)]
 struct Pass4Fwd<const FOLD: bool> {
     roots: [[u64; 2]; 3],
@@ -2315,8 +2052,7 @@ impl<const FOLD: bool> Pass4 for Pass4Fwd<FOLD> {
     }
 }
 
-// A whole transform's top pass, where the block's and first half's roots are one: under 4p in (16p,
-// brought down, with `FOLD`), under 16p out.
+// A whole transform's top pass: under 4p in (16p with `FOLD`), 16p out.
 #[derive(Clone, Copy)]
 struct Pass4FwdUnit<const FOLD: bool> {
     u1: [u64; 2],
@@ -2340,8 +2076,7 @@ impl<const FOLD: bool> Butterfly64<4> for Pass4FwdUnit<FOLD> {
     }
 }
 
-// A whole transform's lone top layer (odd count) as its own pass, no product: under 8p in (16p with
-// `FOLD`), under 16p out.
+// A whole transform's lone top layer: under 8p in (16p with `FOLD`), 16p out.
 #[derive(Clone, Copy)]
 struct Pass2FwdUnit<const FOLD: bool>;
 
@@ -2355,8 +2090,7 @@ impl<const FOLD: bool> Butterfly64<2> for Pass2FwdUnit<FOLD> {
     }
 }
 
-// The same layer inside `top8_fwd`: under 4p in (16p with `FOLD`); sums out under 4p, differences
-// under 8p.
+// The same in `top8_fwd`: under 4p in (16p with `FOLD`); sums under 4p, differences under 8p.
 #[derive(Clone, Copy)]
 struct Top2Fwd<const FOLD: bool>;
 
@@ -2370,9 +2104,8 @@ impl<const FOLD: bool> Butterfly64<2> for Top2Fwd<FOLD> {
     }
 }
 
-// `f` over a block's legs a tile at a time, in stretches of `grain` across the pool: each leg's run
-// stays in the cache while `f` makes its passes. `f` is told the tile's place in its leg, for
-// passes that fill.
+// `f` over a block's legs a tile at a time, so each leg's run stays cached through `f`'s passes; `f` is
+// told the tile's place.
 fn tiles64<const N: usize>(legs: [&mut [u64]; N], grain: usize, tile: usize, f: &(impl Fn(usize, [&mut [u64]; N]) + Sync)) {
     each_stretch(legs, grain, 0, &|mut at, mut legs: [&mut [u64]; N]| {
         while !legs[0].is_empty() {
@@ -2389,23 +2122,17 @@ fn tiles64<const N: usize>(legs: [&mut [u64]; N], grain: usize, tile: usize, f: 
 }
 
 #[inline(always)]
-fn sweep64<Q: NTTPrime64, const N: usize>(legs: [&mut [u64]; N], step: impl Butterfly64<N>, t: &Tuning) {
-    on_lanes64::<Q, _>(Sweep { legs, step }, t.lanes64)
+fn sweep64<Q: NTTPrime64, const N: usize>(legs: [&mut [u64]; N], step: impl Butterfly64<N>) {
+    on_lanes64::<Q, _>(Sweep { legs, step })
 }
 
-// A block's top layers in one trip, a tile of each of its N legs at a time (N = 4^levels): its
-// two-layer pass, then each of its quarters', down to the passes of its N / 4 blocks of four legs,
-// the passes a trip each would make in their order, so the words are the same. Backward the other
-// way about. Block i of the layer with m blocks; where `whole` (the whole transform's core) its top
-// pass is on roots of one. Forward each level folds as `folds` says. N = 16 is a pass and its
-// quarters', 64 three levels.
+// A block's top layers in one trip, a tile of each of its N = 4^levels legs at a time: the passes a
+// trip each would make, in order, so the words are the same. `whole`: the top pass is on roots of one.
 #[allow(clippy::too_many_arguments)]
 fn multi64<Q: NTTPrime64, const N: usize>(x: &mut [u64], grain: usize, roots: &[[u64; 2]], (m, i): (usize, usize), whole: bool, folds: [bool; 3], inv: bool, t: &Tuning) {
     let levels = N.trailing_zeros() / 2;
-    // Half `tile64` points of each leg, whatever the count of legs: shorter runs of more legs were
-    // slower at every depth (`.prof-opt/2026-11-27-io/impl/log.md`).
+    // Half `tile64` points a leg whatever the count: shorter runs were slower.
     let tile = (t.tile64 / 2).max(1);
-    // As many stretches across the pool as a pass and its quarters' would make of the block.
     let grain = if grain == usize::MAX { grain } else { (grain * 16 / N).max(tile) };
     tiles64(legs64::<N>(x), grain, tile, &|_, mut legs: [&mut [u64]; N]| {
         for step in 0..levels {
@@ -2417,13 +2144,11 @@ fn multi64<Q: NTTPrime64, const N: usize>(x: &mut [u64], grain: usize, roots: &[
                     let at = q * span + r;
                     let [a, b, c, d] = legs.get_disjoint_mut([at, at + quarter, at + 2 * quarter, at + 3 * quarter]).unwrap();
                     let four = [&mut **a, &mut **b, &mut **c, &mut **d];
-                    match (inv, whole && s == 0, folds[s as usize]) {
-                        (false, true, true) => sweep64::<Q, 4>(four, Pass4FwdUnit::<true> { u1: roots[3] }, t),
-                        (false, true, false) => sweep64::<Q, 4>(four, Pass4FwdUnit::<false> { u1: roots[3] }, t),
-                        (false, false, true) => sweep64::<Q, 4>(four, Pass4Fwd::<true> { roots: roots4(roots, mm, ii) }, t),
-                        (false, false, false) => sweep64::<Q, 4>(four, Pass4Fwd::<false> { roots: roots4(roots, mm, ii) }, t),
-                        (true, true, _) => sweep64::<Q, 4>(four, Pass4BwdUnit { u1: roots[3] }, t),
-                        (true, false, _) => sweep64::<Q, 4>(four, Pass4Bwd { roots: roots4(roots, mm, ii) }, t),
+                    match (inv, whole && s == 0) {
+                        (false, true) => typed!(F = folds[s as usize] => sweep64::<Q, 4>(four, Pass4FwdUnit::<{ F::ON }> { u1: roots[3] })),
+                        (false, false) => typed!(F = folds[s as usize] => sweep64::<Q, 4>(four, Pass4Fwd::<{ F::ON }> { roots: roots4(roots, mm, ii) })),
+                        (true, true) => sweep64::<Q, 4>(four, Pass4BwdUnit { u1: roots[3] }),
+                        (true, false) => sweep64::<Q, 4>(four, Pass4Bwd { roots: roots4(roots, mm, ii) }),
                     }
                 }
             }
@@ -2431,8 +2156,6 @@ fn multi64<Q: NTTPrime64, const N: usize>(x: &mut [u64], grain: usize, roots: &[
     });
 }
 
-// `multi64` of a block's top 2 levels layers, `grain` the stretches a pass and its quarters' would
-// be cut into.
 #[allow(clippy::too_many_arguments)]
 fn multi64_of<Q: NTTPrime64>(x: &mut [u64], grain: usize, roots: &[[u64; 2]], at: (usize, usize), whole: bool, (folds, levels): ([bool; 3], u32), inv: bool, t: &Tuning) {
     match levels {
@@ -2441,21 +2164,17 @@ fn multi64_of<Q: NTTPrime64>(x: &mut [u64], grain: usize, roots: &[[u64; 2]], at
     }
 }
 
-// Whether a block takes its pass and the passes under it in one trip: where the core splits, from
-// `trip`.
 #[inline(always)]
 fn doubles64(len: usize, t: &Tuning) -> bool {
     len >= t.trip && core_splits(len, t)
 }
 
-// The layers it takes in that trip: `trip_layers`, or as many as it has, an even count.
 #[inline(always)]
 fn trip_layers64(len: usize, t: &Tuning) -> u32 {
     t.trip_layers.min(len.trailing_zeros() & !1).max(4)
 }
 
-// Each level's fold of a trip of `layers` layers forward from values under `bound` p's (`grows`),
-// and the bound after it.
+// Each level's fold forward from `bound` p's, and the bound after.
 fn trip_folds64(layers: u32, mut bound: u64) -> ([bool; 3], u64) {
     let mut folds = [false; 3];
     for fold in folds.iter_mut().take(layers as usize / 2) {
@@ -2464,8 +2183,7 @@ fn trip_folds64(layers: u32, mut bound: u64) -> ([bool; 3], u64) {
     (folds, bound)
 }
 
-// A whole transform's top three layers (odd count) in one trip, a tile of eighths at a time. All
-// points leave under 16p.
+// A whole transform's top three layers in one trip, tiles of eighths; leaves all under 16p.
 fn top8_fwd<Q: NTTPrime64, F: Fill64, const FOLD: bool>(x: &mut [u64], roots: &[[u64; 2]], grain: usize, fill: Option<&F>, t: &Tuning) {
     let (first, second) = (Pass4FwdUnit::<false> { u1: roots[3] }, Pass4Fwd::<false> { roots: roots4(roots, 2, 1) });
     let leg = x.len() / 8;
@@ -2474,17 +2192,15 @@ fn top8_fwd<Q: NTTPrime64, F: Fill64, const FOLD: bool>(x: &mut [u64], roots: &[
             tile.iter_mut().enumerate().for_each(|(k, part)| fill(k * leg + at, part));
         }
         let [x0, x1, x2, x3, x4, x5, x6, x7] = tile;
-        sweep64::<Q, 2>([&mut *x0, &mut *x4], Top2Fwd::<FOLD>, t);
-        sweep64::<Q, 2>([&mut *x1, &mut *x5], Top2Fwd::<FOLD>, t);
-        sweep64::<Q, 2>([&mut *x2, &mut *x6], Top2Fwd::<FOLD>, t);
-        sweep64::<Q, 2>([&mut *x3, &mut *x7], Top2Fwd::<FOLD>, t);
-        sweep64::<Q, 4>([x0, x1, x2, x3], first, t);
-        sweep64::<Q, 4>([x4, x5, x6, x7], second, t);
+        sweep64::<Q, 2>([&mut *x0, &mut *x4], Top2Fwd::<FOLD>);
+        sweep64::<Q, 2>([&mut *x1, &mut *x5], Top2Fwd::<FOLD>);
+        sweep64::<Q, 2>([&mut *x2, &mut *x6], Top2Fwd::<FOLD>);
+        sweep64::<Q, 2>([&mut *x3, &mut *x7], Top2Fwd::<FOLD>);
+        sweep64::<Q, 4>([x0, x1, x2, x3], first);
+        sweep64::<Q, 4>([x4, x5, x6, x7], second);
     });
 }
 
-// A leaf forward: block i of the layer with m blocks, an even count of layers deep, a pass at a
-// time.
 struct LeafFwd<'a> {
     x: &'a mut [u64],
     roots: &'a [[u64; 2]],
@@ -2509,18 +2225,15 @@ impl<Q: NTTPrime64> Kernel64<Q> for LeafFwd<'_> {
     }
 }
 
-// A core forward from values under `bound` p's. An odd layer out is the widest, alone or (from
-// `top8_min` points of a whole transform) with the two under it. `whole`: the core is the whole
-// transform.
+// A core forward from `bound` p's. An odd layer out is the widest, alone or with the two under it (from
+// `top8_min`).
 fn core64_fwd<Q: NTTPrime64, F: Fill64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<&LeafRoots64>, mut bound: u64, t: &Tuning, whole: bool, fill: Option<&F>) {
     let n = x.len();
     debug_assert!(n.is_power_of_two() && (fill.is_none() || whole && n >= 4));
     let (par, odd) = (core_splits(n, t), n.trailing_zeros() % 2 == 1);
-    // Its `kids` blocks, of the layer with as many, from values under `bound` p's.
     let blocks = |x: &mut [u64], kids: usize, bound: u64| each_block(x, n / kids, par, 0, &|at, part| block64_fwd::<Q>(part, roots, leaves, kids, at, bound, t));
     if whole && n >= 4 {
         debug_assert!(roots[1][0] == 1 && roots[2][0] == 1);
-        // Either form leaves points under 16p, where the blocks under it start.
         if odd && n >= t.top8_min {
             let grain = t.cut_core.grain(n / 8, par);
             if bound > 4 {
@@ -2532,11 +2245,7 @@ fn core64_fwd<Q: NTTPrime64, F: Fill64>(x: &mut [u64], roots: &[[u64; 2]], leave
         }
         if odd {
             let grain = t.cut_core.grain(n / 2, par);
-            if bound > 8 {
-                pass64::<Q, 2>(x, grain, Pass2FwdUnit::<true>, t);
-            } else {
-                pass64::<Q, 2>(x, grain, Pass2FwdUnit::<false>, t);
-            }
+            typed!(F = bound > 8 => pass64::<Q, 2>(x, grain, Pass2FwdUnit::<{ F::ON }>));
             return blocks(x, 2, 16);
         }
         let (grain, u1) = (t.cut_core.grain(n / 4, par), roots[3]);
@@ -2544,15 +2253,12 @@ fn core64_fwd<Q: NTTPrime64, F: Fill64>(x: &mut [u64], roots: &[[u64; 2]], leave
             debug_assert!(bound <= 4);
             filled_pass64::<Q, F, 4>(x, grain, Pass4FwdUnit::<false> { u1 }, fill, t);
         } else if doubles64(n, t) {
-            // The unit pass folds where its points can pass 4p; the levels under it start from 16p.
             let layers = trip_layers64(n, t);
             let (under, after) = trip_folds64(layers - 2, 16);
             multi64_of::<Q>(x, t.cut_core.grain(n / 16, par), roots, (1, 0), true, ([bound > 4, under[0], under[1]], layers / 2), false, t);
             return blocks(x, 1 << layers, after);
-        } else if bound > 4 {
-            pass64::<Q, 4>(x, grain, Pass4FwdUnit::<true> { u1 }, t);
         } else {
-            pass64::<Q, 4>(x, grain, Pass4FwdUnit::<false> { u1 }, t);
+            typed!(F = bound > 4 => pass64::<Q, 4>(x, grain, Pass4FwdUnit::<{ F::ON }> { u1 }));
         }
         return blocks(x, 4, 16);
     }
@@ -2560,21 +2266,16 @@ fn core64_fwd<Q: NTTPrime64, F: Fill64>(x: &mut [u64], roots: &[[u64; 2]], leave
         return block64_fwd::<Q>(x, roots, leaves, 1, 0, bound, t);
     }
     let (grain, s) = (t.cut_core.grain(n / 2, par), roots[1]);
-    if grows(&mut bound, 2) {
-        pass64::<Q, 2>(x, grain, Pass2Fwd::<true> { s }, t);
-    } else {
-        pass64::<Q, 2>(x, grain, Pass2Fwd::<false> { s }, t);
-    }
+    typed!(F = grows(&mut bound, 2) => pass64::<Q, 2>(x, grain, Pass2Fwd::<{ F::ON }> { s }));
     blocks(x, 2, bound)
 }
 
-// Block i of the layer with m blocks, an even count of layers deep, forward: two layers a pass (or
-// `trip_layers` in one trip), depth first to a leaf.
-#[allow(clippy::too_many_arguments)]
+// Block i of the layer with m blocks forward: two layers a pass (or `trip_layers` a trip), depth first
+// to a leaf.
 fn block64_fwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<&LeafRoots64>, m: usize, i: usize, mut bound: u64, t: &Tuning) {
     let len = x.len();
     if len <= t.leaf64 {
-        return leaf_roots64::<Q, _>(roots, leaves, m, i, len, |roots, m, i| on_lanes64::<Q, _>(LeafFwd { x, roots, m, i, bound }, t.lanes64));
+        return leaf_roots64::<Q, _>(roots, leaves, m, i, len, |roots, m, i| on_lanes64::<Q, _>(LeafFwd { x, roots, m, i, bound }));
     }
     let par = core_splits(len, t);
     let kids = if doubles64(len, t) {
@@ -2585,19 +2286,14 @@ fn block64_fwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<
         1 << layers
     } else {
         let (grain, roots4) = (t.cut_core.grain(len / 4, par), roots4(roots, m, i));
-        if grows(&mut bound, 4) {
-            pass64::<Q, 4>(x, grain, Pass4Fwd::<true> { roots: roots4 }, t);
-        } else {
-            pass64::<Q, 4>(x, grain, Pass4Fwd::<false> { roots: roots4 }, t);
-        }
+        typed!(F = grows(&mut bound, 4) => pass64::<Q, 4>(x, grain, Pass4Fwd::<{ F::ON }> { roots: roots4 }));
         4
     };
     each_block(x, len / kids, par, kids * i, &|at, part| block64_fwd::<Q>(part, roots, leaves, kids * m, at, bound, t));
 }
 
-// A leaf's roots, block i of the layer with m blocks and `len` points, handed to `f` with the place
-// they are read from: its core's table, or where that stops above it (`Tuning::leaf_roots64`) its
-// own, made for it in this thread's buffer (`LeafRoots64::leaf`) and read as block 0 of 1.
+// A leaf's roots: its core's table, or where that stops above it (`leaf_roots64`) its own, made in this
+// thread's buffer.
 fn leaf_roots64<Q: NTTPrime64, R>(roots: &[[u64; 2]], leaves: Option<&LeafRoots64>, m: usize, i: usize, len: usize, f: impl FnOnce(&[[u64; 2]], usize, usize) -> R) -> R {
     match leaves {
         Some(leaves) if roots.len() < m * len => LEAF_ROOTS.with(|cell| {
@@ -2611,12 +2307,10 @@ fn leaf_roots64<Q: NTTPrime64, R>(roots: &[[u64; 2]], leaves: Option<&LeafRoots6
 }
 
 thread_local! {
-    // A leaf's own roots, where it makes them.
     static LEAF_ROOTS: std::cell::RefCell<Vec<[u64; 2]>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-// The transposes, which take and leave values under 4p. A layer over a block's halves: (u, v) -> (u
-// + v, s (u - v)).
+// The transposes, under 4p in and out. (u, v) -> (u + v, s (u - v)).
 #[derive(Clone, Copy)]
 struct Pass2Bwd {
     s: [u64; 2],
@@ -2631,8 +2325,7 @@ impl Butterfly64<2> for Pass2Bwd {
     }
 }
 
-// Two layers over a block's quarters. The sum of sums (one point in four) reaches 16p and is
-// brought back under 4p.
+// The sum of sums reaches 16p and is brought back under 4p.
 #[derive(Clone, Copy)]
 struct Pass4Bwd {
     roots: [[u64; 2]; 3],
@@ -2662,7 +2355,7 @@ impl Pass4 for Pass4Bwd {
     }
 }
 
-// The transpose of a whole transform's top pass, its last: under 4p in, under 16p out.
+// Under 4p in, 16p out.
 #[derive(Clone, Copy)]
 struct Pass4BwdUnit {
     u1: [u64; 2],
@@ -2679,7 +2372,7 @@ impl Butterfly64<4> for Pass4BwdUnit {
     }
 }
 
-// The transpose of a whole transform's lone top layer: under 4p in, under 8p out.
+// Under 4p in, 8p out.
 #[derive(Clone, Copy)]
 struct Pass2BwdUnit;
 
@@ -2692,8 +2385,7 @@ impl Butterfly64<2> for Pass2BwdUnit {
     }
 }
 
-// The same inside `top8_bwd`: the first half comes under 16p and is brought under 8p, the second
-// under 4p; both leave under 12p.
+// The first half from 16p to 8p, the second from 4p; both leave under 12p.
 #[derive(Clone, Copy)]
 struct Top2Bwd;
 
@@ -2707,20 +2399,18 @@ impl Butterfly64<2> for Top2Bwd {
     }
 }
 
-// `top8_fwd` transposed.
 fn top8_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], grain: usize, t: &Tuning) {
     let (first, second) = (Pass4BwdUnit { u1: roots[3] }, Pass4Bwd { roots: roots4(roots, 2, 1) });
     tiles64(legs64::<8>(x), grain, t.tile64, &|_, [x0, x1, x2, x3, x4, x5, x6, x7]| {
-        sweep64::<Q, 4>([&mut *x0, &mut *x1, &mut *x2, &mut *x3], first, t);
-        sweep64::<Q, 4>([&mut *x4, &mut *x5, &mut *x6, &mut *x7], second, t);
-        sweep64::<Q, 2>([x0, x4], Top2Bwd, t);
-        sweep64::<Q, 2>([x1, x5], Top2Bwd, t);
-        sweep64::<Q, 2>([x2, x6], Top2Bwd, t);
-        sweep64::<Q, 2>([x3, x7], Top2Bwd, t);
+        sweep64::<Q, 4>([&mut *x0, &mut *x1, &mut *x2, &mut *x3], first);
+        sweep64::<Q, 4>([&mut *x4, &mut *x5, &mut *x6, &mut *x7], second);
+        sweep64::<Q, 2>([x0, x4], Top2Bwd);
+        sweep64::<Q, 2>([x1, x5], Top2Bwd);
+        sweep64::<Q, 2>([x2, x6], Top2Bwd);
+        sweep64::<Q, 2>([x3, x7], Top2Bwd);
     });
 }
 
-// `LeafFwd` transposed.
 struct LeafBwd<'a> {
     x: &'a mut [u64],
     roots: &'a [[u64; 2]],
@@ -2740,7 +2430,6 @@ impl<Q: NTTPrime64> Kernel64<Q> for LeafBwd<'_> {
     }
 }
 
-// `core64_fwd` transposed.
 fn core64_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<&LeafRoots64>, t: &Tuning, whole: bool) {
     let n = x.len();
     debug_assert!(n.is_power_of_two());
@@ -2753,7 +2442,7 @@ fn core64_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<&
         }
         if odd {
             blocks(x, 2);
-            return pass64::<Q, 2>(x, t.cut_core.grain(n / 2, par), Pass2BwdUnit, t);
+            return pass64::<Q, 2>(x, t.cut_core.grain(n / 2, par), Pass2BwdUnit);
         }
         if doubles64(n, t) {
             let layers = trip_layers64(n, t);
@@ -2761,19 +2450,19 @@ fn core64_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<&
             return multi64_of::<Q>(x, t.cut_core.grain(n / 16, par), roots, (1, 0), true, ([false; 3], layers / 2), true, t);
         }
         blocks(x, 4);
-        return pass64::<Q, 4>(x, t.cut_core.grain(n / 4, par), Pass4BwdUnit { u1: roots[3] }, t);
+        return pass64::<Q, 4>(x, t.cut_core.grain(n / 4, par), Pass4BwdUnit { u1: roots[3] });
     }
     if !odd {
         return block64_bwd::<Q>(x, roots, leaves, 1, 0, t);
     }
     blocks(x, 2);
-    pass64::<Q, 2>(x, t.cut_core.grain(n / 2, par), Pass2Bwd { s: roots[1] }, t);
+    pass64::<Q, 2>(x, t.cut_core.grain(n / 2, par), Pass2Bwd { s: roots[1] });
 }
 
 fn block64_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<&LeafRoots64>, m: usize, i: usize, t: &Tuning) {
     let len = x.len();
     if len <= t.leaf64 {
-        return leaf_roots64::<Q, _>(roots, leaves, m, i, len, |roots, m, i| on_lanes64::<Q, _>(LeafBwd { x, roots, m, i }, t.lanes64));
+        return leaf_roots64::<Q, _>(roots, leaves, m, i, len, |roots, m, i| on_lanes64::<Q, _>(LeafBwd { x, roots, m, i }));
     }
     let par = core_splits(len, t);
     let layers = if doubles64(len, t) { trip_layers64(len, t) } else { 2 };
@@ -2782,7 +2471,7 @@ fn block64_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<
     if layers > 2 {
         multi64_of::<Q>(x, t.cut_core.grain(len / 16, par), roots, (m, i), false, ([false; 3], layers / 2), true, t)
     } else {
-        pass64::<Q, 4>(x, t.cut_core.grain(len / 4, par), Pass4Bwd { roots: roots4(roots, m, i) }, t)
+        pass64::<Q, 4>(x, t.cut_core.grain(len / 4, par), Pass4Bwd { roots: roots4(roots, m, i) })
     }
 }
 
@@ -2795,8 +2484,6 @@ pub fn ntt64_reduced<Q: NTTPrime64, D: NTTDir>(buf: &mut [u64], tw: &impl NTTTwi
     }
 }
 
-// The block at `at` of `blocks`: its stage, twisted by its frequency's root, then its blocks; a
-// core where there is no stage. Backward the other way about.
 fn reduced64<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], tw: &impl NTTTwidles64<Q>, (blocks, at): (usize, usize)) {
     let len = x.len();
     let radix = ntt_radix(len);
@@ -2826,8 +2513,8 @@ fn sub64(a: u64, b: u64, p: u64) -> u64 {
     d.min(d.wrapping_add(p))
 }
 
-// One block's radix stage on residues: forward twists leg i by rho^i (rho the root of the block's
-// c, which is w_blocks^freq), then transforms across the legs; backward is the transpose.
+// One block's stage on residues: forward twists leg i by rho^i, then transforms; backward the
+// transpose.
 fn stage64_reduced<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], radix: usize, blocks: usize, freq: usize) {
     let leg = x.len() / radix;
     let mul = |a: u64, w: [u64; 2]| under(mul_shoup64(a, w, Q::P), Q::P);
@@ -2845,8 +2532,6 @@ fn stage64_reduced<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], radix: usize, blocks
     }
 }
 
-// A core on residues, a layer at a time: forward (x, y) -> (x + s y, x - s y) widest first,
-// backward the transpose.
 fn core64_reduced<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], roots: &[[u64; 2]]) {
     let n = x.len();
     debug_assert!(n.is_power_of_two() && roots.len() >= n);
@@ -2872,33 +2557,31 @@ fn core64_reduced<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], roots: &[[u64; 2]]) {
     }
 }
 
-// Probes for `profile_passes64`: one pass of a kind over `x` in stretches of `grain`.
+// Probes for `profile_passes64`.
 #[cfg(test)]
 pub(crate) fn probe_pass64<Q: NTTPrime64>(kind: &str, x: &mut [u64], roots: &[[u64; 2]], grain: usize, t: &Tuning) {
-    // Roots that are not one: a block's in the layer of two, and a ninth root's powers.
     let (s, four, rho) = (roots[3], roots4(roots, 2, 1), |i: usize| unit_root64::<Q>(i, 9));
     match kind {
         "top8_fwd" => top8_fwd::<Q, fn(usize, &mut [u64]), false>(x, roots, grain, None, t),
-        "pass4_fwd_unit" => pass64::<Q, 4>(x, grain, Pass4FwdUnit::<false> { u1: s }, t),
-        "pass2_fwd" => pass64::<Q, 2>(x, grain, Pass2Fwd::<false> { s }, t),
-        "pass4_fwd" => pass64::<Q, 4>(x, grain, Pass4Fwd::<false> { roots: four }, t),
-        "pass4_fwd_fold" => pass64::<Q, 4>(x, grain, Pass4Fwd::<true> { roots: four }, t),
+        "pass4_fwd_unit" => pass64::<Q, 4>(x, grain, Pass4FwdUnit::<false> { u1: s }),
+        "pass2_fwd" => pass64::<Q, 2>(x, grain, Pass2Fwd::<false> { s }),
+        "pass4_fwd" => pass64::<Q, 4>(x, grain, Pass4Fwd::<false> { roots: four }),
+        "pass4_fwd_fold" => pass64::<Q, 4>(x, grain, Pass4Fwd::<true> { roots: four }),
         "top8_bwd" => top8_bwd::<Q>(x, roots, grain, t),
-        "pass4_bwd_unit" => pass64::<Q, 4>(x, grain, Pass4BwdUnit { u1: s }, t),
-        "pass2_bwd" => pass64::<Q, 2>(x, grain, Pass2Bwd { s }, t),
-        "pass4_bwd" => pass64::<Q, 4>(x, grain, Pass4Bwd { roots: four }, t),
-        "stage3_fwd_unit" => pass64::<Q, 3>(x, grain, Stage3Fwd { rho: [rho(1), rho(2)], fold: false, unit: true }, t),
-        "stage3_fwd" => pass64::<Q, 3>(x, grain, Stage3Fwd { rho: [rho(1), rho(2)], fold: false, unit: false }, t),
-        "stage3_bwd" => pass64::<Q, 3>(x, grain, Stage3Bwd { rho: [rho(1), rho(2)], unit: false }, t),
-        "stage5_fwd_unit" => pass64::<Q, 5>(x, grain, Stage5Fwd::of::<Q>([rho(1), rho(2), rho(3), rho(4)], false, true), t),
-        "stage5_fwd" => pass64::<Q, 5>(x, grain, Stage5Fwd::of::<Q>([rho(1), rho(2), rho(3), rho(4)], false, false), t),
-        "stage5_bwd" => pass64::<Q, 5>(x, grain, Stage5Bwd::of::<Q>([rho(1), rho(2), rho(3), rho(4)], false), t),
-        "stage5_bwd_unit" => pass64::<Q, 5>(x, grain, Stage5Bwd::of::<Q>([rho(1), rho(2), rho(3), rho(4)], true), t),
-        "stage3_bwd_unit" => pass64::<Q, 3>(x, grain, Stage3Bwd { rho: [rho(1), rho(2)], unit: true }, t),
-        "stage7_fwd_unit" => pass64::<Q, 7>(x, grain, Stage7Fwd::of::<Q>(false, true), t),
-        "stage7_fwd" => pass64::<Q, 7>(x, grain, Stage7Fwd::of::<Q>(true, false), t),
-        "stage7_bwd" => pass64::<Q, 7>(x, grain, Stage7Bwd::of::<Q>(), t),
-        // Two radix-3 stages in one trip: the whole transform's, and block 1 of five's (45's).
+        "pass4_bwd_unit" => pass64::<Q, 4>(x, grain, Pass4BwdUnit { u1: s }),
+        "pass2_bwd" => pass64::<Q, 2>(x, grain, Pass2Bwd { s }),
+        "pass4_bwd" => pass64::<Q, 4>(x, grain, Pass4Bwd { roots: four }),
+        "stage3_fwd_unit" => pass64::<Q, 3>(x, grain, Stage3Fwd::<false, true> { rho: [rho(1), rho(2)] }),
+        "stage3_fwd" => pass64::<Q, 3>(x, grain, Stage3Fwd::<false, false> { rho: [rho(1), rho(2)] }),
+        "stage3_bwd" => pass64::<Q, 3>(x, grain, Stage3Bwd::<false> { rho: [rho(1), rho(2)] }),
+        "stage5_fwd_unit" => pass64::<Q, 5>(x, grain, Stage5Fwd::<false, true>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
+        "stage5_fwd" => pass64::<Q, 5>(x, grain, Stage5Fwd::<false, false>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
+        "stage5_bwd" => pass64::<Q, 5>(x, grain, Stage5Bwd::<false>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
+        "stage5_bwd_unit" => pass64::<Q, 5>(x, grain, Stage5Bwd::<true>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
+        "stage3_bwd_unit" => pass64::<Q, 3>(x, grain, Stage3Bwd::<true> { rho: [rho(1), rho(2)] }),
+        "stage7_fwd_unit" => pass64::<Q, 7>(x, grain, Stage7Fwd::<false, true>::of::<Q>()),
+        "stage7_fwd" => pass64::<Q, 7>(x, grain, Stage7Fwd::<true, false>::of::<Q>()),
+        "stage7_bwd" => pass64::<Q, 7>(x, grain, Stage7Bwd::of::<Q>()),
         "stage9_fwd_unit" | "stage9_fwd" | "stage9_bwd_unit" | "stage9_bwd" => {
             let (unit, inv) = (kind.ends_with("unit"), kind.contains("bwd"));
             let roots = if unit { roots9::<Q>(1, 0) } else { roots9::<Q>(5, 1) };
@@ -2910,19 +2593,18 @@ pub(crate) fn probe_pass64<Q: NTTPrime64>(kind: &str, x: &mut [u64], roots: &[[u
                 (true, false) => nine_bwd::<Q, false>(x, grain, roots, t),
             }
         }
-        "reduced" => pass64::<Q, 1>(x, grain, Reduced, t),
+        "reduced" => pass64::<Q, 1>(x, grain, Reduced),
         other => panic!("{other:?} names no pass"),
     }
 }
 
-// The butterflies of the device's probe (`gpu64.wgsl`'s `probe`, operations 10 to 46, the same
-// numbering) on the CPU, a word at a time: eight points and four roots in, eight words out.
+// The device probe's butterflies (`gpu64.wgsl`'s `probe`, ops 10 to 46) on the CPU: eight points and
+// four roots in, eight words out.
 #[cfg(all(test, feature = "wgpu"))]
 pub(crate) fn probe_butterfly64<Q: NTTPrime64>(op: u32, v: [u64; 8], r: [[u64; 2]; 4]) -> [u64; 8] {
     let mut y = [0u64; 8];
     let mut put = |z: &[u64]| y[..z.len()].copy_from_slice(z);
     let ([a, b, c, d, e, f, g, _], roots) = (v, [r[0], r[1], r[2]]);
-    // The stages' flags: forward fold and unit from the operation's offset, backward unit.
     let (fold, unit) = (|at: u32| (op - at) & 2 != 0, |at: u32| (op - at) & 1 != 0);
     match op {
         10 => put(&Pass2Fwd::<false> { s: r[0] }.on::<u64, Q>([a, b])),
@@ -2940,27 +2622,26 @@ pub(crate) fn probe_butterfly64<Q: NTTPrime64>(op: u32, v: [u64; 8], r: [[u64; 2
         22 => put(&Pass4BwdUnit { u1: r[0] }.on::<u64, Q>([a, b, c, d])),
         23 => put(&Pass2BwdUnit.on::<u64, Q>([a, b])),
         24 => put(&Top2Bwd.on::<u64, Q>([a, b])),
-        30..=33 => put(&Stage3Fwd { rho: [r[0], r[1]], fold: fold(30), unit: unit(30) }.on::<u64, Q>([a, b, c])),
-        34 | 35 => put(&Stage3Bwd { rho: [r[0], r[1]], unit: op == 35 }.on::<u64, Q>([a, b, c])),
-        36..=39 => put(&Stage5Fwd::of::<Q>(r, fold(36), unit(36)).on::<u64, Q>([a, b, c, d, e])),
-        40 | 41 => put(&Stage5Bwd::of::<Q>(r, op == 41).on::<u64, Q>([a, b, c, d, e])),
-        42..=45 => put(&Stage7Fwd::of::<Q>(fold(42), unit(42)).on::<u64, Q>([a, b, c, d, e, f, g])),
+        30..=33 => typed!(F = fold(30), U = unit(30) => put(&Stage3Fwd::<{ F::ON }, { U::ON }> { rho: [r[0], r[1]] }.on::<u64, Q>([a, b, c]))),
+        34 | 35 => typed!(U = op == 35 => put(&Stage3Bwd::<{ U::ON }> { rho: [r[0], r[1]] }.on::<u64, Q>([a, b, c]))),
+        36..=39 => typed!(F = fold(36), U = unit(36) => put(&Stage5Fwd::<{ F::ON }, { U::ON }>::of::<Q>(r).on::<u64, Q>([a, b, c, d, e]))),
+        40 | 41 => typed!(U = op == 41 => put(&Stage5Bwd::<{ U::ON }>::of::<Q>(r).on::<u64, Q>([a, b, c, d, e]))),
+        42..=45 => typed!(F = fold(42), U = unit(42) => put(&Stage7Fwd::<{ F::ON }, { U::ON }>::of::<Q>().on::<u64, Q>([a, b, c, d, e, f, g]))),
         46 => put(&Stage7Bwd::of::<Q>().on::<u64, Q>([a, b, c, d, e, f, g])),
         other => panic!("{other} is no butterfly of the probe's"),
     }
     y
 }
 
-// Every leaf of `x`, in turn or across the pool, on its own roots or all on the first leaf's.
 #[cfg(test)]
-pub(crate) fn probe_leaves64<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], len: usize, inv: bool, own: bool, par: bool, t: &Tuning) {
+pub(crate) fn probe_leaves64<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], len: usize, inv: bool, own: bool, par: bool) {
     let m = x.len() / len;
     each_block(x, len, par, 0, &|at, leaf| {
         let i = if own { at } else { 0 };
         if inv {
-            on_lanes64::<Q, _>(LeafBwd { x: leaf, roots, m, i }, t.lanes64)
+            on_lanes64::<Q, _>(LeafBwd { x: leaf, roots, m, i })
         } else {
-            on_lanes64::<Q, _>(LeafFwd { x: leaf, roots, m, i, bound: 8 }, t.lanes64)
+            on_lanes64::<Q, _>(LeafFwd { x: leaf, roots, m, i, bound: 8 })
         }
     });
 }

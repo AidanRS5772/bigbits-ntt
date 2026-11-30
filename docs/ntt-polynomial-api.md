@@ -1,5 +1,13 @@
 # Proposed NTT features for polynomial arithmetic
 
+> **Status, 2026-11-29.** Section 2's prepared operands are covered by the API's spectra
+> (`SpectrumPlan`, `Spectrum::mul_assign`/`mul_add`), on the crate's own primes. Section 1's
+> single-prime transform plan was built (`Ntt32<P>`, `Ntt64<Q>`, forms `Lazy`, `Reduced`,
+> `Natural`) and taken out of the API the same day: on primes a caller cannot choose it had little
+> use. It would come back with primes the caller supplies, and with the single-prime convolution
+> mod p this document proposes; its code is kept at `.prof-opt/2026-11-29-level3/`. Sections 3 and
+> 4 remain proposals.
+
 Fast big-integer multiplication remains the priority for BigBits. Start with a
 single-prime plan that lets polynomial callers use the existing SIMD kernels
 directly, and ship it with prepared operands to make repeated products cheaper.

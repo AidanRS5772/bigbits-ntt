@@ -5,10 +5,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 `bigbits-ntt` is the transform core of BigBits (a big-integer library), split out as its own
 crate: number-theoretic transforms mod a pool of eight primes under 2^30, in SIMD lanes, at 1, 3,
 5, 9, 15 or 27 times a power of two points, one prime's cyclic convolution, the choice of primes and
-sizes for a product, and the CRT that turns five or six residues into three limbs. It carries
-nothing of a big integer (no carries between coefficients, no thresholds, no scratch of its own).
-The README states the calling contract and has a worked example. The design is
-`docs/ntt-30bit-simd.md`.
+sizes for a product, and the CRT that turns five or six residues into three limbs. Its public API
+is two levels of plans (a product, carried into limbs; a convolution or spectra, exact as three
+limbs a coefficient: "The public API" below), and the caller lends every
+buffer; it keeps no thresholds of a big integer's. The README states the calling contract and has
+worked examples. The design is `docs/ntt-30bit-simd.md`.
 
 Above the pool's reach there is a second tier in the same modules, every item of it suffixed
 `64`: three primes under 2^60 on whole 64-bit limbs, at the pool's sizes and at 7, 21, 25, 27,
@@ -46,7 +47,11 @@ cargo build
 cargo test                                         # in-crate, src/tests.rs; NEON on Apple silicon
 cargo test test_ntt_crt_returns_the_coefficient    # one test (tests::<name>)
 cargo test --release                               # no debug_asserts: see "Unchecked code" below
-ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin   # the AVX2 kernels, under Rosetta
+cargo test --features files                        # the calls on files (tests::files), memmap2's
+cargo run --example api_tour                       # every public name used once and checked
+cargo test --doc                                   # the plans' rustdoc examples
+ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin   # the AVX2 kernels, under Rosetta (asked of the CPU)
+RUSTFLAGS="-C target-feature=+avx2" cargo test --target x86_64-apple-darwin   # AVX2 fixed at compile time
 cargo test --target x86_64-apple-darwin            # x86-64 with no AVX2: one lane at a time
 cargo bench --bench ntt                            # against the 63-bit crate this replaced
 cargo run --release --example pool_search          # how the pool was chosen (`-- crate`: ours alone)
@@ -69,27 +74,35 @@ cargo test --target x86_64-apple-darwin --features wgpu device
 cargo run --release --features wgpu --example tune -- --only device --threads 1,8   # its fields and crossover
 NTT_ONE=device_product NTT_N=1048576 cargo test --release --features wgpu profile_one -- --ignored --nocapture
 NTT_ONE=device_product64 NTT_N=1048576 cargo test --release --features wgpu profile_one -- --ignored --nocapture   # the 60-bit tier there
-cargo run --release --features wgpu --example out_of_ram -- --limbs 67108864 --dir DIR   # a product past memory, from files
-cargo run --release --example out_of_ram -- --limbs 16777216 --cpu --tune leaf_roots64=0 --ram-only   # the CPU's, in memory
+cargo run --release --features files,wgpu --example out_of_ram -- --limbs 67108864 --dir DIR   # a product past memory, from files
+cargo run --release --features files --example out_of_ram -- --limbs 16777216 --cpu --ram-only   # the CPU's, in memory
 ```
 
-- Rosetta runs AVX2 but only reports it with `ROSETTA_ADVERTISE_AVX=1`. Without it the x86-64
-  run takes the one-lane fallback, and `test_vector_lanes_agree_with_one` prints that the AVX2
-  lanes were not checked. Rosetta is for correctness only: its timings mean nothing.
+- Rosetta runs AVX2 but only reports it with `ROSETTA_ADVERTISE_AVX=1`. Without it a generic
+  x86-64 build (which asks the CPU) takes the one-lane fallback, and
+  `test_vector_lanes_agree_with_one` prints that the AVX2 lanes were not checked. A build with
+  `RUSTFLAGS="-C target-feature=+avx2"` fixes AVX2 at compile time and runs it under Rosetta
+  either way: run both, as they are two ways into the kernels ("Lanes"). Rosetta is for
+  correctness only: its timings mean nothing.
 - **AVX-512 cannot be run on this machine** (Rosetta stops at AVX2), and has not been run
   anywhere yet, in either tier. Its kernels are the same generic ones, the x86-64 build
   compiles and inlines them, and `test_shuffle_tables` checks the tables its shuffles go by.
   Everything else about it is first exercised when the suite runs on a CPU with AVX-512F
-  (and DQ, for the 60-bit tier's lanes), where `by_arch!` and `on_lanes64` pick it and
+  (and DQ, for the 60-bit tier's lanes), where a generic build's `by_arch!` and `on_lanes64`
+  pick it (or a build with `+avx512f`, `+avx512dq` fixes it) and
   `test_vector_lanes_agree_with_one` checks its lanes (it prints "NOT checked" elsewhere).
 - The WebAssembly target needs `rustup target add wasm32-wasip1`. Bun's WASI crashes partway
   through the suite; Node's and wasmtime's run it. `usize` is 32 bits there: every size fits,
   but a shift count on a `usize` must stay under 32.
 - Developed on Rust 1.95; there is no `rust-toolchain` file.
-- `cargo fmt --check` and `cargo clippy` both report on the tree as it stands. Neither is a
-  gate, so don't run `cargo fmt` over the crate inside an unrelated change.
-- The README's example is not a doctest (`cargo test` runs none). When a signature in it
-  changes, update it by hand and run it once as a scratch example.
+- `cargo clippy` reports nothing on any target or feature set as of 2026-11-30 (aarch64 with and
+  without `files,wgpu`, x86-64, wasm32 with and without `simd128`): every lint was fixed or, where
+  the rewrite changed a kernel's code, kept with an `#[allow]` that says what it measured. It is
+  not a gate, but keep it clean. `cargo fmt --check` reports on the tree as it stands and is not a
+  gate either, so don't run `cargo fmt` over the crate inside an unrelated change.
+- The README's Rust examples are doctests (`ReadmeDoctests` in `lib.rs`, under `cfg(doctest)`),
+  so `cargo test --doc` compiles and runs them beside the plans' rustdoc examples. A fence that
+  is not Rust needs its language (`bash`, `toml`), or rustdoc takes it for Rust.
 - `benches/ntt.rs` measures against `bigbits-ntt-old`, a dev-dependency on this repository at
   `fe508c3` (three 63-bit primes). It is fetched by git, so the first bench build needs the
   network. It and criterion are dev-dependencies everywhere but WebAssembly, where criterion
@@ -113,21 +126,29 @@ user.
   ```
 
   That override rewrites BigBits' `Cargo.lock`; it is never committed.
-- **`lib.rs` lists the public API by name**, and that list is all of it (53 names: a whole
-  product, then each tier's primes, sizes, tables, transform, convolutions and CRT, and the
-  `Tuning` every call takes with its `Cut`). The
-  modules are private, so a `pub` item inside one is the crate's own unless `lib.rs` names
-  it. Adding to the API is adding to that list, on purpose. The prime traits
-  (`NTTPrime32`, `NTTPrime64`) and the table traits (`NTTTwidles32`, `NTTTwidles64`) are
-  sealed: each is a name over a supertrait that is not exported (`Prime32`, `Prime64`,
-  `Tables32`, `Tables64`), which holds the constants, the cache and the tables' accessors.
-  The arithmetic (`Montgomery`, `Shoup`, `mod_mul32`, `mul_shoup64` and the rest) is not
-  public. `dev` and five functions are exported but hidden from the docs, for the benchmark,
-  the pool search and the timings; they are not API (`dev` carries the lazy `transform32`,
-  which the benchmark times, and under the `wgpu` feature `gpu_adapter`, for the tuner). BigBits' `mul.rs` does
-  `use bigbits_ntt::*` and reached into much of what is now private, so it needs repair
-  when it is moved over. The spelling `Twidles` in the table names is the API, not a typo to
-  fix in passing.
+- **`lib.rs` lists the public API by name**, and that list is all of it (12 names, the two
+  levels of "The public API": `Product`; `Convolution`, `Shape`, `SpectrumPlan`, `Spectrum`,
+  `Bound`, `Sign`, and for a GPU's spectra `DeviceStorage` and `SpectrumStorage` (2026-11-30);
+  and `NttError`, the `Tuning` every call takes, its `Cut`). The user chose this
+  on 2026-11-29 in place of 53 names that exposed every piece under a product, and the same day
+  took out a third level, one prime's transform (`Ntt32`, `Ntt64`, `Form` and the primes with
+  them): on primes a caller cannot choose it had little use. Its code and tests are kept at
+  `.prof-opt/2026-11-29-level3/` (git-ignored, so on this machine only). The
+  modules are private, so a `pub` item inside one is the crate's own unless `lib.rs` names it.
+  Adding to the API is adding to that list, on purpose. No prime is public: the prime traits
+  (`NTTPrime32`, `NTTPrime64`, now `dev`'s) are sealed, each a name over a supertrait that is not
+  exported (`Prime32`, `Prime64`), which holds the constants and the cache.
+  - **`dev` is exported but hidden from the docs,** for the benchmark, the tuner, the pool search
+    and the timings, and is not API. It holds every old public name (`ntt_product`, the per-prime
+    convolutions, `CRT32`/`CRT64`, `ntt_sizes32`, the tables, `ntt32`/`ntt64`, the reorderings,
+    `NttSpectrum`, `with_ntt_prime`, the lazy `transform32`, `ntt_lanes`, `ntt_lanes64`, the
+    primes and their traits, and under the `wgpu` feature `gpu_adapter`).
+  - **BigBits will need repair:** its `mul.rs` does `use bigbits_ntt::*` and reached into much of
+    what is now private. Its own `Shape` would also shadow the crate's under the glob,
+    so it should import by name. Its `verify.rs` reads the old primes' constants, which are not
+    public now; it should check mod primes of its own.
+  - The spelling `Twidles` in the table names (now `dev`'s) is the name, not a typo to fix in
+    passing.
 - `rayon` is kept at the version BigBits uses so both run on one global pool.
 
 ## Architecture
@@ -186,34 +207,76 @@ high multiply, is on `u32` and `Neon` only: the others' policy never calls it.
 WebAssembly's, where an engine makes a slow high multiply of two widening ones and a shuffle,
 nor a lane at a time, where one 64-bit product a word does it. `mul_hi_dbl` and `half_sub`
 (the rounded policy's pointwise product) are on `u32` and `Neon` only, as `mul_hi_rd` is, and
-`prefetch` is a hint only `Neon` gives. `by_arch!` declares a
-function that runs a kernel on the machine's widest: it takes `fn name<generics>(args) =>
-kernel`, where the kernel is an `#[inline(always)] unsafe fn` whose first type parameter is
-the lanes. `ntt_lanes()` makes the choice. On x86-64 it asks the CPU at each call, and the
-macro wraps the AVX-512 and AVX2 instances in `#[target_feature]` functions. NEON is always
-there on AArch64. WebAssembly has nothing to ask at run time: `Wasm` exists when the crate is
-built with `simd128`.
+`prefetch` is a hint only `Neon` gives.
 
-`set_ntt_lanes_cap` (doc-hidden) caps that choice for the whole process, to time or test a
-narrower form on a machine with a wider one. Every form gives the same values, so it changes
-nothing but the time.
+**The lanes are the build's, a type the target fixes at compile time** (the user's design of
+2026-11-30, in place of a choice at each call and two caps): `Vector` for the 30-bit tier and
+`Vector64` for the 60-bit, each a `cfg` alias. NEON on AArch64; `Wasm` and `Wasm64` where the
+crate is built with `simd128`; `Avx512` and `Avx512x64` (with DQ) or `Avx2` and `Avx2x64` on
+x86-64 where the build enables them (`-C target-cpu=native`, `-C target-feature=+avx2`); one
+lane otherwise. `by_arch!` declares a function that runs a kernel in `Vector`: it takes `fn
+name<generics>(args) => kernel`, where the kernel is an `#[inline(always)] unsafe fn` whose
+first type parameter is the lanes, and calls `kernel::<Vector, ..>` with nothing decided at run
+time. `on_lanes64` does the same with `Vector64`.
+
+- **Two builds still choose at run time, by `ntt_lanes()`**, and the macro writes that path out
+  under `cfg(any(test, all(target_arch = "x86_64", not(target_feature = "avx2"))))`:
+  - **x86-64 built without AVX2** asks the CPU (`is_x86_feature_detected!`) and runs AVX-512 or
+    AVX2 in `#[target_feature]` wrappers where it has them, so one generic binary keeps its
+    SIMD (the user's choice: compile-time where the build says, detection where it does not).
+  - **A test build** may run a narrower form than the build's: `cap_lanes(cap)` (`cfg(test)`,
+    process-wide, in the 30-bit tier's lanes, which also say the 60-bit form) is how
+    `test_kernels_agree_with_one_lane` holds every form to one lane and `profile_one`'s
+    `NTT_LANES_CAP` times one. Every form gives the same values, so a test beside it is not
+    changed. It does not exist in the library a caller builds.
+- **What went:** `set_ntt_lanes_cap` (public in `dev`) and `Tuning::lanes64` (the most 64-bit
+  lanes the 60-bit kernels took, 41 fields to 40). So a CPU where AVX2's 64-bit lanes lose to a
+  word at a time is answered by the build (without `+avx2`, or a `cfg` in `Vector64`), not by
+  a field. The benchmark times the build's form and `ntt_one_lane` only.
+- The choice was never a cost a point: one atomic load and a branch a kernel call. What moved
+  speed was the flags kernels tested a point, which are types now too ("Flags as types").
 
 `Avx512` shuffles by one two-source permute on tables (`split_lanes`, `join_lanes`); the other
 backends use their own fixed shuffles.
 
-Three rules follow from how that inlining works:
+Three rules follow from how that inlining works on a build that asks the CPU:
 
 - A kernel and everything it calls must be `#[inline(always)]` with no closures holding vector
   work. Only what inlines into the wrapper is compiled for AVX2; anything else would call each
   intrinsic out of line.
 - Anything hot that does not go through `by_arch!` is compiled for baseline x86-64, with no
   AVX2 even from the autovectoriser.
-- `Avx2` and `Avx512` must only exist inside their wrappers. Nothing checks this but the macro.
+- `Avx2` and `Avx512` must only exist inside their wrappers, or in a build that enables them
+  (where they are `Vector`). Nothing checks this but the macro.
+
+A build that enables AVX2 or AVX-512 has none of those limits: the whole crate is compiled for
+them. Such a build leaves the forms it never runs unused (`Avx512` in an AVX2 build, `Avx2` in an
+AVX-512 one): they carry `cfg_attr(.., allow(dead_code))` for those builds alone, outside tests.
 
 A new backend is an impl of `Lanes` and the target's `Vector` alias, which `ntt_lanes` and
-`by_arch!` go by everywhere but x86-64 (whose two forms are chosen at run time: a width in
-`ntt_lanes` and a branch in `by_arch!` each). `MAX_LANES` (16) sizes the kernels' small stack
-arrays, and `narrow_tail` names each half-size a vector can be wider than.
+`by_arch!` go by. `MAX_LANES` (16) sizes the kernels' small stack arrays, and `narrow_tail` names
+each half-size a vector can be wider than.
+
+**Flags as types.** No kernel's loop tests a flag it was given: a flag is a type, `On` or `Off`
+(`Flag`, `field.rs`), or a const generic, and the call that has it as a value turns it into
+one once (`typed!(F = fresh, M = minus => body)`, a copy of `body` a combination). The user's
+rule of 2026-11-30, with the lanes' ("Lanes"). The prof-opt pass of that day found the rule
+broken where it cost most, a spectrum's terms (`fresh`, `minus`, and `plain` for no scale, all
+read a vector: 6 to 8 of 30 to 35 instructions a NEON vector, and a branch around the sum's
+load):
+
+- As types the 30-bit shifted term is 1.24 to 1.29 times as fast on one thread, the plain one
+  1.15 to 1.39, the 60-bit 1.09 to 1.11 and 1.04 to 1.06; a BigBits-shaped batch 1.05 to 1.07
+  (30-bit) and 1.02 (60-bit). On eight threads, 1.04 to 1.24 in the cache (2^16 points) and
+  level past it, where a term runs at the memory's bandwidth. The estimate was 1.05 to 1.15: the
+  branches split the loop into blocks, and `minus` made it compute both sum and difference.
+- The scan that finds such loops is `.prof-opt/2026-11-30-api/flags.py` (an innermost loop
+  doing arithmetic that tests a register it never writes); run it on a release build's
+  disassembly after adding a kernel. Its hits that are not flags: a one-lane core's trip count
+  (`core_2`, `core_par`), setup loops over the primes.
+- **One exception, measured:** the reordering's `interleave` keeps `turn` and `back` as values.
+  As const generics it read 0.8 to 2.6% slower at 3,072 to 3,840 points and level from 61,440
+  (no faster anywhere); that reordering moves 1 to 2% with unrelated changes.
 
 **Twiddles (`twiddles.rs`).** SIMD loads cannot stride, so tables are contiguous per stage, as
 parallel arrays of w and its second word (`factor`). A transform of n = a·2^k points has up to
@@ -250,8 +313,9 @@ butterflies and then goes on to its contiguous blocks; backward does the blocks 
 Everything is in place: no scratch, no shuffle, no bit reversal.
 
 **The crate is on one thread unless a caller says otherwise, call by call**, and `placed`
-(`lib.rs`) is where that is decided, for every public call that can split: `ntt_product`, the
-convolutions, `ntt32`, `ntt64` and the reorderings. Each hands it its work, counted in the
+(`lib.rs`) is where that is decided, for every call that can split: the plans' (`Product`,
+`Convolution` and `SpectrumPlan`'s calls) and `dev`'s (`ntt_product`, the per-prime
+convolutions, `ntt32`, `ntt64` and the reorderings). Each hands it its work, counted in the
 points its transforms go over (a transform of n points is n, a convolution 3 n, a square 2 n,
 a product its primes' convolutions together), against its tier's floor: `pool_from` for
 the pool's tier and a product on it, `pool_from64` for the 60-bit tier's calls (each call
@@ -377,11 +441,12 @@ negated. `convolution.rs` makes up for that on the way in: it loads limb j at sl
 n. A convolution's result is then in natural order. `NTTForward`/`NTTBackward` pick the network
 and nothing else.
 
-**What a caller is given is not what a convolution runs.** `transform32` and `transform64` are
+**The reduced transforms are not what a convolution runs.** `transform32` and `transform64` are
 the lazy networks above: lazy ranges, and a backward that is the transpose, not the inverse.
-Everything inside the crate calls those. `ntt32` and `ntt64`, the public transforms, are each
-one of them and one more pass, which gives the contract a caller expects: residues under p in
-and out, and backward after forward is the input. **Never call `ntt32` or `ntt64` from a
+Everything inside the crate calls those. `ntt32` and `ntt64` (`dev`'s, once the public
+transforms; the crate's tools are their only callers now) are each one of them and one more
+pass, which gives the contract a caller of a transform expects: residues under p in and out,
+and backward after forward is the input. **Never call `ntt32` or `ntt64` from a
 convolution or a product**: the pass is 5-16% of a transform, and a convolution makes up for
 the scale and the order for nothing (the negated load, the CRT's constants).
 
@@ -467,7 +532,7 @@ that (`core_halves`), side by side where a core of their size splits.
 
 **Ranges and scale.**
 
-The lazy networks' (a caller's `ntt32` takes and leaves [0, p), with no scale):
+The lazy networks' (`dev`'s `ntt32` takes and leaves [0, p), with no scale):
 
 | Where | Range | Value |
 |---|---|---|
@@ -498,10 +563,13 @@ above it.
   primes hold, goes on to 15·2^21, the longest five have (P8's 27·2^20 the fifth). Past that `ntt_sizes32` returns
   `Err(NttTooLarge)` carrying the request, and so does `find_ntt_size::<P>`: the product is
   the 60-bit tier's. **The two tiers stay separate
-  calls.** A name the tiers share carries `32` or `64` (`ntt32`/`ntt64`,
-  `ntt_convolution32`/`64`, `NTTPrime32`/`64`, `NTTTwidles32`/`64`, `dyn_ntt_table32`/`64`,
-  `CRT32`/`CRT64`, `ntt_sizes32`/`ntt_size64`, `ntt_root32`/`64`, `mod_mul32`/`64`); what only one tier has
-  keeps its name (`NttSizes`, `SliceNTTTwidles`, `with_ntt_prime`, `P1`..`P8`, `Q1`..`Q3`).
+  calls.** A name the tiers share carries `32` or `64` (the constructors `cpu32`/`gpu64` and
+  `cyclic_len32`/`64`, and inside the crate `NTTPrime32`/`64`, `ntt32`/`ntt64`,
+  `ntt_convolution32`/`64`, `dyn_ntt_table32`/`64`, `CRT32`/`CRT64`, `ntt_sizes32`/`ntt_size64`,
+  `mod_mul32`/`64`); a public name over both tiers carries none (`Product`, `Convolution`,
+  `SpectrumPlan`, `NttError`); what only one tier has keeps its name (`NttSizes`,
+  `SliceNTTTwidles`, `with_ntt_prime`, `P1`..`P8`, `Q1`..`Q3`). The user kept the rule on
+  2026-11-29 over one generic `Ntt<P>` (for the transform plans, since removed).
 
 The table is the target's: one measured on NEON, which x86-64 takes too until its own is
 measured (a third `cfg` then), and one for WebAssembly. To measure it again:
@@ -565,9 +633,151 @@ products on 64-bit targets (`assemble_wide`) and from 32-bit words on the others
 **A product's fixed costs** are `ntt_sizes32` (about 150 ns) and `CRT32::scaled` (about
 50 ns), paid at each call: nothing beside a product of the sizes the crate is for.
 
+## The public API
+
+Two levels, the user's design of 2026-11-29 (this section and the README are its record; the
+plan was `~/.claude/plans/so-i-think-there-glowing-dewdrop-*.md`). Its third level, one prime's
+transform, was built and removed the same day (kept at `.prof-opt/2026-11-29-level3/`);
+`docs/api-later.md` has what the change left for later. Each is a **plan** made for a shape, which fails at once with an `NttError` (`TooLarge`,
+`NotASize`, `NoDevice`, `Device`, `Io`) and states every buffer's length. **The caller lends
+everything**: scratch, a spectrum's storage, a scratch file's path, and on the 32-bit primes
+optionally the twiddle tables (`_in` constructors, built in that memory at construction, never
+the cache). A plan keeps a copy of the tuning it was made under.
+
+- **Lengths assert, in release too.** A buffer, operand or table of the wrong length, spectra of
+  two plans, or a band past the rule below, panics with both lengths: those checks guard the
+  kernels' raw pointers, so they cannot be `debug_assert`s. Words outside a form's input range
+  are `debug_assert`s only (a lane wraps, nothing is read out of bounds). No public call takes
+  a lazy word from the caller, so none of those can be reached through the API.
+- **Level 1, `Product`** (`convolution.rs`): `new(la, lb, &t)`, `out_len` (la + lb),
+  `scratch_len`, `mul`, `sqr` (on a plan of one length twice). Tier and device are the crate's,
+  the device's silent fallback as `ntt_product`'s. An empty operand gives zeros. Its scratch is
+  the plan's alone, the same with or without `wgpu`: the device carries into the product's own
+  limbs ("The device carry").
+- **Level 2, `Convolution`** (`convolution.rs`): `cpu32`/`cpu64`/`gpu32`/`gpu64(Shape, &t)`, strict.
+  - **Shapes.** `Shape::Linear { a, b }` (each tier's selection as a product's of those lengths)
+    or `Shape::Cyclic { n }`: every prime at n (`cyclic32`/`cyclic64` in `size.rs`, the five or
+    six largest pool primes that have n, `NotASize` otherwise; 27 2^k never, 5 and 15 2^k only
+    P1..P5). `cyclic_len32/64` give the least valid n.
+  - **Lent tables.** `cpu32_in` and `table_len32` (Σ n_p words), through `LentTables32`
+    (`twiddles.rs`, a `SliceNTTTwidles` with its prime's type left off).
+  - **The GPU constructors** exist in every build and are `NoDevice` where there is none.
+- **Level 2 beside it, `SpectrumPlan`** (`spectrum.rs`): `cpu32`/`cpu64`/`cpu32_in`/`gpu32`/`gpu64(min_len,
+  Bound, &t)`.
+  - **The calls.** `forward(x, storage)` gives a `Spectrum`, `zeroed(storage)` an empty one,
+    then `mul_add`, `mul_add_shifted(x, y, shift_bits, Sign)`, `mul_assign`, `square`, then
+    `invert` or `invert_band(s, from, lo, mid, hi)`, which return `Result<(), NttError>`: a GPU
+    plan's device fault (as `Convolution::mul` does; a CPU plan's is always `Ok`).
+  - **Storage** is anything `SpectrumStorage` (sealed): host words for a CPU plan (`&mut [u64]`,
+    `&mut Vec<u64>`, `&mut [u64; N]`), a `DeviceStorage` for a GPU plan. The wrong kind panics. A
+    `&mut DeviceStorage` the caller holds by reference is passed as `&mut *store` (a generic
+    argument is moved, not reborrowed).
+  - **`Bound`** is `Terms(t)` (under t 2^128), `Bits(b)` or `Signed(b)` (two's complement out);
+    `Need` is `Bound::need`/`held_by` in `size.rs`. Both tiers hold 2^177 either side of zero
+    (six pool primes are 2^178.2 to 2^178.9, the three 60-bit 2^178.3). The user accepted that
+    room over adding primes, so BigBits' batch bound falls from 2^186 to 2^176.
+  - **On a GPU** (`gpu32`, `gpu64`; built 2026-11-30, the user's choice of a device store the
+    caller holds over host storage uploaded each call or an arena the plan owns):
+    - **The storage.** `plan.device_storage()` makes one spectrum's room on the process's device,
+      a buffer a prime (`gpu::DeviceSpectrum`), which the caller holds and drops; `Device` where
+      the device cannot make it. It records its plan's `Plan`, and a plan takes only its own.
+    - **Every call runs on the device**, and only limbs and a term's twist cross: a forward transform (`Job::forward`
+      on the pool's tier, `Job::forward64` on the 60-bit: the limbs load in its first pass), a
+      term (`term_kernel`, `term_kernel64`), a pointwise product (the products' own `pointwise` and
+      `square` kernels) and the way back (the 60-bit tier's `Reduce` pass where `wide`, each
+      prime's backward network in place, the CRT on the band, signed where the bound is).
+    - **A term's twist is made on the host** by `Twist32`/`Twist64`'s own code (`Twist32::new` is
+      generic over the policy: the device takes `Lazy`'s second words) and sent up each term,
+      every prime's run table and runs' constants in one buffer each (n/L + L pairs a prime).
+    - **The host waits only for the way back.** Each call is one submission (`Job::send`), not
+      waited for: the queue keeps them in order. So a call cannot return the device's fault: a
+      spectrum carries the first one (its operands' too), and `invert` returns it.
+      - **Nothing else may wait for the queue.** A mapped upload waits for whatever last used its
+        buffer, and the products' (`Gpu::upload`) wait for every submission: a batch of 2^16 points
+        took 4.45 ms that way, a round trip of the device (about 240 µs on the M1) each forward and
+        each shifted term. So a forward's limbs go up in two buffers of their own taken in turn,
+        each waiting only for the submission that last read it (`spectrum_limbs`,
+        `Gpu::upload_till`), and a term's twist goes through the queue's own write, which waits for
+        nothing (`Gpu::write`, a little data). The batch then took 1.81 ms.
+    - **The words are the CPU's**: on the 60-bit tier on every host, on the pool's where the
+      CPU's policy is Shoup's (x86-64), and by residue and range on AArch64.
+    - **The CRT on the device** reads from a band's start (the pool's `Crt.at`, the 60-bit tier's
+      `at`) and is signed by a key flag (`SIGNED`): a bias a digit, and 2^bits off the limbs, as
+      `digit_range` and `ScaledCrt64::digits` do.
+    - **Not done:** a spectrum past the device's memory (it is `Device` from `device_storage`, not
+      held as rows); lent tables (`cpu32_in` has no GPU form).
+    - **Measured on the M1 through Metal** (`profile_one`'s `device_spectrum_*` kinds against the
+      CPU's `spectrum_*`, the presets' device fields). A batch as BigBits runs one (three operands
+      forward, six shifted signed terms, one way back: `spectrum_batch`), in ms:
+
+      | Points | Device, pool's | One thread | Eight | Device, 60-bit | One thread | Eight |
+      |---:|---:|---:|---:|---:|---:|---:|
+      | 16,384 | 1.44 | 0.92 | | 1.34 | 1.57 | |
+      | 65,536 | 1.81 | 4.04 | 1.70 | 2.00 | 6.65 | 2.68 |
+      | 262,144 | 6.49 | 18.9 | | 6.75 | 28.6 | |
+      | 2^20 | 23.8 | 78.6 | 31.8 | 25.7 | 123 | 35.2 |
+      | 2^22 | 119 | 380 | 169 | 118 | 524 | 155 |
+
+      A call alone, waited for: a forward transform at 2^22 points 18.9 ms against 30.6 on eight
+      threads (pool's tier) and 23.2 (60-bit); a shifted term 7.2 to 7.7 ms against 7.6 to 8.1,
+      level, as a pass over memory is on either. A call's fixed cost on the device is about 240 µs
+      where it is waited for (a plain term of 4,096 points).
+- **What a spectrum holds** (private): `deg`, the factors of 2^-32 (or 2^-64) its words carry a
+  coefficient (each pointwise product one more; `invert` takes them off through
+  `CRT32::scaled_by(sizes, deg)` / `CRT64::scaled_by(n, deg)`, and a term of another count gets
+  R^Δ folded into its constant); `wide` (a 60-bit forward's words are under 16p, everything else
+  under 4p, and `invert` reduces first); `reach`, the coefficients its terms span; `fresh`
+  (`zeroed` touches nothing until its first term, which is written, not added). 32-bit sums are
+  kept narrow (two 4p words overflow a lane).
+- **The band rule.** A band [from, from + len) is exact if and only if from + len ≤ min_len and
+  from + min_len ≥ reach: each prime's size is at least min_len, so what wraps lands under
+  reach - n_p ≤ from. It is what BigBits' middle product reads (from s - 3 at 2s + 1 points).
+- **The shift twist** (`Twist32`, `Twist64`). The load puts limb j at slot n - j, so a spectrum is
+  of x(w^-f), and shifting a product up by d limbs is multiplying slot s by W^f(s) with W =
+  w^(n-d), f = `frequency`.
+  - **How it is made.** Slot s = b 2^t + q holds f = e_b + a rev_t(q) (`BLOCK_RESIDUES`), and
+    with q = h L + l, W^f(s) = T[l] R(b, h). T is a table of a run's L points built by doubling
+    with Shoup multiplies, and R is one constant a run (popcount(h) multiplies, the term's 2^rho
+    folded in).
+  - **L is the tuning's `twist_run`,** a power of two from 16 to 1,024 (a table that long on the
+    stack). The preset is 1,024: against 256, 8 to 14% faster a term on the pool's tier and 1 to
+    2% on the 60-bit; 16 took 2.5 and 1.4 times as long. Building T by `mod_mul` (a remainder an
+    entry) was a fifth of a term at 65,536 points.
+- **The signed CRT** (`ScaledCrt32::signed`, `ScaledCrt64::signed`, a `Flag` type of the kernels,
+  `G`, as `Block` is): residue j's term gets (2^bits mod p_j) times the primes before it
+  inverted, in the residue domain, and 2^bits comes off the 192-bit value after `assemble`.
+- **Files** (`files.rs`, the off-by-default `files` feature: memmap2 and libc).
+  - **The calls:** `Product::mul_files`/`sqr_files(a, b, out, scratch, &t)` (lengths from the
+    files), `Convolution::mul_files`/`sqr_files(&self, x, y, out, scratch)` (lengths checked
+    against the plan; out is lo | mid | hi).
+  - **Every file call runs `leaf_roots64 = 0`** on top of the tuning (the user's choice: a call
+    past memory must not hold 96 bytes a limb of tables).
+  - **The files.** Inputs are mapped read-only, and a part of a word is `InvalidData`. Outputs
+    are preallocated (`F_PREALLOCATE` on Apple, `posix_fallocate` on Linux), so a full disk is an
+    `Io` error and not a SIGBUS in a mapped write. A scratch file is `create_new` at the
+    caller's path and removed on every exit, and every path written must be its own.
+  - **Where it runs.** Not on WebAssembly or big-endian targets (`compile_error!`).
+- **The plans' work counts for `placed`** (measured 2026-11-29 on the M1).
+  - **A spectrum's forward** is its primes' points, as a transform's (3n on the 60-bit tier).
+  - **A term** is those over `SHIFTED32` = 3 (shifted) or `PLAIN32` = 5 (plain, and a pointwise
+    product) on the pool's tier, and over `SHIFTED64` = 2 or `PLAIN64` = 3 on the 60-bit. Those
+    are a term's time as a share of a forward on one thread (shifted 0.29 to 0.38 and 0.43 to
+    0.55, plain 0.17 to 0.25 and 0.26 to 0.33).
+  - **What the tuner read** (`tune --compare` on `--work spectrum`, eight and four threads, back
+    to back and 200 µs apart): every term under the floor 0.99 to 1.016 of the pool unused, and
+    over it 1.2 to 3.8 times faster. Nothing loses.
+  - **`Product` and `Convolution`** count their primes' convolutions (`plan.work`).
+
 ## A whole product
 
-`ntt_product(a, b, lo, mid, hi, scratch, tuning)` (`convolution.rs`) is the one public call
+`Product` (`convolution.rs`) is level 1 ("The public API"): `Product::new(la, lb, &t)` is
+`plan`, and `mul`/`sqr` are `product_on` with the CRT's `Carry` sink, so a call leaves the
+product's own limbs. `ntt_product` (now `dev`'s) is the same with the coefficients' three limbs
+apart (`Out::Split`), and `convolve_on` the same for a length of coefficients other than a
+product's (a cyclic `Convolution`) and for lent tables. What follows is `ntt_product`'s path, which
+`Product` runs.
+
+`ntt_product(a, b, lo, mid, hi, scratch, tuning)` is the one call
 that is not a tier's own: it picks the tier (`plan`: the pool where `ntt_sizes32` has an
 answer and the product is under the tuning's `wide`, the 60-bit tier from there and past the
 pool's reach, `Err(NttTooLarge)` past both), runs every prime's convolution on the process's
@@ -579,7 +789,7 @@ piece of all its convolutions' points, which splits as any piece does), where th
 into stretches across the pool too (`cut_crt`, `crt32_stretches`, `crt64_stretches`: it was
 a quarter of a pooled product while it ran on one thread), and all of it in the one trip to
 the pool. It leaves three limbs a
-coefficient; the carries are still the caller's. **Everything under it stays per tier**, and
+coefficient (`Product` carries them: "The carry"). **Everything under it stays per tier**, and
 that is on purpose: below a product every buffer is a prime's word (`u32` or `u64`) and
 every call is generic over a `P` or a `Q`. `product_on` takes the plan, which is how the tests
 reach the 60-bit tier at small sizes.
@@ -595,9 +805,30 @@ is the 60-bit tier as built (2026-11-27; "The 60-bit tier on the device" below).
 feature the crate depends on rayon alone, and the fourteen `device_*` fields are there and do
 nothing.
 
-- **The way in is `ntt_product`** (`on_device` in `convolution.rs`). Where a product has at
-  least the tuning's `device_from` coefficients, it runs on the device, whichever tier the
-  CPU would have taken (`plan` is asked first, for its error).
+- **The ways in.** `Product` (and `ntt_product`) go by `on_device` in `convolution.rs`: where a
+  product has at least the tuning's `device_from` coefficients, it runs on the device, whichever
+  tier the CPU would have taken (`plan` is asked first, for its error), and falls back to the
+  CPU in silence.
+  - **The device carry** (2026-11-30, api-later's old section 4; every way the device holds a
+    product, the user's choice). `Product` hands the device `Out::Carried(out)` and the plan's
+    scratch, and the device leaves the product's own limbs, carried on the host from wherever its
+    coefficients' three limbs are:
+    - **Held whole** (the pool's tier always; the 60-bit tier's `Kept` and `OneTable`): straight
+      from the mapped bytes into `out` (`land`), one pass where a copy of 24 bytes a coefficient
+      and a carry were two. `Product` on the device took 0.92 to 0.95 of its time at 2^20 and
+      2^21 limbs on both tiers.
+    - **As rows on the device** (`Mode64::Rows`, which leaves the scratch unused): mid and hi land
+      at the scratch's start (`Landing::Apart`), and `carry_split` carries.
+    - **Out of core**: each batch of `Rows64::finish` writes the limbs of exactly the
+      coefficients whose residues it was gathered from, so mid and hi land over Q1's and Q2's
+      residues at the same places (`Landing::Over`), even with the next batch gathered first.
+    - So `Product::scratch_len` is the plan's alone, the same with or without `wgpu` and
+      whatever `device_from` says. `ntt_product` and `Convolution::gpu*` keep the split form.
+  - **The strict ways** are `Convolution::gpu32`/`gpu64`, which run `gpu::product`/`product64` on
+    the plan's sizes, cyclic ones too (the asserts take len ≤ n). Where they run no fallback is
+    taken: `Declined` becomes the call's error (`NoDevice` where it has
+    `no_adapter`, else `Device(reason)`). The tests reach `NoDevice` through the thread-local
+    `gpu::NO_DEVICE`.
   - **Which tier there is the device's own** (`device_wide`): `gpu::product`, the pool's
     tier, where `ntt_sizes32` has sizes and the product is under `device_wide`, and
     `gpu::product64`, the 60-bit tier, from it and past the pool's reach.
@@ -940,11 +1171,12 @@ it reuses is the size rule (`ntt_radix`, `frequency`), the tests of what splits
   135 a pass, a trip and a pass. A Winograd 9-point would save no products: untwisted it is
   about 10, as the trip is (the multiply by one of the first third is what brings its legs
   under 2p), and twisted 18 either way.
-  - **Its radix-3 butterflies carry their flags as types** (`Stage3FwdAs<FOLD, UNIT>`,
-    `Stage3BwdAs<UNIT>`, dispatched once a trip by `nine_fwd`/`nine_bwd`). A pass's one loop
-    is split by the compiler on `unit` and `fold`; six loops in one tile's closure are not, and
-    as fields every loop tested them a point: 36 instructions where a pass's loop is 30, and
-    the trip 13 to 35% slower than two passes on one thread.
+  - **Its radix-3 butterflies carry their flags as types** (`Stage3Fwd<FOLD, UNIT>`,
+    `Stage3Bwd<UNIT>`, dispatched once a trip by `nine_fwd`/`nine_bwd`). Six loops in one
+    tile's closure are not split by the compiler on a field, and as fields every loop tested
+    them a point: 36 instructions where a pass's loop is 30, and the trip 13 to 35% slower than
+    two passes on one thread. Since 2026-11-30 every stage's flags are types, the trip's and the
+    passes' one type ("Flags as types").
   - Measured on the M1 (`.prof-opt/2026-11-26-radix9/results.md`), ns a point: on one thread
     the trip is level with two passes (0.94 against 0.93 for the whole transform's forward in
     the cache, 1.13 against 1.13 over 64 MB backward); on eight threads over 64 MB it is 0.30
@@ -1087,14 +1319,13 @@ it reuses is the size rule (`ntt_radix`, `frequency`), the tests of what splits
   sign (neither has an unsigned 64-bit compare). `load2`, `load4` and `store4` take words
   that lie in turn apart by twos and fours; AVX-512's go by plain tables (`PICK64`) that
   `test_shuffle_tables` follows on any machine. `reverse` turns a vector's lanes about,
-  for `ntt64`'s backward pass. `ntt_lanes64()` is the count the machine has, and a kernel
-  runs in the widest form at or under the tuning's `lanes64` (`lanes64_within`, which
-  `on_lanes64` asks); `set_ntt_lanes_cap` caps the machine's side with the tier below's.
+  for `ntt64`'s backward pass. A kernel runs in the build's form, `Vector64` ("Lanes" above),
+  and `ntt_lanes64()` is its count (on a generic x86-64 build, the CPU's).
 - **Kernels.** A butterfly is a struct implementing `Butterfly64<N>`: `on` takes a word of
   each of N legs or a vector of each, and is written once. `sweep_on` runs one over a pass's
   legs: in vectors, then what a vector leaves in `Lanes64::Narrow` (AVX-512's is AVX2's),
   then a word at a time. A `Kernel64` is a struct of arguments with a generic `run`, and
-  `on_lanes64(kernel)` runs it in the machine's widest lanes; on x86-64 that is inside a
+  `on_lanes64(kernel)` runs it in the build's lanes; on a generic x86-64 build that is inside a
   `#[target_feature]` function, so **`run` and everything under it is `#[inline(always)]`
   with no closures holding vector work**, the same rule as `by_arch!`. The kernels are
   `Sweep` (a pass or a stage over a stretch, through `pass64`), `LeafFwd` and `LeafBwd` (a
@@ -1102,8 +1333,12 @@ it reuses is the size rule (`ntt_radix`, `frequency`), the tests of what splits
   `ntt64` adds to a backward transform). Every form does
   the same steps on the same values, so they agree to the bit.
   - **A flag a loop would test a point is the butterfly's type**: `Pass4Fwd<FOLD>`,
-    `Pass2Fwd<FOLD>`. Read from a field inside the generic loop, `fold` compiled to two
-    selects a point where a scalar loop had a predicted branch, 8% of a forward transform.
+    `Pass2Fwd<FOLD>`, and the stages' (`Stage3Fwd<FOLD, UNIT>`, `Stage5Fwd`, `Stage7Fwd`,
+    `Stage3Bwd<UNIT>`, `Stage5Bwd`). Read from a field inside the generic loop, `fold` compiled
+    to two selects a point where a scalar loop had a predicted branch, 8% of a forward
+    transform. The stages' fields were still tested a point on this build (radix 5's `fold` a
+    select, radix 7's a branch, radix 3's where the first pass loads); as types they read level
+    on one thread (±0.3%) and 1.2 to 2.0% faster on eight, within the pool's noise.
   - **A leaf's pass walks its blocks and their roots together** (`leaf_pass`): they lie in
     order, so there is no lookup a block. Blocks of four points, a point a leg, run across
     the lanes instead of along a leg (`quads_on`: `load4` takes the blocks apart, a vector a
@@ -1209,8 +1444,9 @@ it reuses is the size rule (`ntt_radix`, `frequency`), the tests of what splits
   and timed here. AVX2 runs under Rosetta, for correctness only. AVX-512 has never run.
   **Nothing on x86-64 has been timed**: AVX2's four lanes take ten 32-bit multiplies for a
   product a word does in three 64-bit ones, so whether they beat a word at a time on a given
-  CPU is to be measured there (the tuner sweeps `lanes64` over every form the CPU has,
-  `docs/tuning-x86.md`), and the x86-64 preset's `lanes64` is where to turn them off.
+  CPU is to be measured there (`profile_one` with `NTT_LANES_CAP=1` against without, in a test
+  build, `docs/tuning-x86.md`). Since 2026-11-30 the form is the build's, so where they lose
+  the answer is a build (or a `cfg` in `Vector64`), not a tuning.
 
 Measured on the M1, one thread: a transform is 3.3x (4,096 points) to 9.7x (2^24) faster than
 the 63-bit crate's, a convolution 2.9x to 8.7x. It costs 0.28-0.29 ns a point a layer at
@@ -1286,8 +1522,8 @@ of it is split there (`pool_from`, `pool_from64`, `split_from`), where a product
 (`wide`), the trip of several passes (`trip`, `trip_layers`) and the radix-9 one (`trip9`),
 where a 60-bit product's primes run in turn (`turn64`), how a pass is cut for the pool (`cut_*`, five), the
 sizes the kernels
-go by (`leaf_log`, `load_top_from`, the prefetch distances, `crt_block`, `leaf64`,
-`leaf_roots64`, `tile64`, `top8_min`, `lanes64`, the reordering's three), and the GPU's fourteen: the pool's tier's five
+go by (`leaf_log`, `load_top_from`, the prefetch distances, `crt_block`, `twist_run`, `leaf64`,
+`leaf_roots64`, `tile64`, `top8_min`, the reordering's three), and the GPU's fourteen: the pool's tier's five
 (`device_from`, `device_layers`, `device_group`, `device_columns`, `device_int64`) and the 60-bit
 tier's nine (`device_wide`, `device_layers64`, `device_group64`, `device_columns64`,
 `device_native64`, `device_trip64`, `device_chunk64`, `device_batch64`, `device_memory64`; "The
@@ -1355,7 +1591,7 @@ is one of a pool's, and whether the pool is one thread (`placed`).
   width a process (the calls reach rayon's global pool).
   - **A cut, by a sweep on the worse of two readings** (`sweep`'s `apart`): the calls back
     to back and the calls 200 microseconds apart, over the work the cut touches from the
-    row's floor up (squares for `cut_light`, a caller's transforms each way for
+    row's floor up (squares for `cut_light`, `ntt32`/`ntt64` each way for
     `cut_last`), and a value under which any figure reads slower by 2.5 bands does not take
     the field. The cuts were first swept back to back on convolutions from 65,536 points,
     which left four threads' loads whole under that. The rule is strict on purpose and can
@@ -1382,7 +1618,7 @@ is one of a pool's, and whether the pool is one thread (`placed`).
     - **A step is every kind of work the field touches at that size**: for `pool_from` a
       convolution on the pool's tier and a product (`product_of`: the product whose primes'
       convolutions come to that many points), for `pool_from64` the 60-bit tier's
-      convolution, and its square and a caller's transform of the same count where those
+      convolution, and its square and an `ntt64` of the same count where those
       are sizes. Judged on the pool's convolutions alone a threshold came out four times
       too high for the 60-bit tier's, which is why that tier now has its own.
     - **The ladder is every size a transform has** (all five odd parts, and 7 on the 60-bit
@@ -1526,14 +1762,19 @@ doing anything else. `profile_one` prints one figure and nothing else: `NTT_ONE`
 `reduced64`, `convolution64`, `gated64`, `product64`, `crt64`, `tables64`, `wide_product`,
 `wide_product_gated`; for the transforms as a caller has them `ntt_forward`, `ntt_backward`,
 `ntt_forward64`, `ntt_backward64`, a spectrum's reordering `order`, `order_back`, `order64`,
-`order_back64`, and every frequency of one read where it lies `spectrum`; and for the 63-bit
-crate `old_forward`, `old_convolution`)
+`order_back64`, and every frequency of one read where it lies `spectrum`; a spectrum plan's calls
+`spectrum_forward`, `spectrum_term`, `spectrum_plain` (each with `64`) and a whole batch
+`spectrum_batch(64)`; under the `wgpu` feature the same on a GPU's spectra, each call waited for
+(`device_spectrum_forward`, `_term`, `_plain`, `_batch`, each with `64`), and `Product` on the
+device (`device_carried`, `device_carried64`) beside `ntt_product` there (`device_product(64)`); and
+for the 63-bit crate `old_forward`, `old_convolution`)
 and `NTT_N` is its size. `forward` and `backward` (and their `64`s) are the lazy networks;
 `NTT_GATED=1` opens every gate for those and for a caller's. **`forward64` hands the network
 values under 16p**, so at a mixed size it times the outermost stage's form for those (legs
 twisted by one, or for radix 7 brought into range), which no product runs: a change to the
 stage a product runs shows in `convolution64` and `ntt_forward64`, not there. `NTT_LANES_CAP`
-caps the lanes (1: a lane at a time), which is how two forms are compared in one build. (`product` leaves out what a product does before its first transform;
+caps the lanes (1: a lane at a time; the test build's `cap_lanes`, the 60-bit tier's too), which
+is how two forms are compared in one build. (`product` leaves out what a product does before its first transform;
 `setup` is that alone.) `pool_product` is `ntt_product` kept on the pool's tier and
 `ntt_product` the same on whichever tier the tuning sends it to (each with `_gated`).
 
@@ -1573,6 +1814,43 @@ pairing takes out of the ratios and not out of the times.
 
 `src/tests.rs` checks against ground truth (the sums the transforms stand for, the cyclic sum,
 schoolbook products, a 192-bit CRT reference) and against the one-lane form.
+
+- **The public API's tests** (2026-11-29):
+  - **Level 1.** `test_products_carry_into_their_limbs` holds `Product` to schoolbook, and
+    `test_products_carry_across_stretches` covers the carry from one CRT stretch through every
+    later one, at one coefficient a stretch.
+  - **Level 2.**
+    - `test_convolutions_are_their_sums` tests linear and cyclic shapes on both tiers against a
+      192-bit schoolbook (`coefficient_sums`), lent tables, and the strict errors.
+    - `test_six_prime_convolutions_match_the_60_bit_tier` covers the switch from five primes to
+      six.
+    - `test_cyclic_convolutions_take_primes_that_share_their_size` and
+      `test_bounds_need_what_they_allow` hold the size selectors to brute force.
+  - **Spectra.**
+    - `test_spectra_sum_shifted_signed_terms` runs batches against a signed 256-bit schoolbook
+      (`batch_sums`, `run_batch`).
+    - `test_spectra_carry_their_factors_and_bands` covers products of products, mixed factors,
+      the middle product's band and empty operands.
+    - `test_spectra_split_across_the_pool` (release) runs terms whose runs cross stretches past
+      2^18 points.
+    - Two `should_panic` tests refuse a band past the rule and spectra of mixed plans.
+  - **Across levels.**
+    - `spectra_leave` puts the spectrum kernels into `test_kernels_agree_with_one_lane`, both
+      tiers.
+    - `works()` runs every new entry for the any-tuning test.
+    - `test_a_call_is_placed_by_its_work` runs the plans at every floor.
+    - `tests::files` holds the calls on files to the calls in memory.
+    - `test_device_strict_entries_match_the_cpu` holds the strict GPU entries and `Product` on
+      the device to the CPU (with `==` under Rosetta), its scratch the CPU's.
+    - `test_device_products_carry_in_every_way` runs `Product` on the device's 60-bit tier in each
+      way it holds a product (`gpu::MODE64` says which ran), on 60-bit and pool plans' scratch, with
+      all-ones products whose carry crosses every row and batch.
+    - `test_device_spectra_match_the_cpu` holds a GPU's spectra to the CPU plan's: batches at every
+      odd part (and to schoolbook), the words after each kind of call (`device_bytes`;
+      `spectrum_words_match`, against a CPU plan without its fused load, whose words differ from
+      a load and a pass: 0 where they leave p), products of products, the band, empty operands, a fault carried to
+      `invert`, and storage of the wrong kind refused. Planted faults (a run's constant one run
+      off, the sign, the bias, the band's start) each fail it.
 
 - **The tests run under tunings of their own**, written out in `tests.rs` and no preset:
   `SERIAL` (the pool never used), `ON_POOL` (what a caller passes to have every call on the
@@ -1644,7 +1922,7 @@ schoolbook products, a 192-bit CRT reference) and against the one-lane form.
   `==`. The any-tuning test has the five fields in its `ends`, so its products reach the
   device too. With no adapter each test prints "NOT checked", and with no 64-bit integers the
   transforms say their products were not checked.
-- **A caller's transforms** (`ntt32`, `ntt64`) are held to the sums themselves
+- **The reduced transforms** (`ntt32`, `ntt64`, `dev`'s) are held to the sums themselves
   (`caller_transforms_match`, and the same in `transforms64_match`): forward against the sum
   at each frequency on the root `ntt_root32` gives, in the stages' order and in the
   frequencies' own after `ntt_natural_order`; backward after forward against the input; and
@@ -1690,10 +1968,10 @@ schoolbook products, a 192-bit CRT reference) and against the one-lane form.
 - **The 60-bit tier's lanes.** `lanes64_agree_with` holds every operation of a `Lanes64` form
   to a word's (and the two products the kernels are made of to their scalar forms), for each
   form the machine can run. The kernels have no one-lane entry of their own, so
-  `test_kernels_agree_with_one_lane` takes what they leave under a tuning of one lane
-  (`with_lanes64(1)`; `kernels64_leave`: transforms, a convolution, a square, at every size to
-  300 points and past a leaf) and holds every vector form to the same words. (For the tier
-  below it still moves the process's cap, `set_ntt_lanes_cap`.) Under Rosetta with `ROSETTA_ADVERTISE_AVX=1` and under
+  `test_kernels_agree_with_one_lane` takes what they leave capped to one lane (`cap_lanes(1)`,
+  the test build's cap, as for the tier below; `kernels64_leave`: transforms, a convolution, a
+  square, at every size to 300 points and past a leaf) and holds every vector form to the same
+  words. Under Rosetta with `ROSETTA_ADVERTISE_AVX=1` (or a `+avx2` build) and under
   WebAssembly with `simd128`, every other 60-bit test runs the vector kernels too. What a
   vector leaves of a pass (the narrower lanes) is only reached at sizes whose legs are not a
   whole number of vectors, which the sizes to 300 points are for. The third step of that

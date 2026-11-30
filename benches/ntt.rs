@@ -37,16 +37,16 @@ struct Convolve<'a> {
     second: &'a mut [u32],
 }
 
-impl new::NTTPrimeFn for Convolve<'_> {
+impl new::dev::NTTPrimeFn for Convolve<'_> {
     type Out = ();
-    fn call<P: new::NTTPrime32>(self) {
-        let tw = new::dyn_ntt_table32::<P>(self.res.len());
-        new::ntt_convolution32::<P>(self.a, self.b, self.res, &tw, self.second, &SERIAL);
+    fn call<P: new::dev::NTTPrime32>(self) {
+        let tw = new::dev::dyn_ntt_table32::<P>(self.res.len());
+        new::dev::ntt_convolution32::<P>(self.a, self.b, self.res, &tw, self.second, &SERIAL);
     }
 }
 
 struct NewProduct {
-    sizes: new::NttSizes,
+    sizes: new::dev::NttSizes,
     res: Vec<Vec<u32>>,
     second: Vec<u32>,
     limbs: [Vec<u64>; 3],
@@ -55,7 +55,7 @@ struct NewProduct {
 impl NewProduct {
     fn new(la: usize, lb: usize) -> Self {
         let len = la + lb - 1;
-        let sizes = new::ntt_sizes32(len, la.min(lb)).expect("past the pool's reach");
+        let sizes = new::dev::ntt_sizes32(len, la.min(lb)).expect("past the pool's reach");
         let max = *sizes.sizes().iter().max().unwrap();
         NewProduct {
             sizes,
@@ -68,11 +68,11 @@ impl NewProduct {
     fn run(&mut self, a: &[u64], b: &[u64]) {
         for (&idx, res) in self.sizes.primes().iter().zip(&mut self.res) {
             let second = &mut self.second[..res.len()];
-            new::with_ntt_prime(idx, Convolve { a, b, res, second });
+            new::dev::with_ntt_prime(idx, Convolve { a, b, res, second });
         }
         let res: Vec<&[u32]> = self.res.iter().map(|r| &r[..]).collect();
         let [lo, mid, hi] = &mut self.limbs;
-        new::CRT32.scaled(&self.sizes).crt(&res, lo, mid, hi, &SERIAL);
+        new::dev::CRT32.scaled(&self.sizes).crt(&res, lo, mid, hi, &SERIAL);
     }
 }
 
@@ -140,7 +140,7 @@ struct WideProduct {
 impl WideProduct {
     fn new(la: usize, lb: usize) -> Self {
         let len = la + lb - 1;
-        let size = new::ntt_size64(len, la.min(lb)).unwrap();
+        let size = new::dev::ntt_size64(len, la.min(lb)).unwrap();
         WideProduct {
             size,
             res: [vec![0; size], vec![0; size], vec![0; size]],
@@ -152,11 +152,11 @@ impl WideProduct {
     fn run(&mut self, a: &[u64], b: &[u64]) {
         let (n, gates) = (self.size, &SERIAL);
         let [r1, r2, r3] = &mut self.res;
-        new::ntt_convolution64::<new::Q1>(a, b, r1, &new::dyn_ntt_table64(n), &mut self.second, gates);
-        new::ntt_convolution64::<new::Q2>(a, b, r2, &new::dyn_ntt_table64(n), &mut self.second, gates);
-        new::ntt_convolution64::<new::Q3>(a, b, r3, &new::dyn_ntt_table64(n), &mut self.second, gates);
+        new::dev::ntt_convolution64::<new::dev::Q1>(a, b, r1, &new::dev::dyn_ntt_table64(n), &mut self.second, gates);
+        new::dev::ntt_convolution64::<new::dev::Q2>(a, b, r2, &new::dev::dyn_ntt_table64(n), &mut self.second, gates);
+        new::dev::ntt_convolution64::<new::dev::Q3>(a, b, r3, &new::dev::dyn_ntt_table64(n), &mut self.second, gates);
         let [lo, mid, hi] = &mut self.limbs;
-        new::CRT64.scaled(n).crt([&r1[..], &r2[..], &r3[..]], lo, mid, hi, &SERIAL);
+        new::dev::CRT64.scaled(n).crt([&r1[..], &r2[..], &r3[..]], lo, mid, hi);
     }
 }
 
@@ -170,19 +170,11 @@ fn lanes_name(lanes: usize) -> &'static str {
     }
 }
 
-// Every vector width this machine has, widest first (just the one on most; AVX-512 and AVX2
-// on a CPU with both), or one lane where it has none.
+// The build's vector width, or one lane where it has none: the form is the build's, chosen at
+// compile time (build with `-C target-feature=+avx2` or `+avx512f` to time those on x86-64; a
+// generic x86-64 build takes the widest the CPU has).
 fn widths() -> Vec<usize> {
-    let mut widths = Vec::new();
-    for cap in [usize::MAX, 8, 4] {
-        new::set_ntt_lanes_cap(cap);
-        let lanes = new::ntt_lanes();
-        if !widths.contains(&lanes) && (lanes > 1 || widths.is_empty()) {
-            widths.push(lanes);
-        }
-    }
-    new::set_ntt_lanes_cap(usize::MAX);
-    widths
+    vec![new::dev::ntt_lanes()]
 }
 
 fn tune(group: &mut criterion::BenchmarkGroup<criterion::measurement::WallTime>, points: usize) {
@@ -217,13 +209,11 @@ fn products(c: &mut Criterion) {
 
         let mut new = NewProduct::new(limbs_each, limbs_each);
         for &lanes in &widths {
-            new::set_ntt_lanes_cap(lanes);
             let name = format!("30-bit x{}, {}", new.sizes.primes().len(), lanes_name(lanes));
             group.bench_with_input(BenchmarkId::new(name, limbs_each), &limbs_each, |bench, _| {
                 bench.iter(|| new.run(black_box(&a), black_box(&b)))
             });
         }
-        new::set_ntt_lanes_cap(usize::MAX);
         drop(new);
 
         let mut wide = WideProduct::new(limbs_each, limbs_each);
@@ -257,20 +247,18 @@ fn transforms(c: &mut Criterion) {
             });
         }
 
-        let p = <new::P1 as new::NTTPrime32>::P as u64;
+        let p = <new::dev::P1 as new::dev::NTTPrime32>::P as u64;
         let mut buf: Vec<u32> = limbs(points, 3).iter().map(|&l| (l % p) as u32).collect();
-        let tw = new::dyn_ntt_table32::<new::P1>(points);
+        let tw = new::dev::dyn_ntt_table32::<new::dev::P1>(points);
         group.bench_with_input(BenchmarkId::new("30-bit, one lane", points), &points, |bench, _| {
-            bench.iter(|| new::ntt_one_lane::<new::P1, new::NTTForward>(black_box(&mut buf), &tw, &SERIAL))
+            bench.iter(|| new::dev::ntt_one_lane::<new::dev::P1, new::dev::NTTForward>(black_box(&mut buf), &tw, &SERIAL))
         });
         for &lanes in &widths {
-            new::set_ntt_lanes_cap(lanes);
             let name = format!("30-bit, {}", lanes_name(lanes));
             group.bench_with_input(BenchmarkId::new(name, points), &points, |bench, _| {
-                bench.iter(|| new::dev::transform32::<new::P1, new::NTTForward>(black_box(&mut buf), &tw, &SERIAL))
+                bench.iter(|| new::dev::transform32::<new::dev::P1, new::dev::NTTForward>(black_box(&mut buf), &tw, &SERIAL))
             });
         }
-        new::set_ntt_lanes_cap(usize::MAX);
     }
     group.finish();
 }

@@ -1,36 +1,19 @@
-// The pool's tier on a GPU (`docs/ntt-gpu.md` section 3): `field.rs`'s arithmetic under `Lazy`
-// and `transform.rs`'s butterflies, step for step, so that a pass leaves the words the CPU's kernels
-// leave where their policy is Shoup's. WGSL has no high half of a product, and 64-bit integers
-// only where a device has them: a product's high half is made of 16-bit halves or of a 64-bit
-// product (`mul32`).
-//
-// Every kernel is one dispatch over a grid the host lays out: a thread's index is `id.x + id.y
-// row`, and a thread past the kernel's count does nothing. The helpers take what they need as
-// arguments, so the CRT, which binds other things, can call them too.
-//
-// What is not here `gpu.rs` adds to each pipeline's module (`Gpu::source`): `mul32`, from 16-bit
-// halves or a 64-bit product where the device has 64-bit integers (`Tuning::device_int64`),
-// and the kernels written for a pipeline: the load, the outer stages' trips, the core's passes, the
-// fused pointwise product and the CRT. Those are written out with no loop (`load_kernel`,
-// `trip_kernel`, `core_kernel`, `tile_kernel`, `tile_mul_kernel`, `crt_kernel`): naga gives every
-// loop a counter, and with it Metal keeps the loops, and the points a pass indexes by them in
-// memory rather than registers.
+// The pool's tier on a GPU: `field.rs`'s `Lazy` arithmetic and `transform.rs`'s butterflies, step for
+// step, so a pass leaves the CPU's words where its policy is Shoup's. `gpu.rs` appends `mul32` and the
+// loop-free kernels written per pipeline.
 
-// Threads a workgroup (`Tuning::device_group`), set when a pipeline is made.
 override GROUP: u32 = 256u;
 
-// What a dispatch is told: its prime's constants, then its own numbers.
 struct Params {
     p: u32,
     p2: u32,
-    // p's inverse mod 2^32 (`P_INV` is minus it), for the pointwise product.
+    // p's inverse mod 2^32 (`P_INV` is minus it).
     pinv: u32,
-    // The bound table's half: its w at [0, half), their second words at [half, 2 half).
+    // The table's w at [0, half), second words at [half, 2 half).
     half: u32,
-    // 2^32 mod p and its second word: the weight of a limb's high half.
+    // 2^32 mod p and its second word.
     r: u32,
     rp: u32,
-    // The radix-3 butterfly's constant and the radix-5 one's four, each with its second word.
     g3: u32,
     g3p: u32,
     al: u32,
@@ -41,61 +24,53 @@ struct Params {
     gap: u32,
     de: u32,
     dep: u32,
-    // The threads with work, and the threads a row of the grid.
     count: u32,
     row: u32,
-    // The kernel's own. A load: the transform's points. A trip: the points and their quarter q =
-    // n / odd. A core pass: the points and the log of its quarter. The probe: what to run.
+    // The kernel's own: points, then a quarter or a log, the probe's op, or a term's run log and table
+    // start.
     n: u32,
     len: u32,
-    // The operand's limbs, for a first pass that loads them (`load_slot`, which `gpu.rs` writes).
+    // An operand's limbs (`load_slot`); a term's run constants' start.
     limbs: u32,
-    // A pair's second operand's limbs (`load_slot2`).
+    // A pair's second operand's limbs; a term's scale and its second word.
     limbs2: u32,
-    unused1: u32,
+    kp: u32,
     unused2: u32,
 }
 
 @group(0) @binding(0) var<uniform> pr: Params;
-// The points a kernel works on, in place.
 @group(0) @binding(1) var<storage, read_write> x: array<u32>;
-// What it reads beside them: a table, an operand's limbs (two words a limb, low first), the
-// second operand's spectrum, or the probe's cases.
+// A table, an operand's limbs (two words a limb), a second spectrum, or the probe's cases.
 @group(0) @binding(2) var<storage, read> src: array<u32>;
 
 fn mulhi(a: u32, b: u32) -> u32 {
     return mul32(a, b).y;
 }
 
-// w v mod p in [0, 2p), for any v and wp = floor(w 2^32 / p): `mul_shoup`.
+// w v in [0, 2p) for any v: `mul_shoup`.
 fn mul_shoup(v: u32, w: u32, wp: u32, p: u32) -> u32 {
     return w * v - mulhi(v, wp) * p;
 }
 
-// Under 4p to under 2p: `Reduce::fold`.
 fn fold(v: u32, p2: u32) -> u32 {
     return min(v, v - p2);
 }
 
-// Any word to under 2p, by 4p and then by 2p: `Reduce::narrow`.
 fn narrow(v: u32, p2: u32) -> u32 {
     let u = min(v, v - 2u * p2);
     return min(u, u - p2);
 }
 
-// Forward's radix-2 butterfly, narrow to narrow: (a + b, (a - b) w).
 fn gs(a: u32, b: u32, w: u32, wp: u32, p: u32, p2: u32) -> vec2<u32> {
     return vec2<u32>(fold(a + b, p2), mul_shoup(a + p2 - b, w, wp, p));
 }
 
-// Backward's, wide to wide: (a + b w, a - b w).
 fn ct(a: u32, b: u32, w: u32, wp: u32, p: u32, p2: u32) -> vec2<u32> {
     let s = fold(a, p2);
     let t = mul_shoup(b, w, wp, p);
     return vec2<u32>(s + t, s + p2 - t);
 }
 
-// Half-size 1, whose twiddle is 1: a fold stands in for the multiply (`dif2_unit`, `dit2_unit`).
 fn gs_unit(a: u32, b: u32, p2: u32) -> vec2<u32> {
     return vec2<u32>(fold(a + b, p2), fold(a + p2 - b, p2));
 }
@@ -106,19 +81,16 @@ fn ct_unit(a: u32, b: u32, p2: u32) -> vec2<u32> {
     return vec2<u32>(s + t, s + p2 - t);
 }
 
-// a b / 2^32 in (0, 2p), for a and b under 2p: Montgomery's reduction without its last subtraction
-// (`Lazy::pointwise`).
+// a b / 2^32 in (0, 2p): `Lazy::pointwise`.
 fn mont(a: u32, b: u32, p: u32, pinv: u32) -> u32 {
     let t = mul32(a, b);
     return t.y - mulhi(t.x * pinv, p) + p;
 }
 
-// A limb's residue in [0, 2p) from its halves: `load_residue`.
 fn load_residue(lo: u32, hi: u32, p: u32, p2: u32, r: u32, rp: u32) -> u32 {
     return fold(narrow(lo, p2) + mul_shoup(hi, r, rp, p), p2);
 }
 
-// The radix-3 butterflies (`dif3`, `dit3`), g a primitive cube root, t1 and t2 the leg twiddles.
 fn dif3(x0: u32, x1: u32, x2: u32, t1: vec2<u32>, t2: vec2<u32>, g: vec2<u32>, p: u32, p2: u32) -> vec3<u32> {
     let sum = fold(x1 + x2, p2);
     let diff = mul_shoup(x1 + p2 - x2, g.x, g.y, p);
@@ -138,8 +110,6 @@ fn dit3(x0: u32, x1: u32, x2: u32, t1: vec2<u32>, t2: vec2<u32>, g: vec2<u32>, p
     return vec3<u32>(a + sum, e1 + diff, e2 + p2 - diff);
 }
 
-// The radix-5 butterfly's core for both directions (`radix5_core`): y0, u1, v1, u2, v2, narrow
-// from narrow points, with the constants al, be, ga, de of `Montgomery::W5`.
 fn radix5_core(v: array<u32, 5>, p: u32, p2: u32) -> array<u32, 5> {
     let a = v[0];
     let b = v[1];
@@ -166,8 +136,6 @@ fn radix5_core(v: array<u32, 5>, p: u32, p2: u32) -> array<u32, 5> {
     return array<u32, 5>(y0, u1, v1, u2, v2);
 }
 
-// The radix-5 butterflies (`dif5`, `dit5`) on legs v with the leg twiddles t of legs 1 to 4:
-// forward the core and then the twiddles, backward the twiddles and then the core.
 fn dif5(v: array<u32, 5>, t: array<vec2<u32>, 4>, p: u32, p2: u32) -> array<u32, 5> {
     let y = radix5_core(v, p, p2);
     return array<u32, 5>(
@@ -191,12 +159,10 @@ fn dit5(v: array<u32, 5>, t: array<vec2<u32>, 4>, p: u32, p2: u32) -> array<u32,
     return array<u32, 5>(y[0], y[1] + y[2], y[3] + y[4], y[3] + p2 - y[4], y[1] + p2 - y[2]);
 }
 
-// A thread's index in the grid.
 fn index(id: vec3<u32>) -> u32 {
     return id.x + id.y * pr.row;
 }
 
-// The pointwise product of two spectra, into the first.
 @compute @workgroup_size(GROUP)
 fn pointwise(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = index(id);
@@ -206,7 +172,7 @@ fn pointwise(@builtin(global_invocation_id) id: vec3<u32>) {
     x[i] = mont(x[i], src[i], pr.p, pr.pinv);
 }
 
-// A spectrum by itself: a square's (one buffer cannot be bound twice where one is written).
+// A square: one buffer cannot be bound twice where one is written.
 @compute @workgroup_size(GROUP)
 fn square(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = index(id);
@@ -217,8 +183,7 @@ fn square(@builtin(global_invocation_id) id: vec3<u32>) {
     x[i] = mont(v, v, pr.p, pr.pinv);
 }
 
-// One function of the arithmetic on each case, for the tests: four words a case in (a, b, w, wp),
-// two out.
+// The arithmetic on each case, for the tests: (a, b, w, wp) in, two words out.
 @compute @workgroup_size(GROUP)
 fn probe(@builtin(global_invocation_id) id: vec3<u32>) {
     let c = index(id);
@@ -268,16 +233,14 @@ fn probe(@builtin(global_invocation_id) id: vec3<u32>) {
     x[2u * c + 1u] = y.y;
 }
 
-// The CRT: its own bindings, so it can take every prime's residues at once.
 struct Crt {
     count: u32,
     row: u32,
-    unused0: u32,
+    // A band's first coefficient among the residues.
+    at: u32,
     unused1: u32,
-    // `ScaledCrt32::device_words`: prime j at [j], k[j][i] at [6 + j (j + 1) / 2 + i] and its second
-    // word at [27 + j (j + 1) / 2 + i], the product of the primes before j in 32-bit words at [48 + 5
-    // j + t].
-    c: array<vec4<u32>, 20>,
+    // `ScaledCrt32::device_words`.
+    c: array<vec4<u32>, 23>,
 }
 
 @group(0) @binding(8) var<uniform> crt: Crt;
@@ -287,14 +250,12 @@ struct Crt {
 @group(0) @binding(12) var<storage, read> r3: array<u32>;
 @group(0) @binding(13) var<storage, read> r4: array<u32>;
 @group(0) @binding(14) var<storage, read> r5: array<u32>;
-// lo, mid and hi, two words a limb, low first, one after the other.
 @group(0) @binding(15) var<storage, read_write> limbs: array<u32>;
 
 fn crt_word(i: u32) -> u32 {
     return crt.c[i >> 2u][i & 3u];
 }
 
-// (low, high) plus a word, and plus another pair.
 fn add_word(a: vec2<u32>, b: u32) -> vec2<u32> {
     let s = a.x + b;
     return vec2<u32>(s, a.y + u32(s < b));

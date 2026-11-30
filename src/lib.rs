@@ -1,22 +1,32 @@
-//! Number-theoretic transforms mod a pool of eight primes under 2^30 (in SIMD lanes) and three
-//! under 2^60, at 1, 3, 5, 9 or 15 times a power of two points (and 7 times one on the three):
-//! transforms, one prime's cyclic convolution, the CRT to three limbs a coefficient, and a whole
-//! product.
+//! Number-theoretic transforms on 30-bit primes (a pool of eight, in SIMD lanes) and on three
+//! 60-bit primes, at the two levels a caller works at:
 //!
-//! The caller passes every buffer and a [`Tuning`]; the twiddle tables are cached for the process.
-//! Built with the `wgpu` feature, a product on either can run on a GPU where the caller's tuning
-//! asks ([`Tuning::device_from`]).
+//! - **A product** ([`Product`]): two big integers' limbs in, their product's limbs out. The
+//!   primes, the transforms and the carries are all the crate's, and so is the choice of tier.
+//! - **A convolution** ([`Convolution`]): two sequences of `u64`, each coefficient of their linear or
+//!   cyclic convolution exact as three limbs, on the 32-bit primes or the 64-bit ones, on the CPU
+//!   or a GPU, as the caller names. Beside it [`SpectrumPlan`]: operands kept as spectra on every
+//!   prime, sums of shifted products of them made in the spectrum, and one way back each.
+//!
+//! Each is a plan made for a shape, which says at once what it cannot do ([`NttError`]) and how
+//! long every buffer is; the caller lends every buffer and passes a [`Tuning`]. The twiddle tables
+//! are the process's (or, on the 32-bit primes, built in memory the caller lends). Built with the
+//! `wgpu` feature the GPU runs what a plan sends it, and a GPU's spectra live in a
+//! [`DeviceStorage`] the caller holds; with `files`, a product or a convolution runs from files past
+//! memory.
 
-// The primes' constants are worked out at compile time.
 #![allow(long_running_const_eval)]
 
 mod convolution;
 mod crt;
 mod field;
+#[cfg(feature = "files")]
+mod files;
 #[cfg(feature = "wgpu")]
 mod gpu;
 mod preset;
 mod size;
+mod spectrum;
 mod transform;
 mod twiddles;
 
@@ -25,38 +35,56 @@ mod profile;
 #[cfg(test)]
 mod tests;
 
-// The public API, by name. `...32` is the pool of 30-bit primes, `...64` the 60-bit ones.
-pub use convolution::{
-    ntt_convolution32, ntt_convolution64, ntt_product, ntt_product_scratch_len, ntt_sqr_convolution32,
-    ntt_sqr_convolution64,
-};
-pub use crt::{ScaledCrt32, ScaledCrt64, CRT32, CRT64};
-pub use field::{
-    ntt_lanes, with_ntt_prime, NTTPrime32, NTTPrime64, NTTPrimeFn, NTT_POOL, NTT_PRIMES64, P1, P2, P3, P4, P5,
-    P6, P7, P8, Q1, Q2, Q3,
-};
-pub use size::{find_ntt_size, ntt_size64, ntt_sizes32, NttSizes, NttTooLarge, NTT_MAX_PRIMES};
-pub use transform::{ntt32, ntt64, ntt_natural_order, ntt_transform_order, NttSpectrum};
-pub use twiddles::{
-    dyn_ntt_table32, dyn_ntt_table64, ntt_root32, ntt_root64, DynNTTTwidles32, DynNTTTwidles64, NTTBackward, NTTDir,
-    NTTForward, NTTTwidles32, NTTTwidles64, SliceNTTTwidles,
-};
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;
 
-// Not API: for the crate's benchmark, examples and timings.
-#[doc(hidden)]
-pub use field::{ntt_lanes64, set_ntt_lanes_cap};
-#[doc(hidden)]
-pub use size::ntt_cost;
-#[doc(hidden)]
-pub use transform::{ntt64_reduced, ntt_one_lane};
+// The public API: 12 names, with `Tuning` and `Cut` below.
+pub use convolution::{Convolution, Product, Shape};
+pub use size::{Bound, NttError};
+pub use spectrum::{DeviceStorage, Sign, Spectrum, SpectrumPlan, SpectrumStorage};
+
+// Not API: for the benchmark, examples and timings.
 #[doc(hidden)]
 pub mod dev {
-    pub use crate::field::{exp_cnt, mod_mul32, mod_pow32, odd_part_fits, NTT_ODD_PARTS, NTT_ODD_PARTS64};
-    pub use crate::size::NTT_MAX_LEN;
-    pub use crate::transform::transform32;
+    pub use crate::convolution::{
+        ntt_convolution32, ntt_convolution64, ntt_product, ntt_product_scratch_len, ntt_sqr_convolution32,
+        ntt_sqr_convolution64,
+    };
+    pub use crate::crt::{ScaledCrt32, ScaledCrt64, CRT32, CRT64};
+    pub use crate::field::{
+        exp_cnt, mod_mul32, mod_pow32, ntt_lanes, ntt_lanes64, odd_part_fits, with_ntt_prime,
+        NTTPrime32, NTTPrime64, NTTPrimeFn, NTT_ODD_PARTS, NTT_ODD_PARTS64, NTT_POOL, NTT_PRIMES64, P1, P2, P3, P4, P5,
+        P6, P7, P8, Q1, Q2, Q3,
+    };
+    pub use crate::size::{find_ntt_size, ntt_cost, ntt_size64, ntt_sizes32, NttSizes, NttTooLarge, NTT_MAX_LEN, NTT_MAX_PRIMES};
+    pub use crate::transform::{
+        ntt32, ntt64, ntt64_reduced, ntt_natural_order, ntt_one_lane, ntt_transform_order, transform32, NttSpectrum,
+    };
+    pub use crate::twiddles::{
+        dyn_ntt_table32, dyn_ntt_table64, ntt_root32, ntt_root64, DynNTTTwidles32, DynNTTTwidles64, NTTBackward, NTTDir,
+        NTTForward, NTTTwidles32, NTTTwidles64, SliceNTTTwidles,
+    };
     /// The GPU a product runs on where its tuning sends it (`Tuning::device_from`), if any.
     #[cfg(feature = "wgpu")]
     pub use crate::gpu::adapter as gpu_adapter;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Device {
+    Cpu,
+    Gpu,
+}
+
+pub(crate) fn gpu_here() -> bool {
+    #[cfg(feature = "wgpu")]
+    {
+        gpu::adapter().is_some()
+    }
+    #[cfg(not(feature = "wgpu"))]
+    {
+        false
+    }
 }
 
 /// How a pass is cut into stretches across rayon's pool: stretches of `least` points, and only
@@ -69,7 +97,6 @@ pub struct Cut {
     pub count: usize,
 }
 
-// Bringing a value into a field's range.
 const fn within(v: usize, least: usize, most: usize) -> usize {
     if v < least {
         least
@@ -139,7 +166,6 @@ impl Knob for Cut {
     }
 }
 
-// Each field with its doc, its setter and what brings a value into its range.
 macro_rules! tuning {
     ($( $(#[$doc:meta])* $field:ident, $with:ident: $ty:ty = |$v:ident| $fix:expr; )*) => {
         /// Every number that changes how fast the crate runs and nothing else. A caller passes one
@@ -161,7 +187,7 @@ macro_rules! tuning {
         #[derive(Clone, Copy, PartialEq, Eq)]
         pub struct Tuning {
             $(pub(crate) $field: $ty,)*
-            // Set by `pooled`, never by a caller: whether the call is on the pool.
+            // Set by `pooled` only.
             pub(crate) on_pool: bool,
         }
 
@@ -231,23 +257,25 @@ macro_rules! tuning {
 }
 
 tuning! {
-    /// The work from which a call of the 30-bit tier (or a reordering) runs on rayon's pool, in the
-    /// points its transforms go over: a transform n, a convolution 3 n, a square 2 n, a product its
-    /// primes' convolutions together, a reordering 3 n / 8 for a power of two and 3 n / 4
-    /// otherwise. `usize::MAX`: never, as in every one-thread preset.
+    /// The work from which a call of the 30-bit tier runs on rayon's pool, in the points its
+    /// transforms go over: a spectrum's forward transform its primes' points, a convolution 3 n a
+    /// prime, a square 2 n, a [`Product`] its primes' convolutions together, and a spectrum's term
+    /// or pointwise product a fraction of its primes' points (what it costs against a transform).
+    /// `usize::MAX`: never, as in every one-thread preset.
     ///
     /// Under it a call never touches the pool. Over it, a call from outside the pool is taken there
     /// whole; from one of the pool's threads it runs where it is.
     pool_from, with_pool_from: usize = |v| v;
-    /// [`pool_from`](Self::pool_from) for the 60-bit tier's calls, in its points (each about three
-    /// times the work).
+    /// [`pool_from`](Self::pool_from) for the 60-bit tier's calls (a 64-bit convolution or
+    /// spectrum, a product on that tier), in its points (each about three times the work).
     pool_from64, with_pool_from64: usize = |v| v;
     /// On the pool, the points from which a block of one transform splits into pieces run side by
     /// side (never a core under 256 points). `usize::MAX`: no transform splits. Whole transforms
     /// always run side by side there.
     split_from, with_split_from: usize = |v| v;
-    /// Coefficients from which `ntt_product` takes the 60-bit tier where the 30-bit one also
-    /// reaches. `usize::MAX`: only past its reach.
+    /// Coefficients from which a [`Product`] takes the 60-bit tier where the 30-bit one also
+    /// reaches (a [`Convolution`] or a [`SpectrumPlan`] names its own). `usize::MAX`: only past its
+    /// reach.
     wide, with_wide: usize = |v| v;
     /// The least block of the 60-bit core whose two-layer pass and its quarters' passes share one
     /// trip where the core splits. `usize::MAX`: never. At least 16.
@@ -262,8 +290,8 @@ tuning! {
     trip9, with_trip9: usize = |v| within(v, 9, usize::MAX);
     /// Points a prime from which a 60-bit product's three primes run in turn on the pool, each
     /// convolution splitting on its own, sharing one buffer for the second operand's points: there
-    /// `ntt_product_scratch_len` asks 4 words a point, not 6. Off the pool they always run in turn.
-    /// `usize::MAX`: side by side on the pool at every size.
+    /// [`Product::scratch_len`] and [`Convolution::scratch_len`] ask 4 words a point, not 6. Off
+    /// the pool they always run in turn. `usize::MAX`: side by side on the pool at every size.
     turn64, with_turn64: usize = |v| v;
     /// How a load or a pointwise product is cut for the pool.
     cut_light, with_cut_light: Cut = |v| cut(v);
@@ -271,10 +299,10 @@ tuning! {
     cut_stage, with_cut_stage: Cut = |v| cut(v);
     /// How a pass of the core is cut for the pool, wherever the core splits.
     cut_core, with_cut_core: Cut = |v| cut(v);
-    /// How a product's CRT is cut for the pool.
+    /// How a product's or a spectrum's CRT is cut for the pool.
     cut_crt, with_cut_crt: Cut = |v| cut(v);
-    /// How the last pass of `ntt32` and `ntt64` is cut for the pool (nothing follows it in the
-    /// call).
+    /// How the last pass of a reduced transform is cut for the pool (nothing follows it in the
+    /// call). Only the crate's own tools run one: no plan reads this.
     cut_last, with_cut_last: Cut = |v| cut(v);
     /// The 30-bit tier's leaf, as a power of two of points: the largest core done layer by layer. 6
     /// to 30.
@@ -288,7 +316,11 @@ tuning! {
     prefetch_ahead, with_prefetch_ahead: usize = |v| within(v, 0, 1 << 20);
     /// The coefficients the 30-bit CRT works on at a time: a power of two from 64 to 1,024.
     crt_block, with_crt_block: usize = |v| 1 << (usize::BITS - 1 - within(v, 64, 1024).leading_zeros());
-    /// The runs ahead that a spectrum's reordering asks for. At most 64.
+    /// The points a spectrum's shifted term goes over on one table of its twist, and so one
+    /// constant: a power of two from 16 to 1,024 (a table that long a prime is on the stack).
+    twist_run, with_twist_run: usize = |v| 1 << (usize::BITS - 1 - within(v, 16, 1024).leading_zeros());
+    /// The runs ahead that a spectrum's reordering into frequency order asks for. At most 64. Only
+    /// the crate's own tools reorder a spectrum: no plan reads this or the next two.
     tile_ahead, with_tile_ahead: usize = |v| within(v, 0, 64);
     /// The bytes of a buffer from which a reordering asks ahead at all.
     tile_ask_from, with_tile_ask_from: usize = |v| v;
@@ -308,14 +340,12 @@ tuning! {
     /// Points from which a 60-bit power-of-two transform with an odd count of layers runs its top
     /// three in one trip. At least 8.
     top8_min, with_top8_min: usize = |v| within(v, 8, usize::MAX);
-    /// The most 64-bit lanes the 60-bit kernels take of those the machine has (`ntt_lanes64`). At
-    /// least 1.
-    lanes64, with_lanes64: usize = |v| within(v, 1, usize::MAX);
-    /// Coefficients from which `ntt_product` runs on a GPU (built with the `wgpu` feature),
+    /// Coefficients from which a [`Product`] runs on a GPU (built with the `wgpu` feature),
     /// whichever tier it would take on the CPU: there on the 30-bit tier where that has sizes and
     /// the product is under [`device_wide`](Self::device_wide), and on the 60-bit tier otherwise.
     /// `usize::MAX`: never, as in every preset. Without the feature, with no device, or where the
     /// device declines a product (its limits, its memory, an error), the product runs on the CPU.
+    /// A [`Convolution`] made by `gpu32` or `gpu64` runs there at every size.
     device_from, with_device_from: usize = |v| v;
     /// The layers of the core a GPU thread holds in registers at once, in a pass of its own or
     /// between two exchanges of a tile in workgroup memory: 1 to 4.
@@ -365,6 +395,13 @@ tuning! {
     device_memory64, with_device_memory64: usize = |v| v;
 }
 
+/// The one-thread preset, [`Tuning::preset(1)`](Tuning::preset): the pool is never touched.
+impl Default for Tuning {
+    fn default() -> Tuning {
+        Tuning::preset(1)
+    }
+}
+
 impl Tuning {
     /// This target's measured values for a pool of `threads` threads: the row of the greatest
     /// thread count at or under it (so far an Apple M1's, which other targets take until measured).
@@ -388,21 +425,18 @@ impl Tuning {
         best
     }
 
-    // This tuning as a call on the pool reads it.
     pub(crate) const fn pooled(&self) -> Tuning {
         let mut pooled = *self;
         pooled.on_pool = true;
         pooled
     }
 
-    // Whether a block of n points of a transform splits.
     #[inline(always)]
     pub(crate) const fn splits(&self, n: usize) -> bool {
         self.on_pool && n >= self.split_from
     }
 
-    // Every field at the least of its range, the pool unused: what presets are built from by the
-    // setters.
+    // Every field at its least, the pool unused: presets build on it.
     pub(crate) const FLOOR: Tuning = Tuning {
         pool_from: usize::MAX,
         pool_from64: usize::MAX,
@@ -422,6 +456,7 @@ impl Tuning {
         prefetch_from: usize::MAX,
         prefetch_ahead: 0,
         crt_block: 64,
+        twist_run: 16,
         tile_ahead: 0,
         tile_ask_from: usize::MAX,
         line: 8,
@@ -429,7 +464,6 @@ impl Tuning {
         leaf_roots64: usize::MAX,
         tile64: 1,
         top8_min: 8,
-        lanes64: 1,
         device_from: usize::MAX,
         device_layers: 1,
         device_group: 1,
@@ -448,9 +482,8 @@ impl Tuning {
     };
 }
 
-// Where a call runs: `work` in the points its transforms go over, `floor` its tier's. Under the
-// floor, where it is, unsplit. Over it, split: where it is on one of rayon's threads, otherwise
-// taken to the pool once.
+// Under `floor` the call runs where it is, unsplit; over it, split, on the pool (taken there once from
+// outside it).
 #[inline(always)]
 pub(crate) fn placed<R: Send>(floor: usize, work: usize, tuning: &Tuning, call: impl FnOnce(&Tuning) -> R + Send) -> R {
     if work < floor {
@@ -471,8 +504,7 @@ fn placed_past<R: Send>(tuning: &Tuning, call: impl FnOnce(&Tuning) -> R + Send)
     call(tuning)
 }
 
-// a and b side by side on rayon's pool; in turn on a pool of one thread, which would only hand them
-// over.
+// In turn on a pool of one thread.
 fn join<A, B, RA, RB>(a: A, b: B) -> (RA, RB)
 where
     A: FnOnce() -> RA + Send,
@@ -486,7 +518,6 @@ where
     rayon::join(a, b)
 }
 
-// Side by side where `par`, in turn otherwise.
 fn join_if(par: bool, a: impl FnOnce() + Send, b: impl FnOnce() + Send) {
     if par {
         join(a, b);

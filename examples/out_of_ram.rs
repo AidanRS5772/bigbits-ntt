@@ -1,112 +1,50 @@
-//! A product too large for this machine's memory, run from files: its operands, its three limbs
-//! out and its scratch each mapped from a file of their own, so the operating system's pager holds
-//! what fits and the disk the rest (`docs/ntt-gpu.md` 4.12). It needs only `ntt_product`, which
-//! takes the caller's slices.
+//! A product too large for this machine's memory, run from files: `Product::mul_files`, which maps
+//! the operands, the product and its scratch, so the operating system's pager holds what fits and
+//! the disk the rest (`docs/ntt-gpu.md` 4.12). The crate's `files` feature.
 //!
-//!     cargo run --release --features wgpu --example out_of_ram -- --limbs 67108864 --dir /tmp/oor
-//!     cargo run --release --features wgpu --example out_of_ram -- --limbs 1048576 --exact   # held to the product in memory
-//!     cargo run --release --example out_of_ram -- --limbs 16777216 --cpu                    # the CPU's tier
+//!     cargo run --release --features files,wgpu --example out_of_ram -- --limbs 67108864 --dir /tmp/oor
+//!     cargo run --release --features files,wgpu --example out_of_ram -- --limbs 1048576 --exact   # held to the product in memory
+//!     cargo run --release --features files --example out_of_ram -- --limbs 16777216 --cpu        # the CPU's tier
 //!
 //! `--budget` is the device's (`device_memory64`, 1 GiB by default), which sends the product out of
-//! core. The answer is checked at two random points mod 2^61 - 1: A(r) B(r) against the sum of the
-//! limbs' coefficients times the powers of r, which a wrong coefficient anywhere fails but for a
-//! chance of 2^-34 (`--flip` turns one bit of one limb first, to see it fail). `--exact` also runs
-//! the product in memory and compares every limb; `--ram` times the same product on buffers in
-//! memory first, and `--ram-only` that alone.
-//!
-//! The mapping is the one thing here that is not the crate's: a shared map of each file, read and
-//! written through by the pager, which is what a caller with more data than memory would hand the
-//! crate. Unix only.
+//! core. The answer is checked mod 2^61 - 1, a prime: A B against the product, each a number at
+//! 2^64 = 8 (`--flip` turns one bit of one limb first, to see it fail). `--exact` also runs the
+//! product in memory and compares every limb; `--ram` times the same product on buffers in memory
+//! first, and `--ram-only` that alone. File calls take the 60-bit tier's tables short
+//! (`leaf_roots64` 0) on the CPU.
 
-use bigbits_ntt::{ntt_product, ntt_product_scratch_len, Tuning};
-use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
-use std::os::fd::AsRawFd;
+use bigbits_ntt::{Product, Tuning};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-#[cfg(unix)]
-mod map {
-    use std::os::raw::{c_int, c_void};
-
-    extern "C" {
-        fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
-        fn munmap(addr: *mut c_void, len: usize) -> c_int;
-        fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int;
+// A file of `words` pseudo-random words (xorshift64* from `seed`).
+fn operand(path: &Path, words: usize, seed: u64) {
+    let mut out = BufWriter::with_capacity(1 << 22, File::create(path).unwrap());
+    let mut x = seed | 1;
+    for _ in 0..words {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        out.write_all(&x.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes()).unwrap();
     }
-    const PROT_READ: c_int = 1;
-    const PROT_WRITE: c_int = 2;
-    const MAP_SHARED: c_int = 1;
-    #[cfg(target_os = "macos")]
-    const MS_SYNC: c_int = 0x10;
-    #[cfg(not(target_os = "macos"))]
-    const MS_SYNC: c_int = 4;
+    out.flush().unwrap();
+}
 
-    // A file's words, mapped shared: what is written reaches the file.
-    pub struct Mapped {
-        ptr: *mut u64,
-        words: usize,
-    }
-
-    impl Mapped {
-        pub fn new(fd: c_int, words: usize) -> Mapped {
-            if words == 0 {
-                return Mapped { ptr: std::ptr::NonNull::dangling().as_ptr(), words };
-            }
-            // SAFETY: a new map of a file this process opened read-write and sized to `words`; no
-            // other map of it exists while this one does.
-            let ptr = unsafe { mmap(std::ptr::null_mut(), 8 * words, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) };
-            assert!(ptr as isize != -1, "mmap failed: {}", std::io::Error::last_os_error());
-            Mapped { ptr: ptr as *mut u64, words }
-        }
-
-        pub fn words(&mut self) -> &mut [u64] {
-            // SAFETY: the map is 8 `words` bytes, page-aligned, and lives as long as `self`.
-            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.words) }
-        }
-
-        // Every written page to the file, waited for.
-        pub fn sync(&mut self) {
-            if self.words > 0 {
-                // SAFETY: the map's own range.
-                unsafe { msync(self.ptr as *mut c_void, 8 * self.words, MS_SYNC) };
-            }
-        }
-    }
-
-    impl Drop for Mapped {
-        fn drop(&mut self) {
-            if self.words > 0 {
-                // SAFETY: the map's own range, unmapped once.
-                unsafe { munmap(self.ptr as *mut c_void, 8 * self.words) };
-            }
-        }
+// A file's words, a buffer at a time, to `each`.
+fn each_word(path: &Path, mut each: impl FnMut(u64)) {
+    let mut input = BufReader::with_capacity(1 << 22, File::open(path).unwrap());
+    let mut word = [0u8; 8];
+    while input.read_exact(&mut word).is_ok() {
+        each(u64::from_le_bytes(word));
     }
 }
 
-use map::Mapped;
-
-// A file of `words` words, made anew: written with `fill` where it is given one, else left sparse
-// (its pages are made as the product first writes them).
-fn file(dir: &Path, name: &str, words: usize, fill: Option<u64>) -> (File, PathBuf) {
-    let path = dir.join(name);
-    let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
-    match fill {
-        Some(seed) => {
-            let mut out = BufWriter::with_capacity(1 << 22, &f);
-            let mut x = seed | 1;
-            for _ in 0..words {
-                // xorshift64*
-                x ^= x >> 12;
-                x ^= x << 25;
-                x ^= x >> 27;
-                out.write_all(&x.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes()).unwrap();
-            }
-            out.flush().unwrap();
-        }
-        None => f.set_len(8 * words as u64).unwrap(),
-    }
-    (f, path)
+fn words_of(path: &Path) -> Vec<u64> {
+    let mut words = Vec::new();
+    each_word(path, |w| words.push(w));
+    words
 }
 
 const P61: u64 = (1 << 61) - 1;
@@ -131,24 +69,14 @@ fn addm(a: u64, b: u64) -> u64 {
     }
 }
 
-// Sum of words[i] r^i mod 2^61 - 1, in one pass from the front.
-fn eval(words: &[u64], r: u64) -> u64 {
+// A file's words as a number mod 2^61 - 1, 2^64 being 8 there, in one pass from the front.
+fn residue(path: &Path) -> u64 {
+    let r = 8;
     let (mut acc, mut pw) = (0, 1);
-    for &w in words {
+    each_word(path, |w| {
         acc = addm(acc, mulm(w % P61, pw));
         pw = mulm(pw, r);
-    }
-    acc
-}
-
-// The same of the coefficients lo + mid 2^64 + hi 2^128 (2^64 is 8 mod 2^61 - 1, 2^128 is 64).
-fn eval_limbs(lo: &[u64], mid: &[u64], hi: &[u64], r: u64) -> u64 {
-    let (mut acc, mut pw) = (0, 1);
-    for ((&l, &m), &h) in lo.iter().zip(mid).zip(hi) {
-        let c = addm(addm(l % P61, mulm(m % P61, 8)), mulm(h % P61, 64));
-        acc = addm(acc, mulm(c, pw));
-        pw = mulm(pw, r);
-    }
+    });
     acc
 }
 
@@ -189,37 +117,30 @@ fn main() {
             t = t.with_named(k, v.parse().unwrap()).unwrap_or_else(|| panic!("no field {k}"));
         }
     }
-    let len = 2 * limbs - 1;
-    let scratch_words = ntt_product_scratch_len(limbs, limbs, &t).unwrap();
+    let plan = Product::new(limbs, limbs, &t).unwrap();
     let gib = |words: usize| 8.0 * words as f64 / (1u64 << 30) as f64;
     println!(
-        "{limbs} limbs an operand on {}: operands {:.2} GiB, limbs out {:.2} GiB, scratch {:.2} GiB, in {}",
+        "{limbs} limbs an operand on {}: operands {:.2} GiB, product {:.2} GiB, scratch {:.2} GiB, in {}",
         if cpu { "the CPU" } else { "the device" },
         gib(2 * limbs),
-        gib(3 * len),
-        gib(scratch_words),
+        gib(plan.out_len()),
+        gib(plan.scratch_len()),
         dir.display()
     );
 
+    let (pa, pb, pab, ps) = (dir.join("a.bin"), dir.join("b.bin"), dir.join("ab.bin"), dir.join("scratch.bin"));
     let made = Instant::now();
-    let (fa, pa) = file(&dir, "a.bin", limbs, Some(0x9e37_79b9_7f4a_7c15));
-    let (fb, pb) = file(&dir, "b.bin", limbs, Some(0xd1b5_4a32_d192_ed03));
-    let (fl, pl) = file(&dir, "lo.bin", len, None);
-    let (fm, pm) = file(&dir, "mid.bin", len, None);
-    let (fh, ph) = file(&dir, "hi.bin", len, None);
-    let (fs, ps) = file(&dir, "scratch.bin", scratch_words, None);
-    let (mut a, mut b) = (Mapped::new(fa.as_raw_fd(), limbs), Mapped::new(fb.as_raw_fd(), limbs));
-    let (mut lo, mut mid, mut hi) = (Mapped::new(fl.as_raw_fd(), len), Mapped::new(fm.as_raw_fd(), len), Mapped::new(fh.as_raw_fd(), len));
-    let mut scratch = Mapped::new(fs.as_raw_fd(), scratch_words);
-    println!("files made in {:.1} s", made.elapsed().as_secs_f64());
+    operand(&pa, limbs, 0x9e37_79b9_7f4a_7c15);
+    operand(&pb, limbs, 0xd1b5_4a32_d192_ed03);
+    println!("operands written in {:.1} s", made.elapsed().as_secs_f64());
 
     // `--ram`: the same product on buffers in memory, for what the files cost.
     if has("--ram") || has("--ram-only") {
-        let (av, bv) = (a.words().to_vec(), b.words().to_vec());
-        let mut s = vec![0u64; scratch_words];
-        let (mut l2, mut m2, mut h2) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
+        let (av, bv) = (words_of(&pa), words_of(&pb));
+        let mut s = vec![0u64; plan.scratch_len()];
+        let mut out = vec![0u64; plan.out_len()];
         let start = Instant::now();
-        ntt_product(&av, Some(&bv), &mut l2, &mut m2, &mut h2, &mut s, &t).unwrap();
+        plan.mul(&av, &bv, &mut out, &mut s);
         println!("in memory {:.2} s", start.elapsed().as_secs_f64());
         if has("--ram-only") {
             return;
@@ -227,14 +148,10 @@ fn main() {
     }
     let disk0 = disk_bytes();
     let start = Instant::now();
-    ntt_product(a.words(), Some(b.words()), lo.words(), mid.words(), hi.words(), scratch.words(), &t).unwrap();
+    Product::mul_files(&pa, &pb, &pab, &ps, &t).unwrap();
     let product = start.elapsed().as_secs_f64();
-    for out in [&mut lo, &mut mid, &mut hi] {
-        out.sync();
-    }
-    let synced = start.elapsed().as_secs_f64();
     let disk1 = disk_bytes();
-    println!("product {product:.2} s, limbs out on disk at {synced:.2} s");
+    println!("product {product:.2} s, on disk");
     if let (Some((r0, w0)), Some((r1, w1))) = (disk0, disk1) {
         println!("disk: read {:.2} GiB, written {:.2} GiB (every disk, the whole machine)", (r1 - r0) as f64 / (1u64 << 30) as f64, (w1 - w0) as f64 / (1u64 << 30) as f64);
     }
@@ -252,32 +169,29 @@ fn main() {
 
     // `--flip`: one bit of one limb turned, to see the check fail.
     if has("--flip") {
-        mid.words()[len / 3] ^= 1 << 17;
+        let mut words = words_of(&pab);
+        words[limbs / 3] ^= 1 << 17;
+        let mut out = BufWriter::new(File::create(&pab).unwrap());
+        for w in words {
+            out.write_all(&w.to_le_bytes()).unwrap();
+        }
     }
     let checked = Instant::now();
-    let mut seed = 0x1234_5678_9abc_def1u64 ^ limbs as u64;
-    for _ in 0..2 {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        let r = 2 + (seed >> 4) % (P61 - 3);
-        let want = mulm(eval(a.words(), r), eval(b.words(), r));
-        let got = eval_limbs(lo.words(), mid.words(), hi.words(), r);
-        assert!(got == want, "the product is wrong at r = {r}: {got} for {want}");
-    }
-    println!("checked at two points mod 2^61 - 1 in {:.1} s: right", checked.elapsed().as_secs_f64());
+    let (want, got) = (mulm(residue(&pa), residue(&pb)), residue(&pab));
+    assert!(got == want, "the product is wrong mod 2^61 - 1: {got} for {want}");
+    println!("checked mod 2^61 - 1 in {:.1} s: right", checked.elapsed().as_secs_f64());
 
     if has("--exact") {
-        let (av, bv) = (a.words().to_vec(), b.words().to_vec());
         let cpu_t = Tuning::preset(1).with_wide(0);
-        let mut s = vec![0u64; ntt_product_scratch_len(limbs, limbs, &cpu_t).unwrap()];
-        let (mut l2, mut m2, mut h2) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
-        ntt_product(&av, Some(&bv), &mut l2, &mut m2, &mut h2, &mut s, &cpu_t).unwrap();
-        assert!(l2 == lo.words() && m2 == mid.words() && h2 == hi.words(), "the limbs differ from the CPU's in memory");
+        let exact = Product::new(limbs, limbs, &cpu_t).unwrap();
+        let mut out = vec![0u64; exact.out_len()];
+        exact.mul(&words_of(&pa), &words_of(&pb), &mut out, &mut vec![0u64; exact.scratch_len()]);
+        assert!(out == words_of(&pab), "the limbs differ from the CPU's in memory");
         println!("every limb the CPU's in memory");
     }
 
-    drop((a, b, lo, mid, hi, scratch));
     if !has("--keep") {
-        for path in [pa, pb, pl, pm, ph, ps] {
+        for path in [pa, pb, pab] {
             let _ = std::fs::remove_file(path);
         }
     }

@@ -1,13 +1,8 @@
-//! Timings, not tests: where a product's time goes, in the lanes this machine has and a lane at a
-//! time. Every one is ignored by `cargo test`:
-//!
-//!     cargo test --release profile_ -- --ignored --nocapture --test-threads=1
-//!     cargo test --release profile_phases -- --ignored --nocapture          # one of them
-//!
-//! A figure is the least of many samples.
+//! Timings, not tests, all ignored by `cargo test`:
+//! `cargo test --release profile_ -- --ignored --nocapture --test-threads=1`.
 use super::convolution::{load32, pointwise32};
 use super::crt::assemble;
-use super::field::{by_arch, Lanes};
+use super::field::{by_arch, Lanes, Off};
 use super::size::NTT_MAX_TWOS32;
 use super::tests::lanes_in_use;
 use super::transform::{
@@ -20,7 +15,6 @@ use std::hint::black_box;
 use std::sync::LazyLock;
 use std::time::Instant;
 
-// A number from the environment, or `or`; and a list of them.
 pub(crate) fn env_or<T: std::str::FromStr>(name: &str, or: T) -> T {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or)
 }
@@ -29,7 +23,6 @@ fn env_list(name: &str, or: &[usize]) -> Vec<usize> {
     std::env::var(name).map_or(or.to_vec(), |list| list.split(',').map(|m| m.trim().parse().unwrap()).collect())
 }
 
-// One round's time a call of `run`, over `reps` calls, which the first round finds.
 fn round(run: &mut impl FnMut(), first: bool, reps: &mut usize, nanos: f64) -> f64 {
     if first {
         *reps = calibrate(run, nanos);
@@ -41,7 +34,6 @@ fn round(run: &mut impl FnMut(), first: bool, reps: &mut usize, nanos: f64) -> f
     start.elapsed().as_nanos() as f64 / *reps as f64
 }
 
-// How many calls of `f` a sample takes to pass `nanos`, found on warm code.
 fn calibrate(f: &mut impl FnMut(), nanos: f64) -> usize {
     f();
     let mut reps = 1usize;
@@ -58,8 +50,7 @@ fn calibrate(f: &mut impl FnMut(), nanos: f64) -> usize {
     }
 }
 
-// The least time of a call of `f`, in nanoseconds: enough calls a sample to pass two
-// milliseconds, and samples until 40 are in or 0.3 s has gone (5 at the least).
+// The least time of a call in ns: samples of 2 ms until 40 are in or 0.3 s has gone (at least 5).
 fn best(mut f: impl FnMut()) -> f64 {
     let reps = calibrate(&mut f, 2e6);
     let (mut least, mut samples) = (f64::INFINITY, 0);
@@ -75,8 +66,7 @@ fn best(mut f: impl FnMut()) -> f64 {
     least
 }
 
-// How fast this machine is running just now: a fixed piece of arithmetic, in nanoseconds, printed
-// at each profile's start and end.
+// A fixed piece of arithmetic, to show how fast the machine runs now.
 fn control() {
     let mut x = 0x9e37_79b9u32;
     let t = best(|| {
@@ -98,24 +88,21 @@ fn narrow_points(n: usize) -> Vec<u32> {
     (0..n).map(|_| rng.gen_range(0..2 * P1::P)).collect()
 }
 
-// Each form this machine has, widest first, then a lane at a time.
 fn each_width(mut f: impl FnMut(&str)) {
     let mut seen = Vec::new();
     for cap in [usize::MAX, 8, 4, 1] {
-        // NTT_PROFILE_WIDEST=1 times the widest form alone.
         if std::env::var_os("NTT_PROFILE_WIDEST").is_some() && !seen.is_empty() {
             break;
         }
-        set_ntt_lanes_cap(cap);
+        cap_lanes(cap);
         if !seen.contains(&ntt_lanes()) {
             seen.push(ntt_lanes());
             f(lanes_in_use());
         }
     }
-    set_ntt_lanes_cap(usize::MAX);
+    cap_lanes(usize::MAX);
 }
 
-// Probes: one piece of the core in the machine's lanes, over the whole buffer.
 #[inline(always)]
 unsafe fn single_on<V: Lanes, P: NTTPrime32, D: NTTDir>(buf: &mut [u32], w: &[u32], wp: &[u32], h: usize) {
     single_layer::<V, P, D>(buf.as_mut_ptr(), buf.len(), h, (w.as_ptr(), wp.as_ptr()))
@@ -124,14 +111,11 @@ unsafe fn single_on<V: Lanes, P: NTTPrime32, D: NTTDir>(buf: &mut [u32], w: &[u3
 unsafe fn double_on<V: Lanes, P: NTTPrime32, D: NTTDir>(buf: &mut [u32], w: &[u32], wp: &[u32], q: usize) {
     double_layer::<V, P, D>(buf.as_mut_ptr(), buf.len(), q, (w.as_ptr(), wp.as_ptr()))
 }
-// Every layer narrower than a vector, in the one pass the core gives them (the layer of two
-// points alone, a lane at a time).
 #[inline(always)]
 unsafe fn tail_on<V: Lanes, P: NTTPrime32, D: NTTDir>(buf: &mut [u32], w: &[u32], wp: &[u32]) {
     let top = if V::N == 1 { 1 } else { V::N / 2 };
     narrow_tail::<V, P, D>(buf.as_mut_ptr(), buf.len(), top, (w.as_ptr(), wp.as_ptr()))
 }
-// Every block of `len` points to its end: the part of a transform that runs in the cache.
 #[inline(always)]
 unsafe fn leaves_on<V: Lanes, P: NTTPrime32, D: NTTDir>(buf: &mut [u32], w: &[u32], wp: &[u32], len: usize) {
     let mut at = 0;
@@ -145,8 +129,7 @@ by_arch!(fn double<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], w: &[u32], wp: &[u
 by_arch!(fn tail<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], w: &[u32], wp: &[u32]) => tail_on);
 by_arch!(fn leaves<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], w: &[u32], wp: &[u32], len: usize) => leaves_on);
 
-// A product's phases on one prime, in nanoseconds a point, and what five primes and the CRT
-// come to a limb of an operand (two points a limb).
+// A product's phases on one prime, ns a point.
 #[test]
 #[ignore]
 fn profile_phases() {
@@ -168,7 +151,7 @@ fn profile_phases() {
             load32::<P1>(&b, &mut second, usize::MAX);
             let t_fwd = per(best(|| transform32::<P1, NTTForward>(black_box(&mut res), &tw, &SERIAL)));
             transform32::<P1, NTTForward>(&mut second, &tw, &SERIAL);
-            let t_pw = per(best(|| pointwise32::<P1>(black_box(&mut res), Some(&second), usize::MAX)));
+            let t_pw = per(best(|| pointwise32::<P1, Off>(black_box(&mut res), Some(&second), usize::MAX)));
             let t_bwd = per(best(|| transform32::<P1, NTTBackward>(black_box(&mut res), &tw, &SERIAL)));
             let t_whole = per(best(|| ntt_convolution32::<P1>(black_box(&a), &b, &mut res, &tw, &mut second, &SERIAL)));
             let t_sqr = per(best(|| ntt_sqr_convolution32::<P1>(black_box(&a), &mut res, &tw, &SERIAL)));
@@ -189,8 +172,7 @@ fn profile_phases() {
     control();
 }
 
-// The core's layers one kind at a time, in nanoseconds a butterfly: in the first-level cache
-// (2^12 points) and out of every cache (2^22), forward and backward.
+// The core's layers one kind at a time, ns a butterfly, in cache (2^12) and out (2^22).
 #[test]
 #[ignore]
 fn profile_layers() {
@@ -203,7 +185,6 @@ fn profile_layers() {
         print!("{dir:>9} 2^{:<2}", n.trailing_zeros());
         let lanes = ntt_lanes().max(2);
         let mut h = n / 2;
-        // The widest layer alone, then pairs down, the last wide layer alone, the narrow ones.
         print!("  single h={h}: {:.3}", fly(best(|| single::<P1, D>(black_box(&mut buf), w, wp, h)), 1.0));
         for q in [n / 4, n / 16, n / 64, 4 * lanes, lanes] {
             if q >= lanes && 4 * q <= n {
@@ -211,7 +192,6 @@ fn profile_layers() {
             }
         }
         print!("  single h={lanes}: {:.3}", fly(best(|| single::<P1, D>(black_box(&mut buf), w, wp, lanes)), 1.0));
-        // The layers under a vector, together: half-sizes lanes / 2 down to 1.
         h = (ntt_lanes() / 2).max(1);
         let under = (h.trailing_zeros() + 1) as f64;
         print!("  narrow tail h<={h}: {:.3}", fly(best(|| tail::<P1, D>(black_box(&mut buf), w, wp)), under));
@@ -239,8 +219,6 @@ fn profile_layers() {
     control();
 }
 
-// The forward core by size: nanoseconds a point and a layer, how much of it is the leaves (the
-// part done in the cache) and how much the passes above them, a pass.
 #[test]
 #[ignore]
 fn profile_memory() {
@@ -264,8 +242,6 @@ fn profile_memory() {
     control();
 }
 
-// The tables: building them (the static path's, once a convolution a prime) against the
-// convolution they are built for, and fetching them from the process's cache.
 #[test]
 #[ignore]
 fn profile_tables() {
@@ -285,7 +261,6 @@ fn profile_tables() {
     control();
 }
 
-// The CRT: its digits (lane work) and the limbs made of them (scalar), a coefficient.
 #[test]
 #[ignore]
 fn profile_crt() {
@@ -302,7 +277,6 @@ fn profile_crt() {
                 let whole = best(|| crt.crt(black_box(&refs), &mut lo, &mut mid, &mut hi, &SERIAL)) / n as f64;
                 line += &format!("  {cnt} primes {whole:.2}");
                 if cnt == 5 {
-                    // The limbs alone, from digits already worked out; the digits are the rest.
                     let digits: Vec<[u32; 5]> = (0..n).map(|t| [0, 1, 2, 3, 4].map(|j| res[j][t] % NTT_POOL[j])).collect();
                     let limbs = best(|| {
                         for (t, x) in black_box(&digits).iter().enumerate() {
@@ -318,8 +292,6 @@ fn profile_crt() {
     control();
 }
 
-// Small transforms, where what is not a butterfly shows: a convolution on tables built for it
-// and on the cache's, in nanoseconds a point, and the two transforms' share.
 #[test]
 #[ignore]
 fn profile_small() {
@@ -328,7 +300,6 @@ fn profile_small() {
         println!("\n== small convolutions, {name}");
         println!("{:>7} {:>12} {:>12} {:>14} {:>14} {:>12}", "points", "whole ns", "ns/point", "fwd (slice)", "fwd (cached)", "table build");
         for n in [8usize, 15, 16, 30, 32, 48, 60, 64, 120, 128, 240, 256, 480, 512, 720, 960, 1024] {
-            // Only P1's sizes.
             if super::field::size_parts(n).is_none() {
                 continue;
             }
@@ -347,8 +318,6 @@ fn profile_small() {
     control();
 }
 
-// What the pool does for a convolution: its forward transforms, a radix stage's blocks and five
-// primes' convolutions, each side by side against one thread.
 #[test]
 #[ignore]
 fn profile_threads() {
@@ -381,8 +350,6 @@ fn profile_threads() {
     control();
 }
 
-// One prime's share of a product, by the prime's place in the pool: on the cache's tables, or
-// on tables built for the call as the static path builds them.
 struct Share<'a> {
     a: &'a [u64],
     b: &'a [u64],
@@ -408,8 +375,6 @@ impl NTTPrimeFn for Share<'_> {
     }
 }
 
-// A whole product of two operands of `l` limbs on one thread, as a caller runs it: the sizes
-// `ntt_sizes32` picks, a convolution a prime, the CRT. In nanoseconds.
 fn product_time(l: usize, fresh_tables: bool) -> (f64, NttSizes) {
     let (a, b) = (limbs(l, 1), limbs(l, 2));
     let len = 2 * l - 1;
@@ -434,8 +399,6 @@ fn product_time(l: usize, fresh_tables: bool) -> (f64, NttSizes) {
     (t, sizes)
 }
 
-// Whole products by operand length, eight lengths an octave: on cached tables from 2^10 limbs
-// to 2^20, and on tables built for each call (the static path) from 8 limbs to 2^10.
 #[test]
 #[ignore]
 fn profile_sweep() {
@@ -453,8 +416,6 @@ fn profile_sweep() {
     control();
 }
 
-// Tables fetched where a caller fetches them: inside each prime's task on the pool. The first
-// products at a size no thread has seen, one after another, then the settled time.
 #[test]
 #[ignore]
 fn profile_cache() {
@@ -477,10 +438,8 @@ fn profile_cache() {
     control();
 }
 
-// The tunings the profiles run under: this target's one-thread preset, and for the pool the same
-// with every call on the pool (as the code under a public call is handed it, so the lazy networks
-// split under it too), or with NTT_GATES=preset the pool's preset. Then whatever NTT_TUNE names
-// ("leaf64=1024,cut_core.least=8192").
+// Profiles run under the one-thread preset, and for the pool every call on it (or NTT_GATES=preset),
+// then NTT_TUNE's fields.
 fn tuned(mut tuning: Tuning) -> Tuning {
     for field in std::env::var("NTT_TUNE").unwrap_or_default().split(',').filter(|field| !field.is_empty()) {
         let (name, value) = field.split_once('=').unwrap_or_else(|| panic!("NTT_TUNE: {field:?} is not name=value"));
@@ -497,12 +456,10 @@ static OPEN: LazyLock<Tuning> = LazyLock::new(|| {
     tuned(Tuning::preset(1).with_pool_from(0).with_pool_from64(0).with_split_from(1 << 14)).pooled()
 });
 
-// A result and a second buffer of n points for each of five primes.
 fn five_bufs(n: usize) -> Vec<(Vec<u32>, Vec<u32>)> {
     (0..5).map(|_| (vec![0u32; n], vec![0u32; n])).collect()
 }
 
-// Five primes' convolutions side by side on the pool, each fetching its tables in its task.
 fn five_wide(a: &[u64], b: &[u64], bufs: &mut [(Vec<u32>, Vec<u32>)]) {
     rayon::scope(|s| {
         for (idx, (res, second)) in bufs.iter_mut().enumerate() {
@@ -511,36 +468,30 @@ fn five_wide(a: &[u64], b: &[u64], bufs: &mut [(Vec<u32>, Vec<u32>)]) {
     })
 }
 
-// n narrow residues for each of `cnt` primes, no two primes' the same.
 fn residues(n: usize, cnt: usize) -> Vec<Vec<u32>> {
     (0..cnt).map(|j| narrow_points(n + j)[..n].to_vec()).collect()
 }
 
-// The CRT of `cnt` primes whose transforms were all of n points.
 fn crt_at(n: usize, cnt: usize) -> ScaledCrt32 {
     CRT32.scaled(&NttSizes { cnt, primes: [0, 1, 2, 3, 4, 5], sizes: [n; 6] })
 }
 
-// One figure, for timing two builds in turn (`scripts/ab.py`): NTT_ONE names it and NTT_N is its
-// size.
+// One figure for timing two builds in turn (`scripts/ab.py`): NTT_ONE names it, NTT_N sizes it.
 #[test]
 #[ignore]
 fn profile_one() {
     let kind = std::env::var("NTT_ONE").unwrap_or_default();
     let n: usize = env_or("NTT_N", 4096);
-    // NTT_LANES_CAP times a narrower form than the machine's widest (1: a lane at a time).
+    // NTT_LANES_CAP times a narrower form (1: a lane at a time).
     if let Some(cap) = std::env::var("NTT_LANES_CAP").ok().and_then(|cap| cap.parse().ok()) {
-        set_ntt_lanes_cap(cap);
+        cap_lanes(cap);
     }
     let (a, b) = (limbs((n / 2).max(1), 1), limbs((n / 2).max(1), 2));
     let (a, b) = (&a[..], &b[..]);
     let (mut res, mut second) = (vec![0u32; n], vec![0u32; n]);
     let mut table = vec![0u64; n];
-    // NTT_GATED opens every gate for the transforms' kinds.
     let gates = if std::env::var("NTT_GATED").is_ok() { &OPEN } else { &SERIAL };
     let t = match kind.as_str() {
-        // The 60-bit tier: a transform each way, the plain form's forward, a convolution, and
-        // a whole product (three convolutions and the CRT) of n limbs an operand.
         "forward64" | "backward64" | "reduced64" | "ntt_forward64" | "ntt_backward64" => {
             let tw = dyn_ntt_table64::<Q1>(n);
             let mut buf: Vec<u64> = limbs(n, 3).iter().map(|&l| l % Q1::P).collect();
@@ -571,23 +522,19 @@ fn profile_one() {
                 ntt_convolution64::<Q1>(black_box(&a), &b, &mut res[0], &tw.0, &mut second, &SERIAL);
                 ntt_convolution64::<Q2>(black_box(&a), &b, &mut res[1], &tw.1, &mut second, &SERIAL);
                 ntt_convolution64::<Q3>(black_box(&a), &b, &mut res[2], &tw.2, &mut second, &SERIAL);
-                crt.crt([&res[0], &res[1], &res[2]], &mut lo, &mut mid, &mut hi, &SERIAL);
+                crt.crt([&res[0], &res[1], &res[2]], &mut lo, &mut mid, &mut hi);
             })
         }
-        // Its CRT, a table built from nothing, and a whole product as `ntt_product` runs one on
-        // this tier, on one thread and with every gate open.
         "crt64" => {
             let crt = CRT64.scaled(ntt_size64(n, 1).unwrap());
             let res: Vec<Vec<u64>> = (0..3).map(|j| limbs(n, 5 + j).iter().map(|&l| l % (4 * NTT_PRIMES64[j as usize])).collect()).collect();
             let (mut lo, mut mid, mut hi) = (vec![0u64; n], vec![0u64; n], vec![0u64; n]);
-            best(|| crt.crt([black_box(&res[0]), &res[1], &res[2]], &mut lo, &mut mid, &mut hi, &SERIAL))
+            best(|| crt.crt([black_box(&res[0]), &res[1], &res[2]], &mut lo, &mut mid, &mut hi))
         }
         "tables64" => {
             let mut table = vec![[0u64; 2]; n];
             best(|| super::twiddles::fill_core64::<Q1>((0, 15), 0, black_box(&mut table)))
         }
-        // A whole product as `ntt_product` runs it: on the pool's tier whatever the tuning's
-        // boundary says (`pool_product`), and on the tier the tuning chooses (`ntt_product`).
         "pool_product" | "pool_product_gated" | "ntt_product" | "ntt_product_gated" => {
             let (a, b) = (limbs(n, 1), limbs(n, 2));
             let len = 2 * n - 1;
@@ -597,9 +544,106 @@ fn profile_one() {
             let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
             best(|| ntt_product(black_box(&a), Some(&b), &mut lo, &mut mid, &mut hi, &mut scratch, &tuning).unwrap())
         }
-        // A whole product on the GPU (the `wgpu` feature), as `ntt_product` sends one there: on the
-        // tier the tuning's `device_wide` gives (`device_product`), or on the 60-bit tier
-        // (`device_product64`).
+        "spectrum_forward" | "spectrum_term" | "spectrum_plain" | "spectrum_forward64" | "spectrum_term64" | "spectrum_plain64" => {
+            let tuning = if std::env::var("NTT_GATED").is_ok() { *OPEN } else { *SERIAL };
+            let plan = if kind.ends_with("64") { SpectrumPlan::cpu64(n, Bound::Signed(170), &tuning) } else { SpectrumPlan::cpu32(n, Bound::Signed(170), &tuning) }.unwrap();
+            let w = plan.spectrum_len();
+            let (a, b) = (limbs(n / 2, 1), limbs(n / 2, 2));
+            let (mut xs, mut ys, mut sums) = (vec![0u64; w], vec![0u64; w], vec![0u64; w]);
+            if kind.starts_with("spectrum_forward") {
+                best(|| {
+                    black_box(plan.forward(black_box(&a), &mut xs));
+                })
+            } else {
+                let (x, y) = (plan.forward(&a, &mut xs), plan.forward(&b, &mut ys));
+                let mut sum = plan.zeroed(&mut sums);
+                sum.mul_add(&x, &y);
+                let shift = if kind.starts_with("spectrum_term") { 64 * 7 + 3 } else { 0 };
+                best(|| sum.mul_add_shifted(black_box(&x), &y, shift, Sign::Plus))
+            }
+        }
+        // GPU spectra, each call waited for.
+        #[cfg(feature = "wgpu")]
+        "device_spectrum_forward" | "device_spectrum_term" | "device_spectrum_plain" | "device_spectrum_forward64" | "device_spectrum_term64" | "device_spectrum_plain64" => {
+            assert!(super::gpu::adapter().is_some(), "no device to time");
+            let plan = if kind.ends_with("64") { SpectrumPlan::gpu64(n, Bound::Signed(170), &SERIAL) } else { SpectrumPlan::gpu32(n, Bound::Signed(170), &SERIAL) }.unwrap();
+            let (a, b) = (limbs(n / 2, 1), limbs(n / 2, 2));
+            let (mut xs, mut ys, mut sums) = (plan.device_storage().unwrap(), plan.device_storage().unwrap(), plan.device_storage().unwrap());
+            if kind.starts_with("device_spectrum_forward") {
+                best(|| {
+                    black_box(plan.forward(black_box(&a), &mut xs));
+                    super::gpu::wait();
+                })
+            } else {
+                let (x, y) = (plan.forward(&a, &mut xs), plan.forward(&b, &mut ys));
+                let mut sum = plan.zeroed(&mut sums);
+                sum.mul_add(&x, &y);
+                let shift = if kind.starts_with("device_spectrum_term") { 64 * 7 + 3 } else { 0 };
+                best(|| {
+                    sum.mul_add_shifted(black_box(&x), &y, shift, Sign::Plus);
+                    super::gpu::wait();
+                })
+            }
+        }
+        // A batch as BigBits runs one: three operands forward, six shifted signed terms, n coefficients
+        // back.
+        "spectrum_batch" | "spectrum_batch64" | "device_spectrum_batch" | "device_spectrum_batch64" => {
+            let (device, wide) = (kind.starts_with("device"), kind.ends_with("64"));
+            let (bound, tuning) = (Bound::Signed(170), if std::env::var("NTT_GATED").is_ok() { *OPEN } else { *SERIAL });
+            let plan = match (device, wide) {
+                (false, false) => SpectrumPlan::cpu32(n, bound, &tuning),
+                (false, true) => SpectrumPlan::cpu64(n, bound, &tuning),
+                (true, false) => SpectrumPlan::gpu32(n, bound, &tuning),
+                (true, true) => SpectrumPlan::gpu64(n, bound, &tuning),
+            }
+            .unwrap();
+            let x: Vec<Vec<u64>> = (0..3).map(|i| limbs(n / 3, i as u64 + 1)).collect();
+            let terms = [(0, 1, 0), (1, 2, 64 * 5 + 1), (2, 0, 64 * 9 + 7), (0, 0, 64 * 3), (1, 1, 13), (2, 2, 64)];
+            let mut out = [vec![0u64; n], vec![0u64; n], vec![0u64; n]];
+            if device {
+                return_device_batch(&plan, &x, &terms, &mut out)
+            } else {
+                let w = plan.spectrum_len();
+                let mut store = vec![0u64; 4 * w];
+                best(|| {
+                    let mut parts = store.chunks_exact_mut(w);
+                    let mut next = || parts.next().unwrap();
+                    let spectra = [plan.forward(&x[0], next()), plan.forward(&x[1], next()), plan.forward(&x[2], next())];
+                    batch_terms(&plan, spectra, plan.zeroed(next()), &terms, &mut out);
+                })
+            }
+        }
+        "pool_carried" | "pool_carried_gated" | "wide_carried" | "wide_carried_gated" => {
+            let (a, b) = (limbs(n, 1), limbs(n, 2));
+            let tuning = if kind.ends_with("_gated") { *OPEN } else { *SERIAL };
+            let tuning = if kind.starts_with("pool") { tuning.with_wide(usize::MAX) } else { tuning.with_wide(0) };
+            let product = Product::new(n, n, &tuning).unwrap();
+            let mut scratch = vec![0u64; product.scratch_len()];
+            let mut out = vec![0u64; product.out_len()];
+            best(|| product.mul(black_box(&a), &b, &mut out, &mut scratch))
+        }
+        // `ntt_product` then a caller's own carry pass, which `Product` saves.
+        "pool_then_carry" | "pool_then_carry_gated" | "wide_then_carry" | "wide_then_carry_gated" => {
+            let (a, b) = (limbs(n, 1), limbs(n, 2));
+            let len = 2 * n - 1;
+            let tuning = if kind.ends_with("_gated") { *OPEN } else { *SERIAL };
+            let tuning = if kind.starts_with("pool") { tuning.with_wide(usize::MAX) } else { tuning.with_wide(0) };
+            let mut scratch = vec![0u64; ntt_product_scratch_len(n, n, &tuning).unwrap()];
+            let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
+            let mut out = vec![0u64; 2 * n];
+            best(|| {
+                ntt_product(black_box(&a), Some(&b), &mut lo, &mut mid, &mut hi, &mut scratch, &tuning).unwrap();
+                let (mut next, mut after) = (0u64, 0u64);
+                for k in 0..len {
+                    let (limb, carry) = next.overflowing_add(lo[k]);
+                    out[k] = limb;
+                    let owed = after as u128 + mid[k] as u128 + carry as u128;
+                    (next, after) = (owed as u64, hi[k] + (owed >> 64) as u64);
+                }
+                out[len] = next;
+                black_box(after);
+            })
+        }
         #[cfg(feature = "wgpu")]
         "device_product" | "device_product64" => {
             let (a, b) = (limbs(n, 1), limbs(n, 2));
@@ -611,17 +655,27 @@ fn profile_one() {
             let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
             best(|| ntt_product(black_box(&a), Some(&b), &mut lo, &mut mid, &mut hi, &mut scratch, &tuning).unwrap())
         }
+        #[cfg(feature = "wgpu")]
+        "device_carried" | "device_carried64" => {
+            let (a, b) = (limbs(n, 1), limbs(n, 2));
+            let tuning = SERIAL.with_device_from(0);
+            let tuning = if kind == "device_carried64" { tuning.with_device_wide(0) } else { tuning };
+            assert!(super::gpu::adapter().is_some(), "no device to time");
+            let product = Product::new(n, n, &tuning).unwrap();
+            let (mut out, mut scratch) = (vec![0u64; product.out_len()], vec![0u64; product.scratch_len()]);
+            best(|| product.mul(black_box(&a), &b, &mut out, &mut scratch))
+        }
         "wide_product" | "wide_product_gated" => {
-            use super::convolution::{product_on, Plan};
+            use super::convolution::{product_on, Out, Plan};
             let (a, b) = (limbs(n, 1), limbs(n, 2));
             let len = 2 * n - 1;
             let plan = Plan::Wide(ntt_size64(len, n).unwrap());
             let mut scratch = vec![0u64; 6 * ntt_size64(len, n).unwrap()];
             let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
             let gates = if kind == "wide_product_gated" { &OPEN } else { &SERIAL };
-            best(|| product_on(&plan, black_box(&a), Some(&b), [&mut lo, &mut mid, &mut hi], &mut scratch, gates))
+            best(|| product_on(&plan, black_box(&a), Some(&b), Out::Split([&mut lo, &mut mid, &mut hi]), &mut scratch, gates))
         }
-        // The 63-bit crate this tier replaces, on its first prime: a transform and a convolution.
+        // The 63-bit crate this replaced.
         #[cfg(not(target_arch = "wasm32"))]
         "old_forward" | "old_convolution" => {
             use bigbits_ntt_old as old;
@@ -631,7 +685,7 @@ fn profile_one() {
             let mut scratch = vec![0u64; old::ntt_convolution_scratch_len(n, old::Gates::SERIAL)];
             if kind == "old_forward" {
                 best(|| {
-                    // SAFETY: a Montgomery is its word, as the crate's own callers take it.
+                    // SAFETY: a Montgomery is its word.
                     let buf: &mut [old::Montgomery<old::P1>] = unsafe { std::mem::transmute(&mut buf[..]) };
                     let scratch: &mut [old::Montgomery<old::P1>] = unsafe { std::mem::transmute(&mut scratch[..]) };
                     old::ntt::<old::P1, old::NTTForward>(black_box(buf), 1, &tw, scratch, old::Gates::SERIAL)
@@ -650,8 +704,6 @@ fn profile_one() {
             res.copy_from_slice(&narrow_points(n));
             best(|| transform32::<P1, NTTBackward>(black_box(&mut res), &tw, gates))
         }
-        // A spectrum put in the frequencies' order, and back in a transform's: the pool's
-        // words and the 60-bit tier's.
         "order" | "order_back" => {
             if kind == "order" {
                 best(|| ntt_natural_order(black_box(&mut res), gates))
@@ -659,8 +711,6 @@ fn profile_one() {
                 best(|| ntt_transform_order(black_box(&mut res), gates))
             }
         }
-        // Every frequency of a spectrum read where it lies (`NttSpectrum`), in the
-        // frequencies' order: NTT_N reads.
         "spectrum" => {
             res.copy_from_slice(&narrow_points(n));
             best(|| {
@@ -676,7 +726,6 @@ fn profile_one() {
                 best(|| ntt_transform_order(black_box(&mut buf), gates))
             }
         }
-        // The transforms as a caller has them: residues both ways, backward the inverse.
         "ntt_forward" | "ntt_backward" => {
             let tw = dyn_ntt_table32::<P1>(n);
             res.iter_mut().zip(narrow_points(n)).for_each(|(r, x)| *r = x % P1::P);
@@ -712,6 +761,28 @@ fn profile_one() {
             let (mut lo, mut mid, mut hi) = (vec![0u64; n], vec![0u64; n], vec![0u64; n]);
             best(|| crt.crt(black_box(&refs), &mut lo, &mut mid, &mut hi, &SERIAL))
         }
+        "crt5_carry" | "crt6_carry" => {
+            let cnt = if kind == "crt5_carry" { 5 } else { 6 };
+            let crt = crt_at(n, cnt);
+            let residues = residues(n, cnt);
+            let refs: Vec<&[u32]> = residues.iter().map(|r| &r[..]).collect();
+            let mut out = vec![0u64; n];
+            best(|| {
+                let mut carry = Carry::default();
+                crt.crt_into(black_box(&refs), n, [&mut out, &mut [], &mut []], &mut carry, &SERIAL);
+                black_box(carry.tail());
+            })
+        }
+        "crt64_carry" => {
+            let crt = CRT64.scaled(ntt_size64(n, 1).unwrap());
+            let res: Vec<Vec<u64>> = (0..3).map(|j| limbs(n, 5 + j).iter().map(|&l| l % (4 * NTT_PRIMES64[j as usize])).collect()).collect();
+            let mut out = vec![0u64; n];
+            best(|| {
+                let mut carry = Carry::default();
+                crt.crt_into([black_box(&res[0]), &res[1], &res[2]], n, [&mut out, &mut [], &mut []], &mut carry);
+                black_box(carry.tail());
+            })
+        }
         "product" => product_time(n, false).0,
         "static_product" => product_time(n, true).0,
         "five_wide" => {
@@ -719,8 +790,6 @@ fn profile_one() {
             best(|| five_wide(a, b, &mut bufs))
         }
         "cold_five_wide" => {
-            // The same at a size nothing has built tables for: the first four products, the
-            // tables' building among them, a product.
             let mut bufs = five_bufs(n);
             let start = Instant::now();
             for _ in 0..4 {
@@ -728,7 +797,6 @@ fn profile_one() {
             }
             start.elapsed().as_nanos() as f64 / 4.0
         }
-        // What a product of n limbs an operand does before its first transform.
         "setup" => best(|| {
             let sizes = ntt_sizes32(black_box(2 * n - 1), n).unwrap();
             black_box(CRT32.scaled(&sizes));
@@ -738,16 +806,13 @@ fn profile_one() {
     println!("\none {kind} {n} {t:.3}");
 }
 
-// What a convolution costs a point at every size, printed as the table `size.rs` keeps
-// (`NTT_COSTS`). Every size is timed in each of many rounds and its least kept.
+// A convolution's cost a point at every size, printed as `NTT_COSTS`: the least of many rounds.
 #[test]
 #[ignore]
 fn profile_costs() {
     let rounds: usize = env_or("NTT_ROUNDS", 16);
-    // Every size from 2 points to 2^22 is timed.
     const TWOS: usize = 23;
     let timed = |i: usize, k: usize| (2..=1 << 22).contains(&(NTT_ODD_PARTS[i] << k));
-    // One pair of operands and of buffers, made once: a size's are their fronts.
     let (a, b) = (limbs(1 << 21, 1), limbs(1 << 21, 2));
     let (mut res, mut second) = (vec![0u32; 1 << 22], vec![0u32; 1 << 22]);
     let mut least = [[f64::INFINITY; TWOS]; NTT_ODD_PARTS.len()];
@@ -758,7 +823,7 @@ fn profile_costs() {
                 let n = odd << k;
                 let (a, b) = (&a[..(n / 2).max(1)], &b[..(n / 2).max(1)]);
                 let (res, second) = (&mut res[..n], &mut second[..n]);
-                // P1 has every odd part but 27, which P8 has to 27 2^21.
+                // P1 has every odd part but 27, which P8 has.
                 let time = if odd == 27 { cost_round::<P8> } else { cost_round::<P1> };
                 least[i][k] = least[i][k].min(time(a, b, res, second, round == 0, &mut reps[i][k]) / n as f64);
             }
@@ -767,7 +832,6 @@ fn profile_costs() {
     let unit = least[0][10] / 1024.0;
     println!("\n== a convolution's cost a point by size, {} (1024 = a point of 2^10)", lanes_in_use());
     for (i, odd) in NTT_ODD_PARTS.into_iter().enumerate() {
-        // The sizes timed, then on at the slope of the last four of them; one point has none.
         let mut row: Vec<f64> = (0..TWOS).filter(|&k| timed(i, k)).map(|k| least[i][k] / unit).collect();
         if odd == 1 {
             row.insert(0, row[0]);
@@ -781,21 +845,17 @@ fn profile_costs() {
     }
 }
 
-// One sample of a convolution of res.len() points mod P, for `profile_costs`.
 fn cost_round<P: NTTPrime32>(a: &[u64], b: &[u64], res: &mut [u32], second: &mut [u32], first: bool, reps: &mut usize) -> f64 {
     let tw = dyn_ntt_table32::<P>(res.len());
     let mut run = || ntt_convolution32::<P>(black_box(a), b, res, &tw, second, &SERIAL);
     round(&mut run, first, reps, 1e6)
 }
 
-// Whole products on the 60-bit tier by size: operands that just fit each size of an octave, at that
-// size and at each above it, on one thread and with every gate open. `NTT_FITS` names the sizes
-// whose rows run (all of the octave's by default), and a row stops at the first size above it that
-// `NTT_STOPS` names (none by default).
+// 60-bit products at each size of an octave and each above it (`NTT_FITS`, `NTT_STOPS`).
 #[test]
 #[ignore]
 fn profile_sizes64() {
-    use super::convolution::{product_on, Plan};
+    use super::convolution::{product_on, Out, Plan};
     let (from, to, rounds) = (env_or("NTT_FROM", 6usize), env_or("NTT_TO", 18usize), env_or("NTT_ROUNDS", 9usize));
     let octave = env_list("NTT_OCTAVE", &[8, 9, 10, 12, 14, 15, 16]);
     let (fits_only, stops) = (env_list("NTT_FITS", &octave), env_list("NTT_STOPS", &[]));
@@ -818,7 +878,7 @@ fn profile_sizes64() {
                         let plan = Plan::Wide(m << k);
                         let mut run = || {
                             let limbs = [&mut lo[..len], &mut mid[..len], &mut hi[..len]];
-                            product_on(&plan, black_box(&a[..l]), Some(&b[..l]), limbs, &mut scratch, gates)
+                            product_on(&plan, black_box(&a[..l]), Some(&b[..l]), Out::Split(limbs), &mut scratch, gates)
                         };
                         least[j] = least[j].min(self::round(&mut run, round == 0, &mut reps[j], 2e6));
                     }
@@ -832,8 +892,7 @@ fn profile_sizes64() {
     control();
 }
 
-// The 60-bit tier's network piece by piece, ns a point: each kind of pass, every leaf, the load and
-// the pointwise product, by buffer length, on one thread and across the pool.
+// The 60-bit network piece by piece, ns a point, by buffer length, on one thread and the pool.
 #[test]
 #[ignore]
 fn profile_passes64() {
@@ -844,7 +903,6 @@ fn profile_passes64() {
     println!("\n== the 60-bit tier's pieces, ns a point: one thread | {} threads", rayon::current_num_threads());
     for lg in logs {
         let n = 1usize << lg;
-        // The pool's stretches: at least eight of them, of no less than 4,096 points a leg.
         let grain = (n / 64).max(1 << 12);
         let tw = dyn_ntt_table64::<Q1>(n);
         let roots = tw.core(0);
@@ -857,7 +915,6 @@ fn profile_passes64() {
             "pass2_bwd", "pass4_bwd", "stage3_fwd_unit", "stage3_fwd", "stage3_bwd", "stage3_bwd_unit", "stage5_fwd_unit", "stage5_fwd", "stage5_bwd", "stage5_bwd_unit",
             "stage7_fwd_unit", "stage7_fwd", "stage7_bwd", "stage9_fwd_unit", "stage9_fwd", "stage9_bwd_unit", "stage9_bwd", "reduced",
         ] {
-            // A radix stage's legs are a third, a fifth or a seventh of what the buffer holds of them.
             let radix = match kind.get(..6) {
                 Some("stage3") => 3,
                 Some("stage5") => 5,
@@ -872,8 +929,8 @@ fn profile_passes64() {
         }
         for (name, len, inv) in [("leaves_fwd", 1 << 12, false), ("leaves_bwd", 1 << 12, true), ("leaves_fwd 2^10", 1 << 10, false)] {
             for (which, own) in [("own roots", true), ("cached roots", false)] {
-                let serial = best(|| probe_leaves64::<Q1>(black_box(&mut x), roots, len, inv, own, false, &SERIAL));
-                let pool = best(|| probe_leaves64::<Q1>(black_box(&mut x), roots, len, inv, own, true, &SERIAL));
+                let serial = best(|| probe_leaves64::<Q1>(black_box(&mut x), roots, len, inv, own, false));
+                let pool = best(|| probe_leaves64::<Q1>(black_box(&mut x), roots, len, inv, own, true));
                 report(&format!("{name}, {which}"), serial, pool);
             }
         }
@@ -884,8 +941,8 @@ fn profile_passes64() {
             report(name, serial, pool);
         }
         let b: Vec<u64> = limbs(n, 2).iter().map(|&l| l % (2 * Q1::P)).collect();
-        let serial = best(|| pointwise64::<Q1>(black_box(&mut x), Some(&b), usize::MAX, SERIAL.lanes64()));
-        let pool = best(|| pointwise64::<Q1>(black_box(&mut x), Some(&b), grain, SERIAL.lanes64()));
+        let serial = best(|| pointwise64::<Q1>(black_box(&mut x), Some(&b), usize::MAX));
+        let pool = best(|| pointwise64::<Q1>(black_box(&mut x), Some(&b), grain));
         report("pointwise", serial, pool);
         let serial = best(|| black_box(&mut x).fill(0));
         report("zero fill", serial, f64::NAN);
@@ -893,4 +950,26 @@ fn profile_passes64() {
         report("copy", serial, f64::NAN);
     }
     control();
+}
+
+fn batch_terms(plan: &SpectrumPlan, spectra: [Spectrum; 3], mut sum: Spectrum, terms: &[(usize, usize, u64)], [lo, mid, hi]: &mut [Vec<u64>; 3]) {
+    for &(a, b, shift) in terms {
+        sum.mul_add_shifted(&spectra[a], &spectra[b], shift, Sign::Minus);
+    }
+    plan.invert(sum, lo, mid, hi).unwrap();
+}
+
+#[cfg(feature = "wgpu")]
+fn return_device_batch(plan: &SpectrumPlan, x: &[Vec<u64>], terms: &[(usize, usize, u64)], out: &mut [Vec<u64>; 3]) -> f64 {
+    let mut stores: Vec<DeviceStorage> = (0..4).map(|_| plan.device_storage().unwrap()).collect();
+    best(|| {
+        let [s0, s1, s2, s3] = &mut stores[..] else { unreachable!() };
+        let spectra = [plan.forward(&x[0], &mut *s0), plan.forward(&x[1], &mut *s1), plan.forward(&x[2], &mut *s2)];
+        batch_terms(plan, spectra, plan.zeroed(&mut *s3), terms, out);
+    })
+}
+
+#[cfg(not(feature = "wgpu"))]
+fn return_device_batch(_: &SpectrumPlan, _: &[Vec<u64>], _: &[(usize, usize, u64)], _: &mut [Vec<u64>; 3]) -> f64 {
+    unreachable!("a GPU plan without the `wgpu` feature")
 }

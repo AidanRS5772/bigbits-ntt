@@ -1,15 +1,12 @@
-//! Twiddle tables: for each stage of a transform, the powers of a root of unity with each one's
-//! second word (`factor`), in the order the stage reads them.
-//!
-//! A transform of n = a 2^k points has up to three outer stages (radix 5, then 3, as 27 has three
-//! 3s), each with its own table, and a power-of-two core whose layers are one table for every length: at `[h + j]`, w^j
-//! for w a primitive 2h-th root. Every root is a power of one generator, and backward is forward's
-//! transpose on the same tables: there is no inverse table.
+//! Twiddle tables: each stage's root powers with their second words, in the order the stage reads
+//! them. The core's layers are one table for every length, at `[h + j]` w^j for w a primitive 2h-th
+//! root. Backward is forward's transpose on the same tables: there is no inverse table.
 use super::field::{
-    by_arch, factor, mod_mul32, mod_mul64, mul_shoup, mul_shoup64, ntt_pool, ntt_primes64, root64, rounded_from,
-    shoup_of64, shoup_pre, shoup_under, size_parts, size_parts64, Lanes, Montgomery, NTTPrime32,
-    NTTPrime64, Red, Reduce, NTT_ODD_PARTS,
+    as_points, by_arch, factor, mod_mul32, mod_mul64, mul_shoup, mul_shoup64, ntt_pool, ntt_primes64, root64, rounded_from,
+    shoup_of64, shoup_pre, shoup_under, size_parts, size_parts64, with_ntt_prime, Lanes, Montgomery, NTTPrime32,
+    NTTPrime64, NTTPrimeFn, Red, Reduce, NTT_ODD_PARTS,
 };
+use super::size::{NttSizes, NTT_MAX_PRIMES};
 use super::transform::{frequency, ntt_radix, under};
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
@@ -36,19 +33,16 @@ impl NTTDir for NTTBackward {
 pub trait NTTTwidles32<P: NTTPrime32>: Tables32<P> {}
 
 pub trait Tables32<P: NTTPrime32>: Send + Sync {
-    // The radix-`radix` stage (3 or 5) of `len` points: for each leg i of 1..radix, w^(i j) for j
-    // under len / radix. Every w, then every w'.
+    // Leg i's w^(i j) for j under len / radix, i in 1..radix: every w, then every w'.
     fn stage(&self, radix: usize, len: usize) -> (&[u32], &[u32]);
 
-    // The core's layers, at least to the transform's power of two: at `[h + j]`, w^j for w a
-    // primitive 2h-th root. Every w, then every w'.
+    // The core: at `[h + j]`, w^j for w a primitive 2h-th root. Every w, then every w'.
     fn core(&self) -> (&[u32], &[u32]);
 }
 
-// A primitive len-th root of one, a power of the one generator.
 const fn root<P: NTTPrime32>(len: usize) -> u32 {
     let parts = size_parts(len);
-    debug_assert!(parts.is_some() && (P::P as usize - 1) % len == 0);
+    debug_assert!(parts.is_some() && (P::P as usize - 1).is_multiple_of(len));
     let (part, twos) = match parts {
         Some(parts) => parts,
         None => (0, 0),
@@ -59,7 +53,7 @@ const fn root<P: NTTPrime32>(len: usize) -> u32 {
 /// The primitive n-th root of one that `ntt32` mod P goes by. Panics where P has no transform of
 /// `n` points.
 pub fn ntt_root32<P: NTTPrime32>(n: usize) -> u32 {
-    assert!(size_parts(n).is_some() && (P::P as usize - 1) % n == 0, "{} has no transform of {n} points", P::P);
+    assert!(size_parts(n).is_some() && (P::P as usize - 1).is_multiple_of(n), "{} has no transform of {n} points", P::P);
     root::<P>(n)
 }
 
@@ -69,7 +63,7 @@ pub fn ntt_root64<Q: NTTPrime64>(n: usize) -> u64 {
     root64::<Q>(1, n as u64)
 }
 
-// dst[i] = src[i] c mod p, under p, for src under p.
+// dst[i] = src[i] c under p, for src under p.
 #[inline(always)]
 unsafe fn scale_on<V: Lanes, P: NTTPrime32>(src: &[u32], dst: &mut [u32], c: u32) {
     debug_assert!(src.len() == dst.len());
@@ -89,9 +83,8 @@ unsafe fn scale_on<V: Lanes, P: NTTPrime32>(src: &[u32], dst: &mut [u32], c: u32
     }
 }
 
-// wp[i] = the second word policy R wants beside w[i], with no division: with F = floor(2^62 / p),
-// floor(4w F / 2^32) is floor(w 2^32 / p) or one less, and one correction says which. The rounded
-// multiply's is half of that, rounded up. In lanes where they are for it.
+// Second words without division: with F = floor(2^62 / p), floor(4w F / 2^32) is floor(w 2^32 / p) or
+// one less. The rounded policy's is half that, rounded up.
 #[inline(always)]
 pub(crate) unsafe fn factors_on<V: Lanes, R: Reduce, P: NTTPrime32>(w: &[u32], wp: &mut [u32]) {
     debug_assert!(w.len() == wp.len());
@@ -99,7 +92,7 @@ pub(crate) unsafe fn factors_on<V: Lanes, R: Reduce, P: NTTPrime32>(w: &[u32], w
     {
         let p = V::splat(P::P);
         let f_low = V::splat(((1u64 << 62) / P::P as u64) as u32);
-        let per_p = V::splat((((1u64 << 32) + P::P as u64 - 1) / P::P as u64) as u32);
+        let per_p = V::splat((1u64 << 32).div_ceil(P::P as u64) as u32);
         let mut i = 0;
         while i < whole {
             let x = V::load(w.as_ptr().add(i));
@@ -110,7 +103,6 @@ pub(crate) unsafe fn factors_on<V: Lanes, R: Reduce, P: NTTPrime32>(w: &[u32], w
             let under = left.vmin(left.vsub(p));
             let mut floor = q.vadd(left.vsub(under).mul_hi(per_p));
             if R::ROUNDED {
-                // (floor + 1) / 2 as the high half of a product by 2^31: a lane has no shift.
                 floor = floor.vadd(V::splat(1)).mul_hi(V::splat(1 << 31));
             }
             floor.store(wp.as_mut_ptr().add(i));
@@ -122,9 +114,8 @@ pub(crate) unsafe fn factors_on<V: Lanes, R: Reduce, P: NTTPrime32>(w: &[u32], w
     }
 }
 
-// One of them, in one 64-bit product.
 #[inline(always)]
-fn factor_of<R: Reduce, P: NTTPrime32>(w: u32) -> u32 {
+pub(crate) fn factor_of<R: Reduce, P: NTTPrime32>(w: u32) -> u32 {
     let q = ((w as u64 * ((1u64 << 62) / P::P as u64)) >> 30) as u32;
     let left = 0u32.wrapping_sub(q.wrapping_mul(P::P));
     let floor = q + (left >= P::P) as u32;
@@ -135,11 +126,10 @@ fn factor_of<R: Reduce, P: NTTPrime32>(w: u32) -> u32 {
     }
 }
 
-by_arch!(fn scale<P: NTTPrime32>(src: &[u32], dst: &mut [u32], c: u32) => scale_on);
+by_arch!(pub(crate) fn scale<P: NTTPrime32>(src: &[u32], dst: &mut [u32], c: u32) => scale_on);
 by_arch!(pub(crate) fn factors<R: Reduce, P: NTTPrime32>(w: &[u32], wp: &mut [u32]) => factors_on);
 
-// w[j] = base^j under p with its second word, by doubling: each stretch is the powers before it
-// times the base to their number.
+// w[j] = base^j with its second word, by doubling.
 fn powers<P: NTTPrime32>(base: u32, w: &mut [u32], wp: &mut [u32]) {
     let m = w.len();
     debug_assert!(wp.len() == m);
@@ -152,7 +142,6 @@ fn powers<P: NTTPrime32>(base: u32, w: &mut [u32], wp: &mut [u32]) {
         let more = have.min(m - have);
         let (done, rest) = w.split_at_mut(have);
         if more < 16 {
-            // A short stretch with no call.
             for (next, &power) in rest[..more].iter_mut().zip(done.iter()) {
                 *next = mod_mul32(power, acc, P::P);
             }
@@ -171,7 +160,7 @@ fn powers<P: NTTPrime32>(base: u32, w: &mut [u32], wp: &mut [u32]) {
     }
 }
 
-// A radix stage's table for `len` points: leg i's powers at [(i - 1) m, i m), m = len / radix.
+// Leg i's powers at [(i - 1) m, i m), m = len / radix.
 fn fill_stage<P: NTTPrime32>(radix: usize, len: usize, w: &mut [u32], wp: &mut [u32]) {
     let m = len / radix;
     debug_assert!(w.len() == legs(radix, len) && wp.len() == w.len());
@@ -183,14 +172,13 @@ fn fill_stage<P: NTTPrime32>(radix: usize, len: usize, w: &mut [u32], wp: &mut [
     }
 }
 
-// The core's table past its first `have` entries (none, or whole layers) to its end: the layer
-// of half-size h is the first h powers of a primitive 2h-th root, at [h, 2h).
+// The core past its first `have` entries: layer h is the first h powers of a primitive 2h-th root, at
+// [h, 2h).
 fn fill_core32<P: NTTPrime32>(have: usize, w: &mut [u32], wp: &mut [u32]) {
     let len = w.len();
     debug_assert!(len.is_power_of_two() && wp.len() == len);
     debug_assert!(have == 0 || have.is_power_of_two());
     if have == 0 {
-        // [0] is no layer's.
         (w[0], wp[0]) = (1, factor(1, P::P));
     }
     let mut h = have.max(1);
@@ -200,15 +188,13 @@ fn fill_core32<P: NTTPrime32>(have: usize, w: &mut [u32], wp: &mut [u32]) {
     }
 }
 
-// The twiddles of a radix stage of `len` points: a leg for each leg of points but one.
 pub(crate) fn legs(radix: usize, len: usize) -> usize {
     (radix - 1) * (len / radix)
 }
 
-// The most outer stages a pool size has: 27 2^k's three radix-3 stages.
 pub(crate) const MAX_STAGES32: usize = 3;
 
-// A transform's outer stages, outermost first (radix, 0 for none, and length), and its core's
+// A transform's outer stages, outermost first ((radix, length), radix 0 for none), and its core's
 // length.
 pub(crate) fn stages(mut n: usize) -> ([(usize, usize); MAX_STAGES32], usize) {
     let mut outer = [(0, 0); MAX_STAGES32];
@@ -223,22 +209,19 @@ pub(crate) fn stages(mut n: usize) -> ([(usize, usize); MAX_STAGES32], usize) {
     (outer, n)
 }
 
-// Tables built for one convolution in limbs the caller lends.
 pub struct SliceNTTTwidles<'t, P: NTTPrime32> {
-    // Each outer stage's w and w', outermost first, then the core's.
+    // Each outer stage's w and w', then the core's.
     tw: &'t [u32],
-    // Each outer stage's radix (0 for none), length and place in `tw`; the core's place and length.
+    // Each outer stage's (radix, length, place in `tw`); the core's (place, length).
     outer: [(usize, usize, usize); MAX_STAGES32],
     core: (usize, usize),
     _phantom: PhantomData<P>,
 }
 
 impl<'t, P: NTTPrime32> SliceNTTTwidles<'t, P> {
-    // The tables of a transform of buf.len() points, which fill all of buf.
     pub fn build(buf: &'t mut [u64]) -> Self {
         let n = buf.len();
-        // SAFETY: a u64's bytes are two u32s', and its alignment is at least theirs.
-        let tw = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u32, 2 * n) };
+        let tw = as_points(buf);
         let (stages, core) = stages(n);
         let mut outer = [(0, 0, 0); MAX_STAGES32];
         let mut at = 0;
@@ -255,6 +238,85 @@ impl<'t, P: NTTPrime32> SliceNTTTwidles<'t, P> {
         let (w, wp) = tw[at..].split_at_mut(core);
         fill_core32::<P>(0, w, wp);
         Self { tw, outer, core: (at, core), _phantom: PhantomData }
+    }
+}
+
+impl<'t, P: NTTPrime32> SliceNTTTwidles<'t, P> {
+    pub(crate) fn untyped(&self) -> LentTables32<'t> {
+        LentTables32 { tw: self.tw, outer: self.outer, core: self.core }
+    }
+
+    pub(crate) fn typed(lent: LentTables32<'t>) -> Self {
+        SliceNTTTwidles { tw: lent.tw, outer: lent.outer, core: lent.core, _phantom: PhantomData }
+    }
+}
+
+// A prime's lent tables without its type.
+#[derive(Clone, Copy)]
+pub(crate) struct LentTables32<'t> {
+    tw: &'t [u32],
+    outer: [(usize, usize, usize); MAX_STAGES32],
+    core: (usize, usize),
+}
+
+pub(crate) fn lend32<'t>(sizes: &NttSizes, tables: &'t mut [u64]) -> [LentTables32<'t>; NTT_MAX_PRIMES] {
+    assert!(tables.len() >= sizes.points(), "a plan's tables take {} words and were lent {}", sizes.points(), tables.len());
+    let mut lent = [LentTables32 { tw: &[], outer: [(0, 0, 0); MAX_STAGES32], core: (0, 0) }; NTT_MAX_PRIMES];
+    let mut rest = tables;
+    for (at, (&prime, &n)) in sizes.primes().iter().zip(sizes.sizes()).enumerate() {
+        let (buf, more) = rest.split_at_mut(n);
+        lent[at] = with_ntt_prime(prime, Build { buf });
+        rest = more;
+    }
+    lent
+}
+
+struct Build<'t> {
+    buf: &'t mut [u64],
+}
+
+impl<'t> NTTPrimeFn for Build<'t> {
+    type Out = LentTables32<'t>;
+    fn call<P: NTTPrime32>(self) -> LentTables32<'t> {
+        SliceNTTTwidles::<P>::build(self.buf).untyped()
+    }
+}
+
+// `body` with `tw` a pool prime's tables: lent ones, or the process's.
+macro_rules! with_tables32 {
+    ($p:ty, $lent:expr, $n:expr, |$tw:ident| $body:expr) => {
+        match $lent {
+            Some(lent) => {
+                let $tw = &$crate::twiddles::SliceNTTTwidles::<$p>::typed(lent);
+                $body
+            }
+            None => {
+                let $tw = &$crate::twiddles::dyn_ntt_table32::<$p>($n);
+                $body
+            }
+        }
+    };
+}
+pub(crate) use with_tables32;
+
+// `body` with `tw` a 60-bit prime's tables: short ones from `leaf_roots64`, or the process's.
+macro_rules! with_tables64 {
+    ($q:ty, $n:expr, $t:expr, |$tw:ident| $body:expr) => {{
+        let (n, t): (usize, &$crate::Tuning) = ($n, $t);
+        if 1 << n.trailing_zeros() >= t.leaf_roots64 {
+            let $tw = &$crate::twiddles::short_ntt_table64::<$q>(n, t.leaf64);
+            $body
+        } else {
+            let $tw = &$crate::twiddles::dyn_ntt_table64::<$q>(n);
+            $body
+        }
+    }};
+}
+pub(crate) use with_tables64;
+
+impl std::fmt::Debug for LentTables32<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LentTables32 {{ {} words }}", self.tw.len() / 2)
     }
 }
 
@@ -277,17 +339,13 @@ impl<P: NTTPrime32> Tables32<P> for SliceNTTTwidles<'_, P> {
     }
 }
 
-// A prime's tables for the process: the core as far as any transform has needed, and every outer
-// stage one has run.
 pub struct DynNTTTables32<P: NTTPrime32> {
-    // The core's w and w', each half of the vector.
     core: Option<Arc<Vec<u32>>>,
-    // By a stage's odd part and the twos in its length: its w and w', each half.
+    // By odd part and twos: w then w'.
     stages: [[Option<Arc<Vec<u32>>>; 32]; NTT_ODD_PARTS.len() - 1],
     _phantom: PhantomData<P>,
 }
 
-// A stage's place in `stages`, by its length's odd part (3, 5, 9, 15 or 27) and twos.
 fn stage_slot(len: usize) -> (usize, usize) {
     match size_parts(len) {
         Some((part, twos)) if part > 0 => (part - 1, twos),
@@ -300,7 +358,6 @@ impl<P: NTTPrime32> DynNTTTables32<P> {
         DynNTTTables32 { core: None, stages: [const { [const { None }; 32] }; NTT_ODD_PARTS.len() - 1], _phantom: PhantomData }
     }
 
-    // Handles on a transform's tables, where all of them are built.
     fn handles(&self, outer: [(usize, usize); MAX_STAGES32], core: usize) -> Option<DynNTTTwidles32<P>> {
         let table = self.core.as_ref().filter(|table| table.len() / 2 >= core)?;
         let mut found = [const { None }; MAX_STAGES32];
@@ -313,7 +370,6 @@ impl<P: NTTPrime32> DynNTTTables32<P> {
         Some(DynNTTTwidles32 { core: Arc::clone(table), outer: found, _phantom: PhantomData })
     }
 
-    // The core grown to `len` points' layers: what it has is the new table's front.
     fn ensure_core(&mut self, len: usize) {
         let have = self.core.as_ref().map_or(0, |table| table.len() / 2);
         if len <= have {
@@ -341,10 +397,11 @@ impl<P: NTTPrime32> DynNTTTables32<P> {
     }
 }
 
-// Shared tables: a handle survives the cache growing its core.
+type OuterTable32 = Option<((usize, usize), Arc<Vec<u32>>)>;
+
 pub struct DynNTTTwidles32<P: NTTPrime32> {
     core: Arc<Vec<u32>>,
-    outer: [Option<((usize, usize), Arc<Vec<u32>>)>; MAX_STAGES32],
+    outer: [OuterTable32; MAX_STAGES32],
     _phantom: PhantomData<P>,
 }
 
@@ -371,7 +428,6 @@ impl<P: NTTPrime32> Tables32<P> for DynNTTTwidles32<P> {
     }
 }
 
-// One for the process: a product's primes run on whichever threads take them.
 pub type DynNTTCache32<P> = RwLock<DynNTTTables32<P>>;
 
 macro_rules! pool_caches {
@@ -381,11 +437,11 @@ macro_rules! pool_caches {
 }
 ntt_pool!(pool_caches);
 
-// A transform's tables from the prime's cache, as handles: no lock is held while a transform runs.
-// What is missing is built under the write lock.
+// A transform's tables from the prime's cache; what is missing is built under the write lock. No lock
+// is held while a transform runs.
 pub fn dyn_ntt_table32<P: NTTPrime32>(n: usize) -> DynNTTTwidles32<P> {
     let (outer, core) = stages(n);
-    // A poisoned lock guards tables that are whole or absent, never half built.
+    // A poisoned lock guards tables that are whole or absent.
     let found = P::cache().read().unwrap_or_else(|e| e.into_inner()).handles(outer, core);
     if let Some(tw) = found {
         return tw;
@@ -400,26 +456,22 @@ pub fn dyn_ntt_table32<P: NTTPrime32>(n: usize) -> DynNTTTwidles32<P> {
     cache.handles(outer, core).unwrap()
 }
 
-// The 60-bit tier's tables. Its network takes a root a block: a block of m points is a polynomial
-// mod z^m - c, split by c's roots. Outer stages' twiddles are constants, and the core has a table
-// for each kind of block the outer stages leave.
+// The 60-bit tier's tables: a block of m points is a polynomial mod z^m - c, split by c's roots. Outer
+// stages' twiddles are constants; the core has a table per kind of block.
 
 /// A 60-bit prime's tables for a transform (`dyn_ntt_table64`). Sealed, as the pool's are.
 pub trait NTTTwidles64<Q: NTTPrime64>: Tables64<Q> {}
 
 pub trait Tables64<Q: NTTPrime64>: Send + Sync {
-    // The core's roots under outer block `block`: at `[m + i]`, the root that splits block i of the
-    // layer with m blocks, with its second word.
+    // At `[m + i]`, the root splitting block i of the layer with m blocks, with its second word.
     fn core(&self, block: usize) -> &[[u64; 2]];
-    // Where the core's table stops above its leaves, what they make their roots of.
     fn leaves(&self, _block: usize) -> Option<&LeafRoots64> {
         None
     }
 }
 
-// What a core's leaves make their roots of where its table stops above them (`ShortNTTTwidles64`):
-// the first root of each layer of the core's kind (`spine`, its root 2^d), the step of each bit of
-// a root's index (`steps`, `fill_core64`'s), and a leaf's table of the untwisted kind (`unit`).
+// What leaves make their roots from where the table stops above them: each layer's first root
+// (`spine`), each index bit's step (`steps`), and an untwisted leaf table (`unit`).
 pub struct LeafRoots64 {
     spine: Vec<[u64; 2]>,
     steps: Vec<[u64; 2]>,
@@ -427,11 +479,8 @@ pub struct LeafRoots64 {
 }
 
 impl LeafRoots64 {
-    // Block i of the layer with m blocks' roots, a block of `out.len()` points, as its own table: at
-    // [2^d + j] root (m + i) 2^d + j of its core's (for d under the block's layers and j under 2^d).
-    // That root is the layer's first, (m + i) 2^d, times the unit table's 2^d + j, and the first is
-    // the spine's at that depth times the step of each bit of i moved up d: each product brought
-    // under p, so the residues, and the second words, are the table's.
+    // Block i of the layer with m blocks as its own table: root (m + i) 2^d + j is the spine's at depth
+    // d times the steps of i's bits, times `unit[2^d + j]`, each brought under p.
     pub(crate) fn leaf<Q: NTTPrime64>(&self, m: usize, i: usize, out: &mut [[u64; 2]]) {
         let (layers, dm) = (out.len().trailing_zeros() as usize, m.trailing_zeros() as usize);
         debug_assert!(out.len().is_power_of_two() && self.unit.len() >= out.len() && self.spine.len() > dm + layers.saturating_sub(1));
@@ -445,8 +494,7 @@ impl LeafRoots64 {
     }
 }
 
-// A core table's kind: its blocks' twist w_odd^freq as w_den^num in lowest terms, which is its key
-// in the cache. Blocks of different odd parts with one twist share a table.
+// A core's kind: its twist w_odd^freq as w_den^num in lowest terms, its cache key.
 pub(crate) fn core_kind(odd: usize, freq: usize) -> (u64, u64) {
     let (mut a, mut b) = (freq, odd);
     while b != 0 {
@@ -455,9 +503,8 @@ pub(crate) fn core_kind(odd: usize, freq: usize) -> (u64, u64) {
     ((freq / a) as u64, (odd / a) as u64)
 }
 
-// The first root of each layer [2^d, 2^(d + 1)) of a core table of blocks twisted by w_den^num, d
-// under `layers`: a 2^(d + 1)-th root of the twist, root64(num, den 2^(d + 1)). The deepest is
-// worked out and each above it is the square of the one under it, the same residue.
+// Each layer's first root, a 2^(d + 1)-th root of the twist: the deepest worked out, each above it its
+// square.
 pub(crate) fn layer_roots64<Q: NTTPrime64>((num, den): (u64, u64), layers: u32) -> Vec<u64> {
     let mut roots = vec![0; layers as usize];
     let mut w = root64::<Q>(num, den << layers);
@@ -468,14 +515,12 @@ pub(crate) fn layer_roots64<Q: NTTPrime64>((num, den): (u64, u64), layers: u32) 
     roots
 }
 
-// The step of bit t of a core table's index, for t under `bits`: the primitive 2^(t + 2)-th root
-// (the first roots of an untwisted kind's layers from the second).
+// The step of index bit t: the primitive 2^(t + 2)-th root.
 pub(crate) fn core_steps64<Q: NTTPrime64>(bits: u32) -> Vec<[u64; 2]> {
     layer_roots64::<Q>((1, 2), bits).into_iter().map(shoup_of64::<Q>).collect()
 }
 
-// Root m + i of a core table from root m: times the step of each set bit of i (`steps[t]` for bit
-// t), each product brought under p, so the residue and its second word are the table's.
+// Root m + i from root m: times the step of each set bit of i, each under p.
 #[inline]
 pub(crate) fn times_steps64<Q: NTTPrime64>(mut w: u64, i: usize, steps: &[[u64; 2]]) -> u64 {
     let mut rest = i;
@@ -486,9 +531,8 @@ pub(crate) fn times_steps64<Q: NTTPrime64>(mut w: u64, i: usize, steps: &[[u64; 
     w
 }
 
-// A core table past its first `have` entries, for blocks twisted by w_den^num. Layer [m, 2m): its
-// first block's root is a 2m-th root of the twist, and block i + l has block i's root times the
-// primitive 4l-th root (the roots in bit-reversed order).
+// A core table past its first `have` entries, for blocks twisted by w_den^num, roots in bit-reversed
+// order.
 pub(crate) fn fill_core64<Q: NTTPrime64>(kind: (u64, u64), have: usize, table: &mut [[u64; 2]]) {
     let len = table.len();
     debug_assert!(len.is_power_of_two() && (have == 0 || have.is_power_of_two()));
@@ -509,7 +553,6 @@ pub(crate) fn fill_core64<Q: NTTPrime64>(kind: (u64, u64), have: usize, table: &
     }
 }
 
-// A prime's tables for the process: each kind of core as far as a transform has needed.
 pub struct DynNTTTables64<Q: NTTPrime64> {
     cores: BTreeMap<(u64, u64), Arc<Vec<[u64; 2]>>>,
     _phantom: PhantomData<Q>,
@@ -520,14 +563,12 @@ impl<Q: NTTPrime64> DynNTTTables64<Q> {
         DynNTTTables64 { cores: BTreeMap::new(), _phantom: PhantomData }
     }
 
-    // Handles on the tables of a transform of `odd` blocks of `core` points, where all are built.
     fn handles(&self, odd: usize, core: usize) -> Option<DynNTTTwidles64<Q>> {
         let table = |block| self.cores.get(&core_kind(odd, frequency(odd, block))).filter(|table| table.len() >= core).cloned();
         let cores = (0..odd).map(table).collect::<Option<Vec<_>>>()?;
         Some(DynNTTTwidles64 { cores, _phantom: PhantomData })
     }
 
-    // One kind's table grown to `core` points' layers.
     fn ensure(&mut self, kind: (u64, u64), core: usize) {
         let have = self.cores.get(&kind).map_or(0, |table| table.len());
         if core <= have {
@@ -543,7 +584,6 @@ impl<Q: NTTPrime64> DynNTTTables64<Q> {
 }
 
 pub struct DynNTTTwidles64<Q: NTTPrime64> {
-    // Each outer block's core table, by the block's place.
     cores: Vec<Arc<Vec<[u64; 2]>>>,
     _phantom: PhantomData<Q>,
 }
@@ -571,11 +611,8 @@ macro_rules! caches64 {
 }
 ntt_primes64!(caches64);
 
-// A product's 60-bit tables where its leaves make their own roots (`Tuning::leaf_roots64`): each
-// outer block's core table as far as a 64th of its leaf's points from the top, and at least 64
-// roots (the passes above the leaves read no further, the trips of `trip_layers` included), from
-// the prime's cache, and what the leaves make the rest of. About a 64th of the tables' memory and
-// of their reads.
+// 60-bit tables that stop a 64th of a leaf from the top (`Tuning::leaf_roots64`); leaves make the rest
+// of their roots.
 pub(crate) struct ShortNTTTwidles64<Q: NTTPrime64> {
     table: DynNTTTwidles64<Q>,
     kept: usize,
@@ -585,7 +622,7 @@ pub(crate) struct ShortNTTTwidles64<Q: NTTPrime64> {
 impl<Q: NTTPrime64> NTTTwidles64<Q> for ShortNTTTwidles64<Q> {}
 
 impl<Q: NTTPrime64> Tables64<Q> for ShortNTTTwidles64<Q> {
-    // The cache's table may be longer (another call's): the front of it, which the leaves go by.
+    // The cache's table may be longer: its front.
     fn core(&self, block: usize) -> &[[u64; 2]] {
         &self.table.core(block)[..self.kept]
     }
@@ -594,13 +631,10 @@ impl<Q: NTTPrime64> Tables64<Q> for ShortNTTTwidles64<Q> {
     }
 }
 
-// A transform of n points' tables with leaves of `leaf` points (`Tuning::leaf64`) making their own.
 pub(crate) fn short_ntt_table64<Q: NTTPrime64>(n: usize, leaf: usize) -> ShortNTTTwidles64<Q> {
     let k = n.max(1).trailing_zeros();
     let (core, odd) = (1usize << k, n.max(1) >> k);
-    // A pass above the leaves reads a block's roots at its depth and the layers it takes (six at
-    // most, a trip of `trip_layers`), so under core / leaf blocks it reads under 64 core / leaf;
-    // the whole core's top, which is above the leaves however long they are, under 64.
+    // A pass above the leaves reads under 64 core / leaf roots, the core's top under 64.
     let kept = (core / leaf.max(1)).saturating_mul(64).clamp(64.min(core), core);
     let table = dyn_ntt_table64::<Q>(odd * kept);
     let unit = dyn_ntt_table64::<Q>(leaf.min(core)).cores[0].clone();

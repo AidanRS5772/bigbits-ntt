@@ -2,6 +2,8 @@
 
 Status: design agreed 2026-11-19/20. Built in this crate on branch `new_ntt` (2026-11-23) for NEON, AVX2, AVX-512 and WebAssembly, replacing the 63-bit code in place; section 13 says what was built, what it measured and what is left. The text of sections 1 to 12 is the design as agreed: its operation counts are derived by hand, and its code is the sketch the implementation started from.
 
+> **The public API changed on 2026-11-29.** The crate's public names are now two levels of plans (`Product`, then `Convolution` and `SpectrumPlan`: the README and CLAUDE.md's "The public API"; a third, one prime's transform, was built and removed the same day and is kept at `.prof-opt/2026-11-29-level3/`; `docs/api-later.md` lists what the change left for later). The names this document uses for what the crate exported before (`ntt_product`, `ntt32`, `ntt64`, `ntt_convolution32`, `ntt_sizes32`, `ntt_natural_order`, `NttSpectrum` and the rest) are now the crate's own, reached by its tools through the hidden `dev` module. What they say about the code under the plans is unchanged.
+
 Companion documents: `ntt-60bit.md` covers the tier above this one, and `ntt-gpu.md` covers running either tier on a GPU.
 
 ## 1. Role of this tier
@@ -281,7 +283,7 @@ Built in this crate on branch `new_ntt`, in place of the 63-bit code: the same s
 - **The table cache is one for the process**, behind a reader-writer lock, not one a thread: a product's primes run on whichever threads take them.
 - **Sizes and primes are chosen by measured cost, not by length** (13.3).
 - **AVX-512 corrects with an unsigned minimum**, as every other form does, not with mask registers (7.4): `vpminud` is in AVX-512F. Its shuffles for the layers narrower than a vector are one two-source permute each.
-- **A process-wide cap on the lanes** (`set_ntt_lanes_cap`) lets a narrower form be timed or tested on a machine with a wider one.
+- **A process-wide cap on the lanes** (`set_ntt_lanes_cap`) lets a narrower form be timed or tested on a machine with a wider one. *(Since 2026-11-30 the lanes are the build's, chosen at compile time where the target fixes them, and the cap is a test build's alone, `cap_lanes`: CLAUDE.md's "Lanes".)*
 
 ### 13.2 Measured (open item 1)
 

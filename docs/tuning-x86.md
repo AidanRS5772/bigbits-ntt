@@ -33,8 +33,13 @@ NTT_FUZZ=300 cargo test test_any_tuning                # and with the assertions
 
 `test_vector_lanes_agree_with_one` and `test_kernels_agree_with_one_lane` print what was
 **not** checked: on a CPU with AVX-512 nothing should be. If a test fails here that passes on
-the M1 and under Rosetta, it is a vector kernel: `NTT_LANES_CAP=1` runs a lane at a time and
-`Tuning::with_lanes64(1)` a word at a time, which says which tier and which width.
+the M1 and under Rosetta, it is a vector kernel: `NTT_LANES_CAP=1` runs both tiers a lane (a
+word) at a time and `NTT_LANES_CAP=8` AVX2 on an AVX-512 build, which says which width.
+
+**The lanes are the build's** (2026-11-30). A build with `RUSTFLAGS="-C target-cpu=native"` (or
+`-C target-feature=+avx2`, `+avx512f,+avx512dq`) runs that form with no check at run time; a build
+without them asks the CPU at each kernel call and takes the widest it has. Run the suite both
+ways: they are two ways into the kernels.
 
 ## 2. The cost table
 
@@ -111,9 +116,11 @@ once 35% out, so give it twice the memory it asks for or settle the last step wi
 
 Two fields to look at by hand in its output:
 
-- **`lanes64`**: AVX2's four lanes take ten 32-bit multiplies for a product that a word does
-  in three 64-bit ones, so a word at a time may win. The sweep times every form the CPU has
-  (8, 4, 1); whatever it keeps becomes the preset.
+- **The 60-bit tier's lanes** (no longer a field: the form is the build's). AVX2's four lanes
+  take ten 32-bit multiplies for a product that a word does in three 64-bit ones, so a word at
+  a time may win. Time `convolution64` at 2^12, 2^16 and 2^20 points with and without
+  `NTT_LANES_CAP=1` in the test binary (`scripts/ab.py x86 x86 convolution64 ... --b-env
+  NTT_LANES_CAP=1`); where a word wins, `Vector64` (`field.rs`) is to take `u64` on that build.
 - **`prefetch_from`, `tile_ask_from`**: they will read "kept" whatever their value, because
   only AArch64 asks ahead (`Lanes::prefetch` and `ahead` are empty elsewhere). To find out
   whether asking pays here, those two need an x86 form first (`_mm_prefetch`); that is a
@@ -130,7 +137,7 @@ scripts/ab.py x86 x86 ntt_product_gated 1048576,4194304 --threads <threads> \
 
 ```bash
 M=18446744073709551615
-ALL=conv,product,square,transform,back,order
+ALL=conv,product,square,transform,back,order,spectrum
 cargo run --release --example tune -- --threads 2,4,<threads> --work $ALL --compare "pool_from=$M,pool_from64=$M" ""
 cargo run --release --example tune -- --threads 2,4,<threads> --work $ALL --compare "pool_from=$M,pool_from64=$M" "" --pause 200
 cargo run --release --example tune -- --threads 2,4,<threads> --work $ALL --compare "pool_from=$M,pool_from64=$M" "" --pause 200 --inside
@@ -155,6 +162,6 @@ block with `tune.txt` and the cost runs beside the other raw output.
 ## 5. What stays the M1's
 
 `QUOTIENT_STEP` is false off AArch64 and is not a measurement: the vector forms bring a word
-under 2p by conditional subtracts. The 30-bit tier's vector width is the machine's widest
-(`set_ntt_lanes_cap` times a narrower one, for the benchmark); if AVX2 beats AVX-512 on this
-CPU for that tier, that is worth a field of its own and is not one yet.
+under 2p by conditional subtracts. The 30-bit tier's vector width is the build's (`NTT_LANES_CAP`
+times a narrower one in the test binary); if AVX2 beats AVX-512 on this CPU for that tier, the
+answer is a build with `+avx2` alone.

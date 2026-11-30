@@ -18,8 +18,7 @@
 //! pool is the one for AArch64's costs, which x86-64 takes too until its own are measured.
 //! With the argument `crate` it prints the crate's own pool by these measures and stops.
 // The crate's size rule, from its module for its own tools: not part of its API.
-use bigbits_ntt::dev::{exp_cnt, mod_mul32, mod_pow32, odd_part_fits, NTT_MAX_LEN, NTT_ODD_PARTS};
-use bigbits_ntt::{ntt_cost, ntt_sizes32, NTT_POOL};
+use bigbits_ntt::dev::{exp_cnt, mod_mul32, mod_pow32, ntt_cost, ntt_sizes32, odd_part_fits, NTT_MAX_LEN, NTT_ODD_PARTS, NTT_POOL};
 use std::collections::{BTreeMap, BTreeSet};
 
 // The most a transform may cost over the cheapest size there is for its target: five quarters.
@@ -100,7 +99,7 @@ fn targets() -> Vec<(usize, usize, u64)> {
         .into_iter()
         .map(|t| {
             let end = sizes.iter().copied().find(|&n| n >= t).unwrap().min(NTT_MAX_LEN);
-            (t, (end + 1) / 2, ntt_cost(cheapest(&sizes, t).unwrap()))
+            (t, end.div_ceil(2), ntt_cost(cheapest(&sizes, t).unwrap()))
         })
         .collect()
 }

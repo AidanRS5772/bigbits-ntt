@@ -1,7 +1,5 @@
-// The 60-bit tier's words as pairs of 32-bit words, low first, for a device without 64-bit
-// integers or a tuning that does not ask for them (`Tuning::device_native64`): the same functions
-// as `gpu64_native.wgsl`, on the same values, with every product of 16-bit halves. A pair has the
-// bytes of a `u64`, so buffers are the same in either form.
+// The 60-bit word as pairs of u32, low first, for devices without 64-bit integers: the same functions
+// and values as `gpu64_native.wgsl`.
 
 alias W = vec2<u32>;
 
@@ -30,7 +28,6 @@ fn less(a: W, b: W) -> bool {
     return a.y < b.y || (a.y == b.y && a.x < b.x);
 }
 
-// x under 2 kp brought under kp: the lesser of x and x - kp, which wraps past x where x < kp.
 fn under(x: W, kp: W) -> W {
     let d = sub(x, kp);
     return select(x, d, less(d, x));
@@ -48,7 +45,7 @@ fn mul_hi(a: W, b: W) -> W {
     let hh = mul32(a.y, b.y);
     let s = ll.y + lh.x;
     let t = s + hl.x;
-    // The middle column's carries, 0 to 2, go to the high word's low half with lh's and hl's.
+    // The middle column's carries go to the high word's low half.
     let carry = u32(s < ll.y) + u32(t < s);
     return add(add(add(hh, vec2<u32>(lh.y, 0u)), vec2<u32>(hl.y, 0u)), vec2<u32>(carry, 0u));
 }

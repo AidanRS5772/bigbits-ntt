@@ -2,6 +2,8 @@
 
 Status: the 30-bit tier's path through wgpu (sections 2 and 3, build-order steps 1 to 5 of section 8) was built on 2026-11-26 and runs on the M1 through Metal: 3.9 is what was built and measured, 3.10 the profiling pass of 2026-11-27 that made it 2.3 to 3.2 times as fast (kernels with no loop, the core in tiles of workgroup memory, 64-bit products, the limbs mapped where they are written), and 3.11 its second round, 1.1 to 1.6 times again (fused, loading and paired passes, the outer stages in one trip): 2.6 to 4.1 times 3.9's build in all. The 60-bit tier's path through wgpu (section 4, build-order steps 6 to 9) was built on 2026-11-27, at 3.11's level from its first version, and runs on the M1 through Metal: held to the CPU's words with `==`, in the device's 64-bit integers or pairs of 32-bit words, whole or as rows across buffers or out of core. Section 4 is that tier as built; the sketch of 2026-11-19/20 it replaces is summed up at 4.9. The rest (CUDA, section 5) is a plan, and nothing of it has run on a GPU. The 30-bit part (section 3) was added 2026-11-23, after the SIMD tier was built and measured. The WGSL is a sketch that no shader compiler has seen. Its arithmetic (`mul32`, `mulhi`, `mul_shoup`, the butterflies, `mulhi_p`, both Montgomery products, `add64`, `sub64`, `mul64`, `redc`) was checked on 2026-11-23 in a script that emulates u32 wraparound, against the crate's formulas written out in exact integers, at boundary and random values. wgpu's features and limits are as its documentation gives them for version 30. The CUDA part (section 5) was added 2026-11-25. Nothing of it has run on an NVIDIA device; what was checked without one is at its head. Sections 3, 6 and 8, where they speak of the 60-bit tier's CPU form as still to be written, predate that tier being built on the CPU (2026-11-24); sections 3, 5 and 7 call the sketch's Montgomery product "4.2's", which 4.9 keeps. Section 5 is written against the tier as built.
 
+> **The public API changed on 2026-11-29.** The crate's public names are now two levels of plans (`Product`, then `Convolution` and `SpectrumPlan`: the README and CLAUDE.md's "The public API"; a third, one prime's transform, was built and removed the same day and is kept at `.prof-opt/2026-11-29-level3/`; `docs/api-later.md` lists what the change left for later). The names this document uses for what the crate exported before (`ntt_product`, `ntt32`, `ntt64`, `ntt_convolution32`, `ntt_sizes32`, `ntt_natural_order`, `NttSpectrum` and the rest) are now the crate's own, reached by its tools through the hidden `dev` module. What they say about the code under the plans is unchanged.
+
 Companion documents: `ntt-30bit-simd.md` (tier 1, built) and `ntt-60bit.md` (tier 2, built on the CPU 2026-11-24) are the transforms themselves. This one is how each runs on a GPU.
 
 ## 1. Role
@@ -525,7 +527,7 @@ This section replaces the sketch of 2026-11-19/20, which was written before the 
 - a non-whole core's lone top layer (`Pass2`);
 - each pair of layers (`Pass4`), with its fold from `grows`.
 
-`trip`, `trip9`, `leaf64`, `tile64` and `lanes64` only regroup these, so the list leaves them out. `run_steps64` runs the list a level at a time on the CPU's own butterflies. A test holds that to `transform64` with `==` at every size to 2,000 points and larger ones, which checks the list with no device.
+`trip`, `trip9`, `leaf64`, `tile64` and the lanes only regroup these, so the list leaves them out. `run_steps64` runs the list a level at a time on the CPU's own butterflies. A test holds that to `transform64` with `==` at every size to 2,000 points and larger ones, which checks the list with no device.
 
 The device runs those steps, the CPU's butterflies with the CPU's flags, grouped into kernels. Every kernel is generated in `gpu.rs` and written out with no loop:
 
@@ -691,8 +693,67 @@ of its index, each product brought under p, as `fill_core64` makes it, and its s
 from floor(2^123 / p) as `shoup_of64`'s does; a batch's load is the whole transform's slot for slot.
 `test_device64_tables_are_the_cpus` reads every kind of table back against the CPU's.
 
-**Left:** a carrying CRT, which would bring 3S of limbs down as S and is an API change (the caller
-carries today); a discrete card, where these bytes would be time.
+**Left:** a carrying CRT on the device, which would bring 3S of limbs down as S (`Product` carries
+on the host, from the three limbs a coefficient the device leaves: 4.13); a discrete card, where
+these bytes would be time.
+
+### 4.13 Spectra on the device, and the carry (2026-11-30)
+
+**The carry.** `Product` hands the device its own limbs (`Out::Carried`) and the plan's scratch,
+and the device leaves the product carried, in every way it holds one:
+
+- whole (the 30-bit tier, and the 60-bit tier's `Kept` and `OneTable`): carried straight from the
+  mapped limbs into the product's (`land`);
+- as rows on the device: mid and hi in the scratch, which that way leaves unused;
+- out of core: each batch of `Rows64::finish` writes the limbs of the coefficients whose residues
+  it was gathered from, so mid and hi go over the first two primes' residues in their places
+  (`Landing::Over`), and then the host carries.
+
+So a `Product` asks the same scratch with or without a device, where it once asked 2·len words
+more. On the M1 a `Product` on the device took 0.92 to 0.95 of its time at 2^20 and 2^21 limbs
+an operand on both tiers (`device_carried`, `device_carried64`).
+
+**Spectra.** `SpectrumPlan::gpu32` and `gpu64` keep a spectrum on the device, a buffer a prime, in
+a `DeviceStorage` the caller makes of the plan and holds (the user's choice over host storage
+uploaded each call, or an arena the plan owns). Every call runs there:
+
+- a forward transform: `Job::forward` (30-bit) or `Job::forward64`, the limbs loading in the first
+  pass as a convolution's do;
+- a term (`term_kernel`, `term_kernel64`): the pointwise product, then the scale, or the shift's
+  twist (a run's table entry and the run's constant, both made on the host by `Twist32`/`Twist64`
+  with `Lazy`'s second words and sent each term), then added or taken from the sum. `add_range`,
+  `twisted_range` and `add64_on`, `twisted64_on` step for step;
+- a pointwise product: the products' `pointwise` and `square`;
+- the way back: on the 60-bit tier a `Reduce` pass first where a forward transform left the words
+  (under 16p), each prime's backward network, the CRT on the band (the 30-bit kernel's `Crt.at`,
+  the 60-bit kernel's `at`), signed by a key flag (a bias a digit, 2^bits off the limbs).
+
+The words are the CPU's: on the 60-bit tier on every host, on the 30-bit tier where the CPU's
+policy is Shoup's (`test_device_spectra_match_the_cpu`).
+
+**Only the way back is waited for.** Every other call is a submission the host leaves running, so
+a call cannot return the device's fault; a spectrum carries its first, and `invert` returns it.
+Nothing else may wait on the queue either. A mapped upload waits for its buffer's last user, and
+the products' wait for every submission: a batch of 2^16 points took 4.45 ms that way, a round
+trip of about 240 µs for each forward and each shifted term. A forward's limbs now go into two
+buffers of their own in turn, each waiting only for the submission that last read it, and a
+term's twist (a few kilobytes) through the queue's own write: 1.81 ms.
+
+A batch as BigBits runs one (three operands forward, six shifted signed terms, one way back), in
+ms, against the CPU's spectra on one thread and on the 8-thread preset:
+
+| Points | Device, 30-bit | One thread | Eight | Device, 60-bit | One thread | Eight |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16,384 | 1.44 | 0.92 | | 1.34 | 1.57 | |
+| 65,536 | 1.81 | 4.04 | 1.70 | 2.00 | 6.65 | 2.68 |
+| 262,144 | 6.49 | 18.9 | | 6.75 | 28.6 | |
+| 2^20 | 23.8 | 78.6 | 31.8 | 25.7 | 123 | 35.2 |
+| 2^22 | 119 | 380 | 169 | 118 | 524 | 155 |
+
+A forward transform alone at 2^22 points is 18.9 ms against 30.6 on eight threads (30-bit) and
+23.2 (60-bit); a shifted term 7.2 to 7.7 ms against 7.6 to 8.1, level: a pass over memory is
+bound by the same bandwidth on either. Not built: a spectrum past the device's memory (rows, as
+products have) and lent tables on the device.
 
 ### 4.8 What it took from the 30-bit tier
 
@@ -983,7 +1044,7 @@ The choice of the 60-bit primes over Goldilocks is in `ntt-60bit.md` section 8.
 Both kernels:
 
 1. Measure the CPU/GPU crossover and feed it to the tuner. For the 30-bit tier the CPU side is the SIMD kernels on every core, and the question is whether the crossover is inside the tier at all. **On the M1, for the kernel as built (3.9): inside the tier against one thread (from about 1.5 million limbs an operand), and nowhere against eight.** After 3.10: from 32,768 limbs against one thread, and about level against eight. After 3.11: from 24,576 limbs against one thread, and from 393,216 against eight. The tuner reads it (`--only device`) and prints it, and no preset takes it.
-2. Decide where the device's product ends. Three limbs a coefficient is this crate's contract, and 24 bytes a coefficient to download. The carried product is 8 bytes a coefficient, but carrying is BigBits' side: a parallel prefix scan on the device, or a linear pass on the host after download.
+2. Decide where the device's product ends. Three limbs a coefficient is this crate's contract, and 24 bytes a coefficient to download. The carried product is 8 bytes a coefficient. Since 2026-11-29 carrying is the crate's (`Product` leaves a product's own limbs), since 2026-11-30 on the host straight from the device's limbs in every way it holds a product (4.13); a parallel prefix scan on the device would bring a third of the bytes down.
 3. Confirm `SHADER_INT64` on each adapter it is meant for, and measure what the native product gains over `mul32`. **On the M1 (Metal): it is there, and from the tiles of 3.10 it is 11 to 13% of a product** (nothing before them, where the passes waited on memory). It is a field (`device_int64`), so another adapter's tuner run decides it there.
 
 The 30-bit kernel:
