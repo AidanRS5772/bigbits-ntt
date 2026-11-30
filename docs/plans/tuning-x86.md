@@ -58,7 +58,7 @@ cargo run --release --example pool_search -- crate   # the pool's two figures un
 Paste the rows as `NTT_COSTS` in the `x86_64` block of `src/preset.rs`, with
 `POOL_COST_BOUND` and `POOL_SIX_PRIME_LENGTHS` from what the search prints (the tests hold
 the crate to them). The pool of primes itself was chosen for the M1's table, under which its
-worst transform is 1.26 of the least (`docs/design.md` 2.2); if this table puts it well past
+worst transform is 1.26 of the least (`docs/design/cpu.md` 2.2); if this table puts it well past
 that, say so rather than changing the pool.
 
 ## 3. The tuning

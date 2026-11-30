@@ -1,9 +1,10 @@
 # How bigbits-ntt works
 
 This is the design of the crate as it is: what each tier computes, how, and why it was built
-that way rather than another. The README is how to call it, `docs/gpu.md` is the GPU path, and
-`CLAUDE.md` is the guide to working on the code. Figures are from an Apple M1 (NEON, the 60-bit
-tier a word at a time) unless they say otherwise; nothing on x86-64 has been timed.
+that way rather than another. The README is how to call it, `gpu.md` is the GPU path,
+`history.md` is what was decided and what was tried and dropped, and `CLAUDE.md` (with
+`docs/guides/`) is the guide to working on the code. Figures are from an Apple M1 (NEON, the
+60-bit tier a word at a time) unless they say otherwise; nothing on x86-64 has been timed.
 
 ## 1. A product, end to end
 
@@ -89,7 +90,7 @@ size at some lengths, the crate's pool's worst transform is 1.26 of the least (i
 63/50). Run again (2026-11-30) the search still finds no pool of seven, and ranks another pool
 of eight first: mean work 1.0172 against the crate's 1.0176, taking 637009921 (3^5) and
 998244353. The crate's pool is unchanged. The cost table is the target's: x86-64 uses the M1's
-until its own is measured (`docs/tuning-x86.md`), and WebAssembly has its own, under which the
+until its own is measured (`docs/plans/tuning-x86.md`), and WebAssembly has its own, under which the
 pool's worst transform is 1.28 of the least and no 27 size is chosen.
 
 **Reach.** Five primes hold balanced products to 2,359,296 limbs an operand, six from there. A
@@ -341,7 +342,7 @@ against padding to the sizes above it (`profile_sizes64`):
 - **15**: the one close call. On one thread it is 1.5 to 2.5% slower than 2^(k+4) where this
   tier runs; on four and eight threads it is 1 to 6% faster at an even k and level to 3% slower
   at an odd one, with 6% less memory either way.
-- **11** lost to the size above it everywhere and was removed (section 6).
+- **11** lost to the size above it everywhere and was removed (`history.md`).
 
 ### 3.7 Lanes and kernels
 
@@ -447,39 +448,3 @@ On the M1, whose four slow cores hold up what waits on them, a pool of eight thr
 than a pool of four from the floor to about half a million points, and a call from outside the
 pool pays 5 to 37 microseconds to be handed over. Both are the caller's choice; the README says
 how.
-
-## 6. Tried and dropped
-
-Each of these was built or worked out and measured, and lost:
-
-- **31-bit primes, fully reduced.** One more octave of reach, but a 16-instruction butterfly for
-  13, a second prime set, and thin supply.
-- **Goldilocks (2^64 − 2^32 + 1)** for the upper tier: the cheapest reduction, but 16-bit
-  coefficients (four times the memory for one prime's two operands) and a ceiling near 4 GB
-  operands. **Primes over 2^60**: radix 5 needs corrections inside.
-- **Montgomery's product for the 60-bit tier's roots.** Shoup's is three multiplies for four.
-- **Radix 11** on the 60-bit tier: twenty products for eleven points (Winograd's count), 1.60 ns
-  a point forward against radix 7's 0.81 for 2.8 layers, and products at 11·2^k 5 to 12% slower
-  than padding on one thread and every width.
-- **The load fused with the top pass on the 60-bit tier**, the 30-bit tier's gain: 3 to 7% slower
-  on one thread, where the tier is not waiting on memory.
-- **Trips of eight or ten layers** (4 to 6% slower than four; ten overflowed a pool thread's
-  stack), and **a convolution fused below the cache** (within 2% either way).
-- **Small-size tables and fast paths**: each prime's core twiddles to 2^10 points as a constant,
-  and a table of every length's cheapest five primes. 130 KB for gains under 4,096 limbs, which
-  this crate is not for.
-- **Prefetching the core's passes** (7% slower at 2^20 points), **asking for a tile ahead** (a
-  third slower on one thread), **sharing a mixed size's reordering cycles across the pool** (2 to
-  12%, not worth its table).
-
-## 7. Not done
-
-- Nothing on x86-64 has been timed: AVX2 runs under Rosetta for correctness only, AVX-512 has
-  never run, and x86-64 uses the M1's cost table and presets. `docs/tuning-x86.md` is the run that
-  would give it its own.
-- WebAssembly is timed only under V8 on the M1.
-- A twisted radix-7 stage, which odd parts 35 and 105 would need; trips of a radix-5 stage and its
-  thirds (45, 135) or of a radix-7 stage and a top pass.
-- The single-prime level of the API (one prime's transform and convolution), on primes a caller
-  chooses, and convolutions of small signed coefficients on fewer primes. A single-prime level
-  was built and removed (2026-11-29): on primes a caller cannot choose it had little use.

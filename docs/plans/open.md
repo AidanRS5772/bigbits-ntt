@@ -1,0 +1,38 @@
+# Open work
+
+The gaps with no plan of their own. The larger pieces have theirs: `bigbits.md`,
+`tuning-x86.md`, `cubecl.md` and `cuda.md`. The root README's "Not done" is the caller's short
+form of this list. The API and the feature set are final for now (2026-11-30), so anything here
+that a caller would see waits on that.
+
+## Targets
+
+- **Nothing on x86-64 has been timed**: AVX2 runs under Rosetta for correctness only, AVX-512 has
+  never run, and x86-64 uses the M1's cost table and presets. `tuning-x86.md` is the run that
+  would give it its own.
+- **WebAssembly is timed only under V8 on the M1.**
+
+## The CPU tiers
+
+- **A twisted radix-7 stage**, which odd parts 35 and 105 would need.
+- **More trips**: a radix-5 stage and its thirds (45, 135), or a radix-7 stage and a top pass.
+- **A single-prime level of the API** (one prime's transform and convolution) on primes a caller
+  chooses, and convolutions of small signed coefficients on fewer primes. A single-prime level on
+  the crate's own primes was built and removed on 2026-11-29 (`design/history.md`).
+
+## The GPU
+
+- **A discrete card.** Every figure is from shared memory, where transfers cost little; on a card
+  with its own memory the bytes crossing the bus would be time, and rows and out of core have been
+  tested but not timed against a bus.
+- **A spectrum past the device's memory** (held as rows, as a product is). Today
+  `device_storage` is a `Device` error there.
+- **Lent tables on the device** (`cpu32_in` has no GPU form).
+- **A carrying CRT on the device**, which would bring a third of the bytes down.
+- **Twiddles made on the way.** The first backward pass and the first forward pass after a trip
+  read their twiddles at about twice the cost of the other passes. Making them on the way, or the
+  60-bit tier's roots as one-word Montgomery values, would halve that traffic and the device's
+  largest holding (48n bytes of tables for three primes), at the cost of the CPU's exact words.
+- **A cost table for the device.** The 30-bit tier chooses its sizes by the host's.
+- **`device_wide` settled again**: it was settled before the 60-bit tier's last pass
+  (`design/gpu.md` 7).

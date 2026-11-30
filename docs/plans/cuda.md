@@ -4,8 +4,8 @@
 the crate as it then stood and corrected since only where it named what has changed. Nothing of
 it has run on an NVIDIA device: no machine the crate is developed on has one (no Mac has had
 CUDA since toolkit 10.2), so it is written to be run on a rented server (section 8). The wgpu
-path it would sit beside is `docs/gpu.md`. Moving the GPU kernels to CubeCL
-(`docs/cubecl-plan.md`) would reach CUDA from the same Rust source and replace this plan.
+path it would sit beside is `docs/design/gpu.md`. Moving the GPU kernels to CubeCL
+(`docs/plans/cubecl.md`) would reach CUDA from the same Rust source and replace this plan.
 
 What could be checked without a device was, on the M1:
 
@@ -18,7 +18,7 @@ What could be checked without a device was, on the M1:
 wgpu reaches an NVIDIA card through Vulkan, so CUDA is not what makes one usable. What it adds:
 
 - **The device's own integers.** u32 and u64 with the high half of a product (`__umulhi`, `__umul64hi`), and no feature to ask an adapter for. The 30-bit tier's products are then three native multiplies each, where wgpu's emulated form takes six to nine, and the 60-bit tier can run the CPU's arithmetic on the CPU's tables (section 2).
-- **No limit on a buffer.** An allocation is as large as the card's free memory, and a kernel's arguments are plain pointers, as many as it needs. wgpu's limits on a buffer and a binding do not apply, nor its eight storage buffers a shader, nor the rows across buffers that the wgpu form of the 60-bit tier has (`docs/gpu.md` section 4).
+- **No limit on a buffer.** An allocation is as large as the card's free memory, and a kernel's arguments are plain pointers, as many as it needs. wgpu's limits on a buffer and a binding do not apply, nor its eight storage buffers a shader, nor the rows across buffers that the wgpu form of the 60-bit tier has (`docs/design/gpu.md` section 4).
 - **The transfers in the host's hands.** Page-locked buffers, and copies queued on a stream beside the launches. On a discrete card the transfers are of the same order as the compute (section 4).
 - **It is where the large cards are.** A rented server is an NVIDIA card on NVIDIA's driver, often headless in a container, where Vulkan may not be set up.
 
@@ -102,7 +102,7 @@ DEV u64 point64(u64 a, u64 b, u64 p, u64 pinv) {
 Beside these the header has the unit layer's two butterflies (a `fold` for the multiply, as every CPU form has), `load_residue`, and `pass4_fwd`, which is `Pass4Fwd::each` of `transform.rs` with a word for a vector.
 
 - **The 30-bit tier's arithmetic is the wgpu kernels'** with the high half native: three multiplies a twiddle product and three a pointwise product.
-- **The 60-bit tier's is the CPU's** (`docs/design.md` 3.2), not Montgomery's on one-word roots. A root is a plain residue with its second word, so the device reads the host's tables as they are, on every host (that tier has no policy to differ by), and every butterfly of `transform.rs` ports a step at a time.
+- **The 60-bit tier's is the CPU's** (`docs/design/cpu.md` 3.2), not Montgomery's on one-word roots. A root is a plain residue with its second word, so the device reads the host's tables as they are, on every host (that tier has no policy to differ by), and every butterfly of `transform.rs` ports a step at a time.
 - **Whether that is the cheapest on a card is not known.** `mul_shoup64` is three multiply instructions in the PTX clang emits (two low halves and a `mul.hi.u64`). What the machine does with a 64-bit one is the card's: on Maxwell and Pascal cards the multiplier took 16-bit operands (a thread on NVIDIA's developer forum, 2017), and nothing read for this section says what later ones have. If a 64-bit product is made of 32 by 32 ones, the count turns over:
 
 | | Multiply instructions in that PTX | As 32 by 32 products |
@@ -155,7 +155,7 @@ extern "C" __global__ void core_fwd32_4(u32 *x, const u32 *w, const u32 *wp, u32
 - Of the forms that hold a group in registers, radix 16 was the fastest: 2.41 times radix 2. Radix 32 read less and ran slower, with fewer threads resident for its registers.
 - A form that holds a thread block's points in shared memory, with a barrier between layers, read the buffer from global memory twice for a whole transform, and with twiddles made on the way was 3.8 to 4.7 times radix 2.
 
-**So the second form of a pass is the crate's own tile.** `tiles64` is there because a pooled pass on the CPU waits on memory and not on arithmetic (`docs/design.md` 3.9), which is what the paper found of a card. A thread block takes a tile into its shared memory (48 KB a block without asking for more; 4,096 of the pool's points are 16 KB, 2,048 60-bit ones the same), runs every layer that fits with a barrier between them, and writes it back once. For the layers whose blocks fit a tile, that is a leaf: a run of the buffer. For the wide ones a tile is the same run of every leg, as in `tiles64`. A transform of 2^23 points is then two or three trips over its buffer for six. It is built after the register form and held to it with `==`, as a vector form is to one lane: regrouping the layers changes no value.
+**So the second form of a pass is the crate's own tile.** `tiles64` is there because a pooled pass on the CPU waits on memory and not on arithmetic (`docs/design/cpu.md` 3.9), which is what the paper found of a card. A thread block takes a tile into its shared memory (48 KB a block without asking for more; 4,096 of the pool's points are 16 KB, 2,048 60-bit ones the same), runs every layer that fits with a barrier between them, and writes it back once. For the layers whose blocks fit a tile, that is a leaf: a run of the buffer. For the wide ones a tile is the same run of every leg, as in `tiles64`. A transform of 2^23 points is then two or three trips over its buffer for six. It is built after the register form and held to it with `==`, as a vector form is to one lane: regrouping the layers changes no value.
 
 **The 60-bit tier's passes are `transform.rs`'s**: a root a block, not a butterfly.
 
@@ -181,7 +181,7 @@ The 30-bit tier needs 28 S for five primes and 32 S for six, operands of S bytes
 
 - The sketch's figures of 2026-11-19 (12 * S and 4 * S, all primes resident and one at a time) counted the residue arrays alone, and were written when a root was one word.
 - The largest operand is then about 0.5 GB with every prime resident and 1.1 GB a prime at a time on a 16 GB card, 0.75 and 1.7 GB on 24 GB, 2.5 and 5.7 GB on 80 GB.
-- Where the tier begins (operands of 32 to 64 MB) everything is resident on any card. So transforms across several buffers are wgpu's alone, and CUDA goes from a prime at a time to the six-step (the wgpu path's rows out of core, `docs/gpu.md` section 4).
+- Where the tier begins (operands of 32 to 64 MB) everything is resident on any card. So transforms across several buffers are wgpu's alone, and CUDA goes from a prime at a time to the six-step (the wgpu path's rows out of core, `docs/design/gpu.md` section 4).
 - Tables of one word (section 2's Montgomery roots) make those 26 * S and 12 * S. Leaves that make their own roots (the CPU's `leaf_roots64`) take the tables out of the count nearly whole: 20 * S and 10 * S. On the CPU it was a memory measure and not a speed one; here memory is what bounds the operand.
 
 **The bus.** At the top of the 30-bit tier a product uploads 64 MiB of limbs and downloads 192 MiB, three limbs a coefficient.
@@ -229,7 +229,7 @@ Three steps, the first two on the M1, so that a rented hour is spent on what onl
 Correctness wants any NVIDIA card with a current driver and the toolkit, so the cheapest. The timings want the card and the bus a product would run on, with the host's CPU written down: it is the other side of the crossover.
 
 0. **What the machine is**: `nvidia-smi` for the card, its memory and the driver, `nvidia-smi -q` for the bus's generation and width, the toolkit's version, and `lscpu` with the AVX-512 flags.
-1. **The CPU's suite first, natively** (`docs/tuning-x86.md`, step 1). The device is held to the host's kernels, and on such a machine those are AVX2 or AVX-512 forms that have never run natively themselves, AVX-512 never at all. A disagreement has to name its side. If the CPU has AVX-512 this is that backend's first run, whatever comes of the card.
+1. **The CPU's suite first, natively** (`docs/plans/tuning-x86.md`, step 1). The device is held to the host's kernels, and on such a machine those are AVX2 or AVX-512 forms that have never run natively themselves, AVX-512 never at all. A disagreement has to name its side. If the CPU has AVX-512 this is that backend's first run, whatever comes of the card.
 2. **`cargo test --features cuda`**, debug and release. The first thing it settles is whether NVRTC takes the source, and in particular whether `__umulhi` and `__umul64hi` are declared with no header. If they are not, the host's forms are the fallback (`__int128` needs `--device-int128` there). The tests print the card they ran on.
 3. **The machine code.** `cuobjdump -sass` on a `.cubin` of the same source (`nvcc -cubin`), and the instructions of one butterfly of each tier counted, for section 2's table. Then Montgomery's product beside Shoup's, a pass of each.
 4. **Timings**, each with the stream waited for before the clock is read, since a launch returns at once.

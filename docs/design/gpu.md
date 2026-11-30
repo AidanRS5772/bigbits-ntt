@@ -3,11 +3,12 @@
 Built with the `wgpu` feature, either tier runs on a GPU through wgpu (Vulkan, Metal, DX12):
 products, convolutions and spectra, every prime's transforms and the CRT on the device. This is
 how that path works as built (`src/gpu.rs` and its WGSL: `gpu.wgsl` for the 30-bit tier,
-`gpu64.wgsl` with `gpu64_native.wgsl` or `gpu64_pairs.wgsl` for the 60-bit one). `docs/design.md`
+`gpu64.wgsl` with `gpu64_native.wgsl` or `gpu64_pairs.wgsl` for the 60-bit one). `cpu.md`
 is what each tier computes; this document assumes it. Every figure is an Apple M1's GPU through
 Metal, which shares the host's memory; no discrete card has been timed. A CUDA backend is a plan
-and nothing more (`docs/cuda-plan.md`), and so is moving these kernels to CubeCL, which would
-reach CUDA from the same source (`docs/cubecl-plan.md`).
+and nothing more (`docs/plans/cuda.md`), and so is moving these kernels to CubeCL, which would
+reach CUDA from the same source (`docs/plans/cubecl.md`). What the path does not do yet is in
+`docs/plans/open.md`.
 
 ## 1. The ways in
 
@@ -219,17 +220,33 @@ that it was NOT checked where there is no adapter.
 On an M1 the x86-64 build under Rosetta also runs Metal, and there the 30-bit tier's device is
 held to the CPU's lazy words with `==`.
 
-## 9. Not done
+## 9. Rules the code keeps
 
-- **A discrete card.** Every figure is from shared memory, where transfers cost little; on a card
-  with its own memory the bytes crossing the bus would be time, and rows and out of core have been
-  tested but not timed against a bus.
-- **A spectrum past the device's memory** (held as rows, as a product is). Today
-  `device_storage` is a `Device` error there.
-- **Lent tables on the device** (`cpu32_in` has no GPU form).
-- **A carrying CRT on the device**, which would bring a third of the bytes down.
-- **Twiddles made on the way.** The first backward pass and the first forward pass after a trip
-  read their twiddles at about twice the cost of the other passes. Making them on the way, or the
-  60-bit tier's roots as one-word Montgomery values, would halve that traffic and the device's
-  largest holding (48n bytes of tables for three primes), at the cost of the CPU's exact words.
-- **A cost table for the device.** The 30-bit tier chooses its sizes by the host's.
+What a change to `gpu.rs` or its WGSL must not break. CLAUDE.md lists these in a line each.
+
+- **The kernels are the CPU's steps, word for word** (section 2). A kernel change on the CPU that
+  reorders or replaces a step is made here too, and the tests hold the two with `==` wherever the
+  policies agree.
+- **No loop in a kernel that indexes registers by it** (section 2): `gpu.rs` writes every such
+  kernel out for its pipeline, and a new one is written the same way.
+- **What a pipeline binds is one string**: `Key::access`, one of `ACCESS` (the CRT's are
+  `CRT_ACCESS`). A new kernel is one more string, or an existing one.
+- **A grid is sized by its own pipeline's workgroup** (`Job::push` reads `key.group()`). Sizing
+  one by the other tier's workgroup once made whole tiles wrong at random.
+- **One device for the process, behind one lock, held until the mapped buffer is read.** Let go
+  sooner and another thread writes into the buffer while it is mapped: the suite once failed one
+  run in three that way.
+- **`steps64` and the CPU's 60-bit network change together** (section 4);
+  `test_steps64_are_the_network` holds them with no device.
+- **The 60-bit tier declines only for a fault** (section 4). Out of memory is told before the
+  validation errors it causes (`scoped`), or a shortage would decline. A decline partway leaves
+  outputs written, and the CPU writes them all again.
+- **Spectra on the device wait only for the way back** (section 6). Nothing else may wait on the
+  queue: a mapped upload waits for its buffer's last user, so a forward's limbs go through two
+  buffers in turn (`upload_till`) and a term's twist through the queue's own write (`Gpu::write`).
+- **`Product` carries into its own limbs in every way it holds a product** (section 5), so its
+  scratch is the plan's alone with or without `wgpu`.
+- **The tests' hooks are thread-local** (`gpu::NO_DEVICE`, `DECLINE`, `OOM64`), and a test that
+  must reach a way of holding a product or a kind of pass asserts that it did (`gpu::core_passes`,
+  `REACHED64`, `MODE64`, `PIECE64`), so a field or a tile shape that moves fails there instead of
+  leaving the path unrun.

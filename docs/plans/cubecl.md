@@ -4,8 +4,8 @@
 [CubeCL](https://github.com/tracel-ai/cubecl) (kernels as Rust functions, compiled at run time
 for Metal, Vulkan, DX12, WebGPU, CUDA and ROCm), written 2026-11-30 from CubeCL 0.11.4's source
 and a probe run on the M1. The API and the features callers see do not change; what changes is
-`src/gpu.rs` and the four WGSL files. `docs/gpu.md` is the path as it stands, and this assumes
-it. The probe and its output are kept at `.prof-opt/2026-11-30-cubecl/` (this machine only).
+`src/gpu.rs` and the four WGSL files. `docs/design/gpu.md` is the path as it stands, and this
+assumes it. The probe and its output are kept at `.prof-opt/2026-11-30-cubecl/` (this machine only).
 
 ## 1. Why
 
@@ -16,8 +16,8 @@ things about it are bespoke:
 - **The arithmetic is written twice**, in Rust for the CPU and in WGSL for the device, held equal
   only by the tests.
 - **The kernels are built as strings**, because through wgpu's own translator (naga) Metal kept
-  every loop and spilled the registers it indexed (`docs/gpu.md` section 2). The generator, the
-  `Key` that names each pipeline, and the `ACCESS` strings that describe its bindings all exist
+  every loop and spilled the registers it indexed (`docs/design/gpu.md` section 2). The generator,
+  the `Key` that names each pipeline, and the `ACCESS` strings that describe its bindings all exist
   for that.
 
 CubeCL answers the second and half of the first:
@@ -29,7 +29,7 @@ CubeCL answers the second and half of the first:
 - **On Metal it writes MSL itself, and on Vulkan SPIR-V**, and hands either to wgpu as a
   passthrough module, so naga's loop counter never sees them. WGSL remains for DX12 and WebGPU,
   with wgpu's loop bounding off in unchecked mode.
-- **One source reaches CUDA and ROCm too**, which would retire `docs/cuda-plan.md`'s second set of
+- **One source reaches CUDA and ROCm too**, which would retire `docs/plans/cuda.md`'s second set of
   kernels in C.
 - **It builds on stable Rust** (1.95, this crate's) from crates.io, and 0.11.4 takes wgpu 30, as
   this crate does.
@@ -101,8 +101,9 @@ timing; the WGSL path is removed only at the end.
    its `64`, from 2^14 to 2^22 limbs; then `tune --only device` again for the fields. The bar is
    no size from 2^14 limbs up slower than the WGSL path beyond the pairs' noise, or a slowdown
    that is understood and accepted (section 5.1 is the likely one).
-6. **Remove** the WGSL files and the generators, and rewrite `docs/gpu.md` and CLAUDE.md's GPU
-   rules (the no-loop rule becomes "unroll at comptime"; the access strings go).
+6. **Remove** the WGSL files and the generators, and rewrite `docs/design/gpu.md` (its section 9,
+   the rules, among it) and CLAUDE.md's GPU lines (the no-loop rule becomes "unroll at
+   comptime"; the access strings go).
 7. **CUDA** is then a backend of the same kernels: CubeCL's `cuda` feature, exposed as a new
    feature of this crate (a decision about the API, so the user's), run on a rented machine with
    the device tests unchanged.

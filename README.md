@@ -208,7 +208,7 @@ The primes are the crate's own: a caller never names one, and none is exported.
     pool's reach. On an M1 they cross near 2^23 limbs on one thread and near 2^22 on eight, and
     `Tuning::wide` is where a product changes tier.
 
-`docs/design.md` is how both tiers work and why they were built that way.
+`docs/design/cpu.md` is how both tiers work and why they were built that way.
 
 ## Targets
 
@@ -221,7 +221,7 @@ x86-64 and WebAssembly.
 
 Only the M1 has been timed. AVX2 has run under Rosetta, for correctness only, and AVX-512 has not
 run at all; x86-64 takes the M1's presets and cost table until it is measured
-(`docs/tuning-x86.md` is how).
+(`docs/plans/tuning-x86.md` is how).
 
 ## Tuning
 
@@ -364,17 +364,19 @@ On an M1, through Metal:
   to 0.76 of all eight cores' from 262,144 limbs an operand.
 
 `cargo run --release --features wgpu --example tune -- --only device --threads 1,8` measures a
-machine's crossover and the device's other fields. `docs/gpu.md` is how the path works and what
-it measured.
+machine's crossover and the device's other fields. `docs/design/gpu.md` is how the path works
+and what it measured.
 
 ## Not done
 
 - Nothing has been timed on x86-64 or on a discrete GPU, and AVX-512 has never run.
 - On a GPU: a spectrum past the device's memory (it is a `Device` error from `device_storage`),
   and lent tables (`cpu32_in` has no GPU form).
-- A CUDA backend is planned and not built (`docs/cuda-plan.md`).
+- A CUDA backend is planned and not built (`docs/plans/cubecl.md`, `docs/plans/cuda.md`).
 - A single-prime level (one prime's transform or convolution, on primes a caller chooses) was
   built and removed: on the crate's own primes it had little use.
+
+`docs/plans/open.md` is the whole list.
 
 ## Using it
 
@@ -416,10 +418,11 @@ so its first build needs the network.
 
 ## Documents
 
-- `docs/design.md`: how both tiers work, why, and what each measured.
-- `docs/gpu.md`: the GPU path through wgpu.
-- `docs/tuning-x86.md`: how to measure x86-64's presets and cost table.
-- `docs/cuda-plan.md`: a CUDA backend, planned and not built.
-- `docs/cubecl-plan.md`: moving the GPU kernels to CubeCL (one Rust source for Metal, Vulkan,
-  DX12 and CUDA), planned and not built.
-- `CLAUDE.md`: the guide to working on the code.
+`docs/README.md` lists them all.
+
+- `docs/design/`: how the crate works and why (`cpu.md`, `gpu.md`), and how it got here
+  (`history.md`: the decisions, and what was tried and dropped).
+- `docs/guides/`: working on the code: testing, measuring, tuning.
+- `docs/plans/`: work not done: moving BigBits over, x86-64's presets and cost table, the GPU
+  kernels on CubeCL, a CUDA backend, and the smaller gaps (`open.md`).
+- `CLAUDE.md`: the guide to working on the code, in short.
