@@ -2,13 +2,13 @@
 name = "bigbits-ntt"
 version = "0.1.0"
 edition = "2021"
-description = "Number-theoretic transforms mod a pool of 30-bit primes, in SIMD lanes, and their CRT"
+description = "Number-theoretic transforms on 30-bit primes in SIMD lanes and on 60-bit primes, with their CRT: big-integer products, exact convolutions and spectra, on the CPU or a GPU"
 readme = "README.md"
 repository = "https://github.com/AidanRS5772/bigbits-ntt"
 publish = false
 
 [dependencies]
-# The same rayon as big_bits, so both run on one global pool.
+# The same rayon as BigBits, so both run on one global pool.
 rayon = "1.12.0"
 # The `wgpu` feature's: either tier's products, convolutions and spectra on a GPU (Vulkan, Metal,
 # DX12), and a way to block on its futures.

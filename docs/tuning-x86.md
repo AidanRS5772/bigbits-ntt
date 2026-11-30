@@ -6,7 +6,8 @@ only what it has measured for itself). Nothing here can be done under Rosetta: i
 for correctness and its timings mean nothing.
 
 Close what else is running, and plug the machine in. Each step says what it produces and
-where that goes. Keep the raw output: `.prof-opt/<date>-x86-presets/raw/`.
+where that goes. Keep the raw output of every step (`tune.txt`, the cost runs, the checks):
+`.prof-opt/<date>-x86-presets/raw/` is git-ignored and is where the M1's runs were kept.
 
 ## 0. What the machine is
 
@@ -32,14 +33,15 @@ NTT_FUZZ=300 cargo test test_any_tuning                # and with the assertions
 ```
 
 `test_vector_lanes_agree_with_one` and `test_kernels_agree_with_one_lane` print what was
-**not** checked: on a CPU with AVX-512 nothing should be. If a test fails here that passes on
-the M1 and under Rosetta, it is a vector kernel: `NTT_LANES_CAP=1` runs both tiers a lane (a
-word) at a time and `NTT_LANES_CAP=8` AVX2 on an AVX-512 build, which says which width.
+**not** checked: on a CPU with AVX-512 nothing should be. The second holds every vector form
+the machine has to a lane at a time and names the one that differs.
 
-**The lanes are the build's** (2026-11-30). A build with `RUSTFLAGS="-C target-cpu=native"` (or
+**The lanes are the build's.** A build with `RUSTFLAGS="-C target-cpu=native"` (or
 `-C target-feature=+avx2`, `+avx512f,+avx512dq`) runs that form with no check at run time; a build
 without them asks the CPU at each kernel call and takes the widest it has. Run the suite both
-ways: they are two ways into the kernels.
+ways: they are two ways into the kernels. If a test fails here that passes on the M1 and under
+Rosetta, it is a vector kernel, and a build with `-C target-feature=+avx2` alone (AVX2 even on
+an AVX-512 CPU) says which width.
 
 ## 2. The cost table
 
@@ -55,9 +57,9 @@ cargo run --release --example pool_search -- crate   # the pool's two figures un
 
 Paste the rows as `NTT_COSTS` in the `x86_64` block of `src/preset.rs`, with
 `POOL_COST_BOUND` and `POOL_SIX_PRIME_LENGTHS` from what the search prints (the tests hold
-the crate to them). The pool of primes itself was chosen for the M1's table; if the search
-shows this table's worst transform well over a quarter above the least, say so rather than
-changing the pool.
+the crate to them). The pool of primes itself was chosen for the M1's table, under which its
+worst transform is 1.26 of the least (`docs/design.md` 2.2); if this table puts it well past
+that, say so rather than changing the pool.
 
 ## 3. The tuning
 
@@ -157,7 +159,7 @@ its floor every line is the same code on both sides and reads 1.00.
 `ntt_product` under a row should be no slower than the pool tier alone at any size. On the
 M1 this check found two mistakes in how the tuner measured that the tuner's own output did
 not show, so do not skip it. Then all the test commands of step 1 again, and commit the
-block with `tune.txt` and the cost runs beside the other raw output.
+block, and keep `tune.txt` and the cost runs with the other raw output.
 
 ## 5. What stays the M1's
 

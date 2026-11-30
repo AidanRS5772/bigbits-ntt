@@ -1,0 +1,485 @@
+# How bigbits-ntt works
+
+This is the design of the crate as it is: what each tier computes, how, and why it was built
+that way rather than another. The README is how to call it, `docs/gpu.md` is the GPU path, and
+`CLAUDE.md` is the guide to working on the code. Figures are from an Apple M1 (NEON, the 60-bit
+tier a word at a time) unless they say otherwise; nothing on x86-64 has been timed.
+
+## 1. A product, end to end
+
+A product of two operands of 64-bit limbs runs the same steps on each of its primes:
+
+1. **Load.** Each limb is brought to a residue, and limb j goes to slot (n − j) mod n of the
+   prime's buffer of n points (zeros past the operand).
+2. **Forward transform** of each operand, in place.
+3. **Pointwise product** of the two spectra.
+4. **Backward transform**, in place. It is the forward network transposed on the same roots,
+   which computes n·x[−j]; the negated load in step 1 makes up for the negation, so the result
+   is in natural order with no reordering pass.
+5. **CRT** across the primes: Garner's digits multiplied out, with each prime's 1/n and the
+   pointwise product's 2^-32 (or 2^-64) folded into its constants. Three limbs a coefficient.
+6. **Carry** (`Product` only): coefficient k is lo + mid 2^64 + hi 2^128, added in at limb k.
+
+Two tiers run those steps on different primes and words:
+
+| | The 30-bit tier | The 60-bit tier |
+|---|---|---|
+| Primes | five or six of a pool of eight, between 2^29 and 2^30 | three, between 2^59 and 2^60 |
+| Word | `u32`, in SIMD lanes | `u64`, a word at a time on AArch64, in lanes elsewhere |
+| Sizes | a·2^k, a in {1, 3, 5, 9, 15, 27}, each prime at its own | a·2^k, a in {1, 3, 5, 7, 9, 15, 21, 25, 27, 45, 135}, all three at one |
+| Chosen by | measured cost a point | least size at or above the length |
+| Reach | 9·2^21 coefficients balanced, 15·2^21 for few terms | 135·2^41 points, a shorter operand to about 2^50 limbs |
+| Coefficient held | 2^177 either side of zero (six primes) | the same |
+
+A `Product` takes the 30-bit tier where it has sizes and the product is under the tuning's
+`wide`, and the 60-bit tier past either. A `Convolution` or `SpectrumPlan` names its tier.
+
+## 2. The 30-bit tier
+
+### 2.1 Why 30-bit primes
+
+The crate began on three 63-bit primes with scalar Montgomery arithmetic, which does not
+vectorise: AVX2 and NEON have no 64-bit vector multiply-high, and AVX-512 has a 64-bit low
+multiply but no high one. With 32-bit lanes the multiply is everywhere (`vpmuludq`, `umull` and
+`sqrdmulh`, WebAssembly's `extmul`). The primes are under 2^30, not 2^31, because the lazy
+butterflies keep values under 4p, which must fit a `u32`.
+
+Coefficients stay whole 64-bit limbs. A coefficient of a product whose shorter operand has n
+limbs is under n·2^128, so the primes' product must pass that: five pool primes are 2^148 to
+2^149, six 2^178 to 2^179. Splitting limbs to 32 bits with three primes would double the length for less
+saving (6n element-transforms against 5n).
+
+### 2.2 The pool
+
+| | p | p − 1 |
+|---|---|---|
+| `P1` | 754974721 | 2^24 · 3^2 · 5 |
+| `P2` | 880803841 | 7 · 2^23 · 3 · 5 |
+| `P3` | 943718401 | 2^22 · 3^2 · 5^2 |
+| `P4` | 802160641 | 17 · 2^20 · 3^2 · 5 |
+| `P5` | 975175681 | 31 · 2^21 · 3 · 5 |
+| `P6` | 1005060097 | 71 · 2^19 · 3^3 |
+| `P7` | 924844033 | 49 · 2^21 · 3^2 |
+| `P8` | 962592769 | 17 · 2^21 · 3^3 |
+
+No fixed five or six primes cover every length: a 30-bit prime must fit the odd part, a power of
+two near the length and a cofactor, and the transform's length must divide p − 1, so a pool is
+needed and each product chooses from it (`ntt_sizes32`, at each call, about 150 ns):
+
+- each prime at the cheapest of its sizes at or above the length, by a measured table of what a
+  convolution costs a point at each size (`NTT_COSTS`, `src/preset.rs`);
+- the cheapest five, if their product holds the coefficient;
+- otherwise the cheaper of the least five that hold it and the cheapest six. A sixth transform
+  often costs more than a dearer size or two.
+
+So a product's primes usually run at different lengths. Choosing by cost and not by length
+matters: a radix-3 or radix-5 stage costs more a point than the core layers it stands for, and a
+small transform's fixed costs are spread over few points, so 15·2^k costs more than 2^(k+4) at
+every k and 60 points cost more than 64.
+
+**How the pool was chosen.** `examples/pool_search.rs` takes every prime in range with 2^17
+dividing p − 1 (395 of them) and proves by exhaustion that no five, six or seven give every
+length to 2^23 coefficients its five cheapest primes (six where five do not hold a balanced
+product) each within a quarter of the cheapest size there is. The crate's pool was the
+cheapest of the pools of eight that do, by the work `ntt_sizes32` would choose from them: 1.1%
+over five transforms of the least cost on average.
+
+That was before 27 became a size. Only `P6` and `P8` have 3^3, and with 27·2^k the cheapest
+size at some lengths, the crate's pool's worst transform is 1.26 of the least (its test bound is
+63/50). Run again (2026-11-30) the search still finds no pool of seven, and ranks another pool
+of eight first: mean work 1.0172 against the crate's 1.0176, taking 637009921 (3^5) and
+998244353. The crate's pool is unchanged. The cost table is the target's: x86-64 uses the M1's
+until its own is measured (`docs/tuning-x86.md`), and WebAssembly has its own, under which the
+pool's worst transform is 1.28 of the least and no 27 size is chosen.
+
+**Reach.** Five primes hold balanced products to 2,359,296 limbs an operand, six from there. A
+balanced product ends at 9·2^21 coefficients, the longest size six primes have; one with few
+terms, which five hold, goes to 15·2^21. Past that the 60-bit tier takes it.
+
+### 2.3 Arithmetic
+
+**A product by a known factor** (a twiddle, a CRT constant) is one of two forms, and which is
+the target's (`Red` in `field.rs`, one `cfg`):
+
+- **Shoup's** (`Lazy`, every target but AArch64): w' = floor(w 2^32 / p), and
+  x·w − hi(x·w')·p lies in [0, 2p) for any `u32` x. One high multiply where Montgomery's takes
+  two.
+- **The rounded one** (`Rounded`, AArch64): f = round(w 2^31 / p), the operand a signed value of
+  the same residue (which the lazy ranges make free: a difference of two values under 2p is
+  one), and the product in (−p, p) from NEON's rounding doubling high multiply, one
+  instruction (`sqrdmulh`) where Shoup's high half takes two widening multiplies and a shuffle.
+  17% of a convolution.
+
+Every table holds w and its second word for the target's form (`factor`). The second words are
+built without a division (`factors_on`).
+
+**The lazy ranges.** A value is narrow ([0, 2p)) or wide ([0, 4p)). Every butterfly is written in
+a few steps: `add` and `sub` take two narrow values to a wide one, `fold` takes wide to narrow
+(`min(x, x − 2p)`, branchless), and the products take anything to narrow. Forward is
+Gentleman-Sande, narrow to narrow; backward is Cooley-Tukey, wide to wide; so any number of
+layers chain with nothing to count. A debug build asserts each step's range.
+
+| Butterfly | Multiplies | Corrections |
+|---|---|---|
+| Radix 2 | 1 | 1 |
+| Radix 3 | 3 | 4 |
+| Radix 5, forward | 12 | 10 |
+| Radix 5, backward | 12 | 11 |
+
+The layer whose twiddle is 1 runs a `fold` in place of its multiply, in every form.
+
+**The pointwise product** is a·b/2^32: Montgomery's reduction into (0, 2p) under Shoup's form,
+and on AArch64 the same reduction on NEON's doubling high multiply, into [0, 4p), which the
+backward transform takes.
+
+| Where | Range | Value |
+|---|---|---|
+| loaded operand, forward in and out | [0, 2p) | the residue; the spectrum in the stages' order |
+| pointwise product | [0, 4p) on AArch64, (0, 2p) elsewhere | a·b / 2^32 |
+| backward out, a convolution's result | [0, 4p) | coefficient · n / 2^32 |
+
+### 2.4 The network
+
+A transform of n = a·2^k points runs up to three outer stages (a radix 5, then radix 3s: 27 has
+three) and then the power-of-two core over the blocks they leave. Forward runs a stage's
+butterflies and then its blocks; backward the blocks first. Everything is in place: no scratch,
+no bit reversal, no inverse table.
+
+The core has three kinds of layer:
+
+- **Wide** (half-size at least a vector): two layers a pass. An odd count leaves the widest
+  alone.
+- **Narrow** (half-size under a vector): all in one pass, two vectors of points held in
+  registers, each layer shuffling its halves apart and back.
+- **Unit** (half-size 1): a fold for its multiply.
+
+Past the tuning's `leaf_log` (2^12 points) the core goes depth first: a block's two widest layers
+in one pass, then each quarter to its end. Under a radix stage, blocks shorter than two vectors
+run each narrow layer across all the blocks at once.
+
+**The load and the first layer are one pass** for a power of two of at least `load_top_from`
+points (512) and an operand of at most n/2 + 1 limbs: the lower half is zero, so the widest
+layer's butterfly is a copy and a multiply. A convolution 1 to 7% faster.
+
+**The radix-5 stage** reads thirteen streams, more than the M1's prefetcher follows, and out of
+cache runs at a third of its in-cache speed. From legs of `prefetch_from` points (2^18) it asks
+for its streams itself: 4 to 8% of a convolution there. The core's passes, which read ten
+streams, are slower with it.
+
+### 2.5 Tables
+
+A stage's table holds w and its second word as parallel arrays, contiguous, since a vector load
+cannot stride. Each outer stage has its own, by radix and length. The core's layers are one
+table for every length: `[h + j]` holds w^j for w a primitive 2h-th root, so the table for 2^k
+is the front of the table for 2^(k+1). A table for n points is n pairs.
+
+Tables are built when first needed, by doubling (each stretch of powers is the stretch before
+times the base, so a vector takes several at once), and kept for the process in one cache a
+prime behind a reader-writer lock: a product's primes run on whichever threads take them. A
+`Convolution::cpu32_in` builds its tables in memory the caller lends instead.
+
+### 2.6 The CRT
+
+`CRT32` is a const table of the pool's pairwise inverses and each odd part's inverse mod each
+prime. For the primes a product chose, `CRT32::scaled` builds Garner's digits multiplied out:
+digit j is its residue times one constant less each earlier digit times one, fifteen Shoup
+products a coefficient for five primes and twenty-one for six, with each 1/n and the 2^-32 in
+the first constant (a size's inverse is a shift and its odd part's constant, about 50 ns). The
+digits are made in lanes over a block of `crt_block` coefficients (256), a digit at a time, so a
+pass holds only that digit's constants; the limbs are made from them with 128-bit products on
+64-bit targets and from 32-bit words elsewhere. About 3.4 ns a coefficient for five primes,
+near a tenth of a product.
+
+The signed form (`Bound::Signed`, for spectra) adds 2^bits mod each prime before the digits and
+takes 2^bits off the 192-bit value after, so a negative coefficient comes out as two's
+complement.
+
+### 2.7 Lanes
+
+The kernels are written once over a vector trait (`Lanes`): one lane, NEON and WebAssembly's
+`simd128` (four), AVX2 (eight), AVX-512 (sixteen). The form is the build's, fixed at compile
+time: NEON on AArch64, `simd128` where the build enables it, AVX-512 or AVX2 where the build does
+(`-C target-cpu=native`, `-C target-feature=+avx2`). A generic x86-64 build asks the CPU and runs
+the widest it has. Every form does the same steps on the same values, so they agree to the bit,
+lazy excess included, and the tests hold them to the one-lane form with `==`.
+
+AVX-512 has never run. It compiles, its shuffle tables are checked, and the suite checks its
+lanes on the first CPU with AVX-512F that runs it.
+
+### 2.8 Measured
+
+A product on one thread, the 30-bit tier against the 63-bit crate it replaced (`cargo bench`,
+2026-11-23):
+
+| Limbs an operand | 3 × 63-bit | 30-bit | Primes | Gain |
+|---|---|---|---|---|
+| 2,048 | 471 µs | 97.6 µs | 5 | 4.8x |
+| 32,768 | 11.2 ms | 2.03 ms | 5 | 5.5x |
+| 131,072 | 53.0 ms | 9.16 ms | 5 | 5.8x |
+| 524,288 | 249 ms | 42.2 ms | 5 | 5.9x |
+| 2,097,152 | 1.59 s | 214 ms | 5 | 7.4x |
+
+A 30-bit transform is 14 to 20 times faster a point than a 63-bit one, which more than pays for
+five primes in place of three. The explicit NEON kernels are 1.7 to 2.4 times what the compiler
+makes of the one-lane form. WebAssembly's `simd128` under V8 on the same machine runs a product
+in 1.5 to 1.8 times native.
+
+## 3. The 60-bit tier
+
+### 3.1 The primes, and why 60 bits
+
+| | p | p − 1 | log2 |
+|---|---|---|---|
+| `Q1` | 654594247596441601 | 4725 · 63 · 2^41 | 59.18 |
+| `Q2` | 758498096421273601 | 4725 · 73 · 2^41 | 59.40 |
+| `Q3` | 924744254541004801 | 4725 · 89 · 2^41 | 59.68 |
+
+4725 = 3^3 · 5^2 · 7 is the least common multiple of the odd parts, so all three share every
+size. Three are always enough and always needed: their product is about 2^178.3, so a shorter
+operand can have about 2^50.26 limbs, and two would be under 2^120. All are 1 mod 2^32, which
+the GPU uses to save a multiply.
+
+Each bit taken off a prime doubles the room above it in a 64-bit word, and 60 bits is where a
+radix-5 stage needs no correction inside:
+
+| Prime under | A word holds | Radix-2 layers a correction |
+|---|---|---|
+| 2^62 | 4p | 1 |
+| 2^61 | 8p | 2 |
+| 2^60 | 16p | 4 |
+
+**They must stay above 2^59**, which the list asserts, though nothing else fails loudly under it:
+F = floor(2^123 / p), from which every second word made at run time comes, must fit a word; a
+limb must be under 32p for the load's conditional subtracts from 16p to reach; and the quotient
+step's bound (below) is 65/64 p. A word holds 19.95p of `Q3`, so the schedule's 16p is all
+there is to spare.
+
+### 3.2 Arithmetic
+
+- **A product by a root is Shoup's**: a root is the pair [w, wq], wq = floor(w 2^64 / p), and
+  x·w − hi(x·wq)·p lies in [0, 2p) for any x. Three multiplies where Montgomery's product of two
+  unknowns is four: 1.28x on a transform. Second words made at run time take one wide multiply
+  by F, with no division.
+- **The pointwise product**, the one product of two unknowns, is Montgomery's reduction without
+  its last subtraction. Its second operand is first brought under 2p: on AArch64 by one step on
+  its quotient (the word's top twelve bits times floor(2^72 / p), four instructions for nine, a
+  fifth off the pointwise product), elsewhere by three conditional subtracts, which vectors do
+  cheaply. This is the one thing the tier does differently by target (`QUOTIENT_STEP`), and it
+  changes lazy words, not residues.
+- Laziness pays here too: the same passes fully reduced take 2.04 times as long.
+
+### 3.3 The network
+
+**A twiddle a block, not a butterfly.** A block of m points is a polynomial mod z^m − c. The
+whole buffer starts as c = 1, and each stage splits a block by c's roots: an outer stage of radix
+r twists leg i by ρ^i and runs a length-r transform on constants; a core layer maps (x, y) to
+(x + s·y, x − s·y) for s = √c. A wide layer reads one root for a whole block.
+
+- **Outer stages**, up to four, the largest prime first: 21 is 7 then 3, 25 is 5 then 5, 27 is 3,
+  3, 3, 45 is 5, 3, 3 and 135 is 5, 3, 3, 3. A block under the stages twists by the root of its
+  *frequency*, not its place; the two agree under one stage and part at the third.
+- **Backward is the transpose** on the same roots, as in the 30-bit tier: n·x[−j], made up for by
+  the negated load. Its bound doubles a layer, so a two-layer pass brings its one sum of sums
+  back from 16p with two conditional subtracts.
+- **Roots of one are not multiplied by.** The outermost stage is untwisted, and a power of two's
+  top pass has one product in four points. Forward, a product is also what brings a point into
+  range, so the load hands those passes limbs already under 4p (2p for a mixed size).
+- **An odd count of layers takes its top three in one trip** from `top8_min` points (2,048): five
+  products in eight points, a tile at a time, where a pass for the lone layer cost a whole trip
+  over the buffer.
+- **The radix-9 trip** (`trip9`, from blocks of 2^19 points): where a block's stage and its
+  thirds' are both radix 3, they run as one trip over the block, a tile of its ninths at a time.
+  The same steps and words as two passes. It saves a trip, which a pass on a wide pool waits for,
+  and nothing on one thread.
+
+**The radix-7 stage** takes eight products by constants for seven points (radix 5 takes five):
+the six legs' pair sums and differences each meet a 3 by 3 circulant, done as its mean (one
+product) and three products on differences. It is only ever outermost (7 and 21 are the parts
+with a 7), so it is never twisted; the dearest radix goes where the twists are by one. From leg 0
+under 4p every output is under 16p with no correction inside.
+
+**Backward stages take their legs under 4p as they come** (radix 3, 5 and 7): a product takes any
+word, so only what is added to leg 0 has to come back into range. Their bounds sit at the edge,
+so a fold left out fails the release tests too.
+
+### 3.4 The lazy schedule
+
+Forward takes and leaves [0, 16p). A step adds to the bound of the points it does not multiply
+(2p a layer, 4p a radix-3 stage, 8p radix 5, 12p radix 7), and those points are brought back
+under 8p where the bound would pass 16p: every four layers of the core, and under 4p before a
+radix-7 stage. Backward takes [0, 4p), keeps to it between passes, and leaves [0, 16p): its last
+step has nothing after it, and the CRT takes any word. The pointwise product takes two spectra
+under 16p and leaves under 3p.
+
+### 3.5 Tables
+
+An outer stage's twiddles are constants. The core's table holds `T[m + i]`, the root of block i
+of the layer with m blocks (the roots in bit-reversed order), and the table for 2^k is the front
+of the table for 2^(k+1). Under an outer stage each block has its own c, so its table is T times
+a root of c a layer. Tables are cached by the block's twist in lowest terms, so blocks of
+different sizes with one twist share one: 173 kinds in all. Two words a root, so about 2n words
+a prime for one size: 96 bytes a limb of the largest operand, for the process.
+
+**`leaf_roots64`** is for a caller short of memory: the tables stop a 64th of a leaf from the top,
+and each leaf makes its own roots in its thread's buffer. The same words, 12 to 18% slower (a
+root a point at about 16 instructions, where a leaf does about 5 a point a layer); a product of
+2^24 limbs on one thread holds 2.18 GB where it held 3.77. Calls on files always run with it.
+
+### 3.6 Sizes
+
+`ntt_size64` takes the least size at or above the length, with no cost table: a mixed size costs
+2 to 9% more a point than a power of two, and the least size is the cheapest for what just fits
+it at every length this tier serves. Each odd part beyond 1, 3, 5, 9 and 15 was built and timed
+against padding to the sizes above it (`profile_sizes64`):
+
+- **7**: 2.5 to 9% faster than either neighbour on one thread, 4 to 18% on the pool from about
+  half a million limbs.
+- **21** and **25**: 4 to 15% faster on one thread at every length, and 1 to 26% on the pool.
+- **45** and **135**: level on one thread where this tier runs (millions of limbs); faster on
+  four and eight threads, where a pass waits on memory and they have 6.7% fewer points.
+- **27**: 1 to 3% on one thread from about 220,000 limbs, 2 to 8% on the pool.
+- **15**: the one close call. On one thread it is 1.5 to 2.5% slower than 2^(k+4) where this
+  tier runs; on four and eight threads it is 1 to 6% faster at an even k and level to 3% slower
+  at an odd one, with 6% less memory either way.
+- **11** lost to the size above it everywhere and was removed (section 6).
+
+### 3.7 Lanes and kernels
+
+`Lanes64` is the tier's vector trait: one word, WebAssembly's two, AVX2's four, AVX-512's eight
+(F and DQ). NEON has no 64-bit multiply, so AArch64 runs a word at a time. None of the vector
+sets has the high half of a 64 by 64 product, so each makes it of four 32 by 32 products; whether
+AVX2's lanes beat a word at a time on a given x86-64 CPU has not been measured. Under WebAssembly
+the two lanes are 1.2 to 1.3 times a word at a time.
+
+A butterfly is written once over N legs and swept over a pass by `sweep_on` (vectors, then what a
+vector leaves, then words). Several passes share one trip over a buffer by tiles of 512 points of
+every leg, which stays in the cache while each pass is swept over it. A butterfly of eight legs
+was tried instead and was slower (27 live values in 29 registers).
+
+### 3.8 The CRT
+
+`CRT64::scaled(n)`: Garner's three digits multiplied out, six Shoup products a coefficient with
+1/n and 2^-64 in each prime's first constant, the digits lazy until each is brought under its
+prime, then three limbs by sums with carries. The primes are kept as code constants: each is a
+few set bits, which the compiler multiplies by more cheaply than a word.
+
+### 3.9 On the pool the tier waits on memory
+
+On one thread a transform is bound by its arithmetic: 0.28 to 0.29 ns a point a layer at every
+size from 4,096 points to 2^24. On eight threads every pass over a 64 MB buffer takes 0.25 to 0.28
+ns a point whatever it computes, which is 64 GB/s, the M1's bandwidth. So a pooled transform pays
+for its trips over the buffer, which is what the trips above save, and why the first pass takes
+the limbs itself where it is cut for the pool (each tile loaded and then swept).
+
+A block's pass and the passes under it can also share one trip (`trip`, `trip_layers`: 4 or 6
+layers). It was 5 to 11% of a transform on eight threads from blocks of 2^22 points, nothing on
+four and 3.5 to 7% slower on two, and under the presets it reads within 1% of nothing, so no
+preset has it.
+
+### 3.10 Measured
+
+One prime, one thread, nanoseconds a point, against the 63-bit crate:
+
+| Points | 63-bit forward | 60-bit forward | | 63-bit convolution | 60-bit convolution | |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4,096 | 10.9 | 3.3 | 3.3x | 34.5 | 11.9 | 2.9x |
+| 65,536 | 17.1 | 4.5 | 3.8x | 53.2 | 15.0 | 3.5x |
+| 2^20 | 24.2 | 5.7 | 4.2x | 75.4 | 19.0 | 4.0x |
+| 2^24 | 67.6 | 7.0 | 9.7x | 199.4 | 23.0 | 8.7x |
+
+**Where the tiers cross** (`wide` in each preset row), by limbs of one operand, the 60-bit tier's
+product against the pool's: on one thread 14% faster at 2^23 and 2% slower at 2^22; on two
+level at 2^22 and faster at 3·2^21; on four and eight 13 to 22% faster at 2^22 and level at
+3·2^20. The 60-bit tier's tables are twice the pool's, so a tie goes to the pool. Smaller
+products are the pool's by far: at 65,536 limbs it takes 61 ns a limb against 110.
+
+## 4. Spectra
+
+A `SpectrumPlan` keeps operands transformed on every prime of a plan, so a batch of products
+that share operands transforms each once and inverts each result once. Under it:
+
+- **What a spectrum holds.** `deg`, the factors of 2^-32 (2^-64) its words carry a coefficient:
+  each pointwise product adds one, a term of another count gets R^Δ folded into its constant, and
+  `invert` takes them off in the CRT's constants. `wide`, whether a 60-bit forward left words
+  under 16p, which `invert` reduces first. `reach`, the coefficients its terms span. `fresh`: a
+  zeroed spectrum is written by its first term, not added to. 32-bit sums are kept narrow, since
+  two 4p words would overflow a lane.
+- **The shift.** The load puts limb j at slot n − j, so a spectrum is of x(w^−f), and shifting a
+  product up by d limbs multiplies slot s by W^f(s) with W = w^(n−d). With slot s = b 2^t + q and
+  q = h·L + l, that is T[l]·R(b, h): a table of L points (the tuning's `twist_run`, 1,024 on the
+  M1) built by doubling, and one constant a run. A shift of a part of a limb folds its 2^ρ into
+  R.
+- **The band rule.** A band [from, from + len) is exact if and only if from + len ≤ min_len and
+  from + min_len ≥ reach: each prime's size is at least min_len, so what wraps lands under
+  reach − n_p ≤ from. It is what a middle product reads.
+- **Bounds.** `Bound::Terms`, `Bits` or `Signed` sets the primes: five or six of the pool, or the
+  three 60-bit ones. Both tiers hold 2^177 either side of zero.
+
+A spectrum's forward transform counts its primes' points as work for the pool's floor; a term
+counts those over 3 (shifted) or 5 (plain) on the 30-bit tier and over 2 or 3 on the 60-bit,
+which is a term's time against a forward transform's.
+
+## 5. Threads
+
+The crate runs on the calling thread unless the tuning says otherwise, call by call, and one
+function decides (`placed` in `lib.rs`). Each call hands it its work in the points its transforms
+go over: a transform of n points is n, a convolution 3n, a square 2n, a product its primes'
+convolutions together. Under the tier's floor (`pool_from`, `pool_from64`) the call runs where
+it is and nothing splits. Over it the call runs on rayon's pool: taken there once from a thread
+outside it, or run in place from one of its threads.
+
+On the pool a product's primes and a convolution's two forward transforms always run side by
+side; a block of one transform splits from `split_from` points (4,096); and passes that are not
+transforms (loads, pointwise products, a stage's butterflies, the core's widest layers, the CRT)
+are cut into stretches by a `Cut` a kind of pass.
+
+The floor is high on purpose, about a hundred microseconds of work. A split near break-even is a
+gain when the pool's other threads are awake and a loss when they have gone to sleep, which they
+do within microseconds of the caller doing something else: with 200 microseconds of the caller's
+own work before each call, a 4,096-point convolution on two threads took 1.39 times its time on
+one. The crate cannot see which it is, so it stays off the pool until a call gains either way.
+Under a caller's own tasks, as many products at once as threads, the crate's splits give nothing
+(0.99 to 1.03), and cost little. What only the crate can do is split inside one large call: a
+product gains 2.6 to 3.5 times on four threads that way, where a prime's convolution a task gains
+2.0 to 2.9.
+
+On the M1, whose four slow cores hold up what waits on them, a pool of eight threads is slower
+than a pool of four from the floor to about half a million points, and a call from outside the
+pool pays 5 to 37 microseconds to be handed over. Both are the caller's choice; the README says
+how.
+
+## 6. Tried and dropped
+
+Each of these was built or worked out and measured, and lost:
+
+- **31-bit primes, fully reduced.** One more octave of reach, but a 16-instruction butterfly for
+  13, a second prime set, and thin supply.
+- **Goldilocks (2^64 − 2^32 + 1)** for the upper tier: the cheapest reduction, but 16-bit
+  coefficients (four times the memory for one prime's two operands) and a ceiling near 4 GB
+  operands. **Primes over 2^60**: radix 5 needs corrections inside.
+- **Montgomery's product for the 60-bit tier's roots.** Shoup's is three multiplies for four.
+- **Radix 11** on the 60-bit tier: twenty products for eleven points (Winograd's count), 1.60 ns
+  a point forward against radix 7's 0.81 for 2.8 layers, and products at 11·2^k 5 to 12% slower
+  than padding on one thread and every width.
+- **The load fused with the top pass on the 60-bit tier**, the 30-bit tier's gain: 3 to 7% slower
+  on one thread, where the tier is not waiting on memory.
+- **Trips of eight or ten layers** (4 to 6% slower than four; ten overflowed a pool thread's
+  stack), and **a convolution fused below the cache** (within 2% either way).
+- **Small-size tables and fast paths**: each prime's core twiddles to 2^10 points as a constant,
+  and a table of every length's cheapest five primes. 130 KB for gains under 4,096 limbs, which
+  this crate is not for.
+- **Prefetching the core's passes** (7% slower at 2^20 points), **asking for a tile ahead** (a
+  third slower on one thread), **sharing a mixed size's reordering cycles across the pool** (2 to
+  12%, not worth its table).
+
+## 7. Not done
+
+- Nothing on x86-64 has been timed: AVX2 runs under Rosetta for correctness only, AVX-512 has
+  never run, and x86-64 uses the M1's cost table and presets. `docs/tuning-x86.md` is the run that
+  would give it its own.
+- WebAssembly is timed only under V8 on the M1.
+- A twisted radix-7 stage, which odd parts 35 and 105 would need; trips of a radix-5 stage and its
+  thirds (45, 135) or of a radix-7 stage and a top pass.
+- The single-prime level of the API (one prime's transform and convolution), on primes a caller
+  chooses, and convolutions of small signed coefficients on fewer primes. A single-prime level
+  was built and removed (2026-11-29): on primes a caller cannot choose it had little use.

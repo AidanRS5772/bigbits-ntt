@@ -10,8 +10,9 @@
 //!     cargo bench --bench ntt                 # everything
 //!     cargo bench --bench ntt -- product      # the products alone
 //!
-//! The 30-bit side is timed in every vector width the machine has (AVX-512 and AVX2 on a CPU
-//! with both) and, for the transform, a lane at a time.
+//! The 30-bit side is timed in the build's vector form (on x86-64, `-C target-feature=+avx2` or
+//! `+avx512f` fixes one; a generic build takes the widest the CPU has) and, for the transform, a
+//! lane at a time as well.
 use bigbits_ntt as new;
 use bigbits_ntt_old as old;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};

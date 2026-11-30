@@ -1,22 +1,27 @@
 //! Finds the prime pool: the fewest primes between 2^29 and 2^30 that give every product up to
 //! `NTT_MAX_LEN` coefficients enough transforms at a cost within a quarter of the least there is.
 //!
-//!     cargo run --release --example pool_search
+//!     cargo run --release --example pool_search              # the search
+//!     cargo run --release --example pool_search -- crate     # the crate's pool by its measures
 //!
 //! A prime's size for a target of T coefficients is the cheapest of its sizes at or above T
-//! (1, 3, 5, 9 or 15 times a power of two dividing p - 1), by the crate's measured costs
+//! (1, 3, 5, 9, 15 or 27 times a power of two dividing p - 1), by the crate's measured costs
 //! (`ntt_cost`). The prime is usable for the target when that costs at most 1.25 times the
 //! cheapest size any prime could have for it. A target needs its five cheapest primes usable,
 //! or its six cheapest where those five do not hold a coefficient. The search proves the
 //! least pool size by exhaustion, takes every pool of that size, and ranks them by the work
 //! of what the crate would choose from them (`ntt_sizes32`: the five or six that hold the
-//! coefficient and cost the least together, which is never more than those). The best one is
-//! the list in `ntt_pool!` (src/field.rs); `test_the_pool_covers_every_length` holds the crate
-//! to what this prints.
+//! coefficient and cost the least together, which is never more than those).
+//!
+//! It chose the crate's pool (`ntt_pool!` in src/field.rs) before 27 was a size. Only two of
+//! the pool's primes have 27, so the crate's pool's worst transform is now 1.26 of the least,
+//! outside the quarter, and the search ranks another pool of eight first, by 0.04% of mean
+//! work; it says which when it ends. `test_the_pool_covers_every_length` holds the crate to its
+//! own figures (`POOL_COST_BOUND`, `POOL_SIX_PRIME_LENGTHS` in src/preset.rs), which `crate`
+//! prints.
 //!
 //! The costs are the target's this is built for, so the answer is that target's. The crate's
 //! pool is the one for AArch64's costs, which x86-64 takes too until its own are measured.
-//! With the argument `crate` it prints the crate's own pool by these measures and stops.
 // The crate's size rule, from its module for its own tools: not part of its API.
 use bigbits_ntt::dev::{exp_cnt, mod_mul32, mod_pow32, ntt_cost, ntt_sizes32, odd_part_fits, NTT_MAX_LEN, NTT_ODD_PARTS, NTT_POOL};
 use std::collections::{BTreeMap, BTreeSet};

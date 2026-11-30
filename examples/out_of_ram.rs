@@ -1,6 +1,6 @@
 //! A product too large for this machine's memory, run from files: `Product::mul_files`, which maps
 //! the operands, the product and its scratch, so the operating system's pager holds what fits and
-//! the disk the rest (`docs/ntt-gpu.md` 4.12). The crate's `files` feature.
+//! the disk the rest (`docs/gpu.md` section 4). The crate's `files` feature.
 //!
 //!     cargo run --release --features files,wgpu --example out_of_ram -- --limbs 67108864 --dir /tmp/oor
 //!     cargo run --release --features files,wgpu --example out_of_ram -- --limbs 1048576 --exact   # held to the product in memory

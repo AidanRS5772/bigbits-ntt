@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The rows of NTT_COSTS (src/size.rs) from runs of `profile_costs`.
+"""The rows of a target's NTT_COSTS (src/preset.rs) from runs of `profile_costs`.
 
     for i in 1 2 3; do
       NTT_ROUNDS=30 cargo test --release profile_costs -- --ignored --nocapture > costs_$i.txt
