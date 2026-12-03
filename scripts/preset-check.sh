@@ -18,8 +18,7 @@ set -e
 cd "$(dirname "$0")/.."
 build=$1
 shift
-M=18446744073709551615
-SHUT="NTT_TUNE=pool_from=$M,pool_from64=$M"
+SHUT="NTT_TUNE=pool_from=never,pool_from64=never"
 for th in ${@:-2 4 8}; do
   echo "# $th threads: the pool unused (A) against the preset's row (B)"
   for kind in "gated 1024,4096,8192,16384,32768,65536,131072,3072,5120,12288,20480,49152,81920" \

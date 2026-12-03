@@ -31,6 +31,14 @@ macro_rules! each_prime32 {
     }};
 }
 
+macro_rules! each_prime64 {
+    ($f:ident, $args:expr) => {{
+        $f::<Q1>($args);
+        $f::<Q2>($args);
+        $f::<Q3>($args);
+    }};
+}
+
 #[test]
 fn test_montgomery_helpers_mod_17() {
     // 2^32 is 1 mod 17, so a reduction there is the plain remainder.
@@ -947,22 +955,25 @@ fn cyclic(a: &[u64], b: &[u64], n: usize, p: u64) -> Vec<u64> {
 // code under a public call sees it.
 pub(crate) const SERIAL: Tuning = Tuning::FLOOR
     .with_leaf_log(12)
-    .with_load_top_from(512)
-    .with_prefetch_from(1 << 18)
+    .with_load_top_from(Some(512))
+    .with_prefetch_from(Some(1 << 18))
     .with_prefetch_ahead(256)
     .with_crt_block(256)
     .with_tile_ahead(4)
-    .with_tile_ask_from(8 << 20)
+    .with_tile_ask_from(Some(8 << 20))
     .with_line(128)
     .with_leaf64(1 << 12)
     .with_tile64(1 << 9)
-    .with_top8_min(1 << 11)
+    .with_top8_min(Some(1 << 11))
     .with_cut_light(Cut { least: 1 << 15, count: 8 })
     .with_cut_stage(Cut { least: 1 << 12, count: 4 })
     .with_cut_core(Cut { least: 1 << 12, count: 1 })
     .with_cut_crt(Cut { least: 1 << 12, count: 4 })
     .with_cut_last(Cut { least: 1 << 15, count: 8 });
-pub(crate) const ON_POOL: Tuning = SERIAL.with_pool_from(0).with_pool_from64(0).with_split_from(0);
+pub(crate) const ON_POOL: Tuning = SERIAL.with_pool_from(Some(0)).with_pool_from64(Some(0)).with_split_from(Some(0));
+
+// What a buffer the crate must fill, or must not read, holds before a call.
+const DIRTY: u64 = 0x5ca7_c4ed_5ca7_c4ed;
 pub(crate) const SPLIT: Tuning = ON_POOL.pooled();
 // `SPLIT` with stages cut from 256 points.
 const FINE: Tuning = SPLIT.with_cut_stage(Cut { least: 1 << 8, count: 4 });
@@ -1133,6 +1144,47 @@ fn cached_tables_match<P: NTTPrime32>(_: ()) {
 #[test]
 fn test_cached_tables_match_built_ones() {
     each_prime32!(cached_tables_match);
+}
+
+// A 60-bit prime's tables built in lent memory are the cache's word for word, a block's table after
+// another's, and a transform on them leaves the same words however the network is regrouped.
+fn cached_tables64_match<Q: NTTPrime64>(seed: u64) {
+    const SHORT_LEAF: Tuning = SERIAL.with_leaf64(1 << 6);
+    const TRIP: Tuning = SPLIT.with_leaf64(1 << 6).with_trip(Some(16));
+    const TRIP9: Tuning = SPLIT.with_trip9(Some(9));
+    let mut rng = StdRng::seed_from_u64(seed ^ Q::P);
+    // Not in order: the cache's table of a kind is longer than a size's as often as it is grown for it.
+    let mut sizes = sizes64(1 << 13);
+    sizes.rotate_right(7);
+    assert!(NTT_ODD_PARTS64.iter().all(|&odd| sizes.iter().any(|&n| n >> n.trailing_zeros() == odd && n >= odd << 5)), "a size of every odd part");
+    for n in sizes {
+        let mut words = vec![DIRTY; 2 * n];
+        let lent = SliceNTTTwidles64::<Q>::build(&mut words);
+        let cached = dyn_ntt_table64::<Q>(n);
+        let core = 1usize << n.trailing_zeros();
+        for block in 0..n / core {
+            assert!(lent.core(block) == &cached.core(block)[..core], "block {block}'s table at {n} points");
+        }
+        for t in [SERIAL, SHORT_LEAF, SPLIT, FINE, TRIP, TRIP9] {
+            for backward in [false, true] {
+                let x: Vec<u64> = (0..n).map(|_| word(&mut rng, if backward { 4 } else { 16 } * Q::P)).collect();
+                let (mut got, mut want) = (x.clone(), x);
+                if backward {
+                    transform64::<Q, NTTBackward>(&mut got, &lent, &t, 16);
+                    transform64::<Q, NTTBackward>(&mut want, &cached, &t, 16);
+                } else {
+                    transform64::<Q, NTTForward>(&mut got, &lent, &t, 16);
+                    transform64::<Q, NTTForward>(&mut want, &cached, &t, 16);
+                }
+                assert!(got == want, "{n} points, backward {backward}, on lent tables, {t:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_cached_tables64_match_built_ones() {
+    each_prime64!(cached_tables64_match, 0x1e64);
 }
 
 fn mul_add_192(v: [u64; 3], m: u64, a: u64) -> [u64; 3] {
@@ -1584,7 +1636,7 @@ fn test_products_carry_into_their_limbs() {
         let ones = round % 4 == 3;
         let a: Vec<u64> = (0..la).map(|_| if ones { u64::MAX } else { limb(&mut rng) }).collect();
         let b: Vec<u64> = (0..lb).map(|_| if ones { u64::MAX } else { limb(&mut rng) }).collect();
-        for t in [SERIAL, ON_POOL, SERIAL.with_wide(0), ON_POOL.with_wide(0)] {
+        for t in [SERIAL, ON_POOL, SERIAL.with_wide(Some(0)), ON_POOL.with_wide(Some(0))] {
             assert_eq!(run(&a, Some(&b), &t), want(&a, &b), "{la} by {lb} limbs, {t:?}");
             assert_eq!(run(&a, None, &t), want(&a, &a), "{la} limbs squared, {t:?}");
         }
@@ -1644,9 +1696,16 @@ fn test_convolutions_are_their_sums() {
         for conv in [Convolution::cpu32(square, &t).unwrap(), Convolution::cpu64(square, &t).unwrap()] {
             assert_eq!(convolved(&conv, &x, None), want_sq, "{la} points squared, {conv:?}");
         }
-        let mut tables = vec![0u64; Convolution::table_len32(shape).unwrap()];
+        // Lent tables, in memory that is not zero.
+        let mut tables = vec![DIRTY; Convolution::table_len32(shape).unwrap()];
         let lent = Convolution::cpu32_in(shape, &mut tables, &t).unwrap();
         assert_eq!(convolved(&lent, &x, Some(&y)), want, "{la} by {lb} points on lent tables");
+        let mut tables = vec![DIRTY; Convolution::table_len64(shape).unwrap()];
+        let lent = Convolution::cpu64_in(shape, &mut tables, &t).unwrap();
+        assert_eq!(convolved(&lent, &x, Some(&y)), want, "{la} by {lb} points on lent 60-bit tables");
+        let mut tables = vec![DIRTY; Convolution::table_len64(square).unwrap()];
+        let lent = Convolution::cpu64_in(square, &mut tables, &t).unwrap();
+        assert_eq!(convolved(&lent, &x, None), want_sq, "{la} points squared on lent 60-bit tables");
     }
 
     let cyclic32: Vec<usize> = all_sizes().into_iter().filter(|&n| n <= 3000 && cyclic32(n, Bound::Terms(n as u64)).is_ok()).collect();
@@ -1661,11 +1720,11 @@ fn test_convolutions_are_their_sums() {
             let conv = if pool { Convolution::cpu32(shape, &t) } else { Convolution::cpu64(shape, &t) }.unwrap();
             assert_eq!(convolved(&conv, &x, Some(&y)), coefficient_sums(&x, &y, Some(n)), "{la} by {lb} points mod z^{n} - 1, {conv:?}");
             assert_eq!(convolved(&conv, &x, None), coefficient_sums(&x, &x, Some(n)), "{la} points squared mod z^{n} - 1");
-            if pool {
-                let mut tables = vec![0u64; Convolution::table_len32(shape).unwrap()];
-                let lent = Convolution::cpu32_in(shape, &mut tables, &t).unwrap();
-                assert_eq!(convolved(&lent, &x, Some(&y)), convolved(&conv, &x, Some(&y)), "mod z^{n} - 1 on lent tables");
-            }
+            let mut tables = vec![DIRTY; if pool { Convolution::table_len32(shape) } else { Convolution::table_len64(shape) }.unwrap()];
+            assert!(tables.len() == if pool { conv.scratch_len() } else { 6 * n }, "the tables of {n} points a prime");
+            let lent = if pool { Convolution::cpu32_in(shape, &mut tables, &t) } else { Convolution::cpu64_in(shape, &mut tables, &t) }.unwrap();
+            assert_eq!(convolved(&lent, &x, Some(&y)), convolved(&conv, &x, Some(&y)), "mod z^{n} - 1 on lent tables, {lent:?}");
+            assert_eq!(convolved(&lent, &x, None), convolved(&conv, &x, None), "squared mod z^{n} - 1 on lent tables, {lent:?}");
         }
     }
 
@@ -1797,9 +1856,12 @@ fn test_spectra_sum_shifted_signed_terms() {
         for plan in [SpectrumPlan::cpu32(len, bound, &t).unwrap(), SpectrumPlan::cpu64(len, bound, &t).unwrap()] {
             assert!(run_batch(&plan, &x, &outputs, len) == want, "a batch at {len} points on {:?}, {outputs:?}", plan_primes(&plan));
         }
-        let mut tables = vec![0u64; SpectrumPlan::table_len32(len, bound).unwrap()];
+        let mut tables = vec![DIRTY; SpectrumPlan::table_len32(len, bound).unwrap()];
         let lent = SpectrumPlan::cpu32_in(len, bound, &mut tables, &t).unwrap();
         assert!(run_batch(&lent, &x, &outputs, len) == want, "a batch at {len} points on lent tables");
+        let mut tables = vec![DIRTY; SpectrumPlan::table_len64(len, bound).unwrap()];
+        let lent = SpectrumPlan::cpu64_in(len, bound, &mut tables, &t).unwrap();
+        assert!(run_batch(&lent, &x, &outputs, len) == want, "a batch at {len} points on lent 60-bit tables");
     }
 }
 
@@ -1960,13 +2022,16 @@ fn test_six_prime_convolutions_match_the_60_bit_tier() {
     let mut tables = vec![0u64; Convolution::table_len32(shape).unwrap()];
     let lent = Convolution::cpu32_in(shape, &mut tables, &ON_POOL).unwrap();
     assert!(convolved(&lent, &ones, None) == convolved(&conv64, &ones, None), "a six-prime square on lent tables");
+    let mut tables = vec![DIRTY; Convolution::table_len64(shape).unwrap()];
+    let lent = Convolution::cpu64_in(shape, &mut tables, &ON_POOL).unwrap();
+    assert!(convolved(&lent, &ones, None) == convolved(&conv64, &ones, None), "the 60-bit square on lent tables, on the pool");
 }
 
 // The carry through every later stretch of the CRT: all-ones products, one coefficient a stretch.
 #[test]
 fn test_products_carry_across_stretches() {
     let one_a_stretch = ON_POOL.with_cut_crt(Cut { least: 1, count: 1 });
-    for t in [one_a_stretch, one_a_stretch.with_wide(0), ON_POOL.with_cut_crt(Cut { least: 3, count: 2 })] {
+    for t in [one_a_stretch, one_a_stretch.with_wide(Some(0)), ON_POOL.with_cut_crt(Cut { least: 3, count: 2 })] {
         for k in [1usize, 2, 3, 7, 64, 301] {
             let a = vec![u64::MAX; k];
             let mut b = vec![0u64; k + 1];
@@ -2055,14 +2120,6 @@ fn test_all_ones_products_at_the_six_prime_switch() {
 }
 
 // The 60-bit tier.
-
-macro_rules! each_prime64 {
-    ($f:ident, $args:expr) => {{
-        $f::<Q1>($args);
-        $f::<Q2>($args);
-        $f::<Q3>($args);
-    }};
-}
 
 // Miller-Rabin on the first twelve primes: exact for 64-bit numbers.
 fn is_prime64(n: u64) -> bool {
@@ -2253,7 +2310,7 @@ fn steps64_are_the_network<Q: NTTPrime64>(seed: u64) {
     let large = [1usize << 13, 1 << 14, 3 << 12, 5 << 12, 7 << 11, 9 << 11, 15 << 10, 21 << 9, 25 << 9, 27 << 9, 45 << 8, 135 << 7];
     for n in sizes64(2000).into_iter().chain(large) {
         let tw = dyn_ntt_table64::<Q>(n);
-        for gates in [SERIAL, SERIAL.with_top8_min(8), SERIAL.with_top8_min(usize::MAX)] {
+        for gates in [SERIAL, SERIAL.with_top8_min(Some(8)), SERIAL.with_top8_min(None)] {
             // 8p is no operand's range, but it parts the folds 16p, 4p and 2p agree on.
             for (inverse, takes) in [(false, 16), (false, 8), (false, loaded_under(n)), (true, 4)] {
                 let x: Vec<u64> = (0..n).map(|_| word(&mut rng, takes * p)).collect();
@@ -2266,7 +2323,7 @@ fn steps64_are_the_network<Q: NTTPrime64>(seed: u64) {
                     transform64::<Q, NTTForward>(&mut want, &tw, &gates, takes);
                     run_steps64::<Q, NTTForward>(&mut got, &tw, &steps, &gates);
                 }
-                assert!(got == want, "at {n} points, backward {inverse}, from {takes}p, top8 from {}: {steps:?}", gates.top8_min());
+                assert!(got == want, "at {n} points, backward {inverse}, from {takes}p, top8 from {:?}: {steps:?}", gates.top8_min());
             }
         }
     }
@@ -2280,10 +2337,10 @@ fn test_steps64_are_the_network() {
 // With every gate open, at sizes asserted to reach each split path.
 #[test]
 fn test_split_transforms64_match() {
-    const TRIP: Tuning = SPLIT.with_trip(1 << 12);
-    let trips = [4u32, 6].map(|layers| [TRIP.with_trip_layers(layers), SPLIT.with_trip(16).with_trip_layers(layers)]).concat();
+    const TRIP: Tuning = SPLIT.with_trip(Some(1 << 12));
+    let trips = [4u32, 6].map(|layers| [TRIP.with_trip_layers(layers), SPLIT.with_trip(Some(16)).with_trip_layers(layers)]).concat();
     assert!(trips.iter().map(|t| t.trip_layers()).max() == Some(6));
-    assert!([1usize << 16, (1 << 17) / 8, (3 << 14) / 3, (15 << 14) / 15, (7 << 14) / 7].iter().all(|&block| block >= TRIP.trip() && core_splits(block, &TRIP)));
+    assert!([1usize << 16, (1 << 17) / 8, (3 << 14) / 3, (15 << 14) / 15, (7 << 14) / 7].iter().all(|&block| reaches(TRIP.trip(), block) && core_splits(block, &TRIP)));
     assert!(TRIP.cut_core.grain((1 << 18) / 16, true) < (1 << 18) / 16);
     assert!(SPLIT.cut_core.grain((1 << 17) / 8, true) < (1 << 17) / 8 && SPLIT.cut_core.grain((1 << 16) / 4, true) < (1 << 16) / 4);
     assert!(SPLIT.cut_core.grain((3 << 15) / 6, true) < (3 << 15) / 6);
@@ -2301,7 +2358,7 @@ fn test_split_transforms64_match() {
         for t in &trips {
             let mut tripped = x.clone();
             transform64::<Q1, NTTForward>(&mut tripped, &tw, t, 16);
-            assert!(tripped == got, "forward at {n} points, {} layers a trip from {}", t.trip_layers(), t.trip());
+            assert!(tripped == got, "forward at {n} points, {} layers a trip from {:?}", t.trip_layers(), t.trip());
         }
 
         let x: Vec<u64> = (0..n).map(|_| word(&mut rng, 4 * p)).collect();
@@ -2312,7 +2369,7 @@ fn test_split_transforms64_match() {
         for t in &trips {
             let mut tripped = x.clone();
             transform64::<Q1, NTTBackward>(&mut tripped, &tw, t, 16);
-            assert!(tripped == got, "backward at {n} points, {} layers a trip from {}", t.trip_layers(), t.trip());
+            assert!(tripped == got, "backward at {n} points, {} layers a trip from {:?}", t.trip_layers(), t.trip());
         }
     }
     for n in [21usize << 12, 25 << 12, 27 << 11, 45 << 11, 135 << 10] {
@@ -2342,7 +2399,7 @@ fn test_radix9_trips_leave_the_same_words() {
     for n in [9usize, 18, 9 << 6, 9 << 13, 27, 27 << 5, 27 << 12, 45, 45 << 4, 45 << 11, 135, 135 << 3, 135 << 9] {
         let tw = dyn_ntt_table64::<Q3>(n);
         for plain in [SERIAL, FINE] {
-            let tripped = plain.with_trip9(9);
+            let tripped = plain.with_trip9(Some(9));
             for (inverse, takes) in [(false, 16), (false, loaded_under(n)), (true, 4)] {
                 let x: Vec<u64> = (0..n).map(|_| word(&mut rng, takes * p)).collect();
                 let (mut want, mut got) = (x.clone(), x);
@@ -2404,7 +2461,7 @@ fn test_leaf_roots64_leave_the_same_words() {
     if !cfg!(debug_assertions) {
         sizes.extend([1 << 16, 1 << 17, 1 << 18, 3 << 16, 7 << 15, 135 << 11]);
     }
-    let tunings = [SERIAL.with_leaf64(256), SERIAL.with_leaf64(4096), SPLIT.with_leaf64(1024), SPLIT.with_leaf64(256).with_trip(256), SPLIT.with_leaf64(4096).with_trip(1 << 12).with_trip_layers(6), SPLIT.with_leaf64(1 << 30).with_trip(16).with_trip_layers(6)];
+    let tunings = [SERIAL.with_leaf64(256), SERIAL.with_leaf64(4096), SPLIT.with_leaf64(1024), SPLIT.with_leaf64(256).with_trip(Some(256)), SPLIT.with_leaf64(4096).with_trip(Some(1 << 12)).with_trip_layers(6), SPLIT.with_leaf64(1 << 30).with_trip(Some(16)).with_trip_layers(6)];
     let p = Q2::P;
     for &n in &sizes {
         let full = dyn_ntt_table64::<Q2>(n);
@@ -2445,7 +2502,7 @@ fn test_convolutions64_match_the_cyclic_sum() {
     for n in filled {
         assert!(fills64(n, &SPLIT) && !fills64(n, &SERIAL) && !fills64(n / 8, &SPLIT), "{n} points no longer fill as they go");
     }
-    const TRIP9: Tuning = SPLIT.with_trip9(9);
+    const TRIP9: Tuning = SPLIT.with_trip9(Some(9));
     let sizes = [(1usize << 14, &SERIAL), (15 << 12, &SERIAL), (15 << 13, &SPLIT), (7 << 13, &SERIAL)]
         .into_iter()
         .chain(filled.map(|n| (n, &SPLIT)))
@@ -2590,8 +2647,8 @@ fn test_ntt_product_matches_schoolbook_on_either_tier() {
     assert!(matches!(plan(reach + 1, reach + 1, &SERIAL), Ok(Plan::Wide(n)) if n == 5 << 22));
     assert_eq!(ntt_product_scratch_len(reach + 1, reach + 1, &SERIAL), Ok(4 * (5 << 22)));
     assert_eq!(ntt_product_scratch_len(reach + 1, reach + 1, &ON_POOL), Ok(6 * (5 << 22)));
-    assert_eq!(ntt_product_scratch_len(reach + 1, reach + 1, &ON_POOL.with_turn64(5 << 22)), Ok(4 * (5 << 22)));
-    assert_eq!(ntt_product_scratch_len(reach + 1, reach + 1, &ON_POOL.with_turn64((5 << 22) + 1)), Ok(6 * (5 << 22)));
+    assert_eq!(ntt_product_scratch_len(reach + 1, reach + 1, &ON_POOL.with_turn64(Some(5 << 22))), Ok(4 * (5 << 22)));
+    assert_eq!(ntt_product_scratch_len(reach + 1, reach + 1, &ON_POOL.with_turn64(Some((5 << 22) + 1))), Ok(6 * (5 << 22)));
     assert_eq!(ntt_product_scratch_len(3, 4, &SERIAL), Ok(ntt_sizes32(6, 3).unwrap().sizes().iter().sum()));
     #[cfg(target_pointer_width = "64")]
     assert_eq!(ntt_product_scratch_len(1 << 60, 1 << 60, &SERIAL), Err(NttTooLarge { coefficients: (1 << 61) - 1, terms: 1 << 60 }));
@@ -2604,7 +2661,7 @@ fn test_every_products_scratch_holds_the_device_out_of_core() {
     for len in lengths {
         let (la, lb) = (len.div_ceil(2), len / 2 + 1);
         let n = ntt_size64(len, lb).unwrap();
-        for t in [SERIAL, ON_POOL, SERIAL.with_wide(0)] {
+        for t in [SERIAL, ON_POOL, SERIAL.with_wide(Some(0))] {
             let have = ntt_product_scratch_len(la, lb, &t).unwrap();
             assert!(have >= 4 * n, "a product of {len} coefficients asks {have} words, out of core on the device takes {}", 4 * n);
         }
@@ -2624,6 +2681,280 @@ fn product_limbs(a: &[u64], b: Option<&[u64]>, on: Option<&Plan>, t: &Tuning) ->
         None => ntt_product(a, b, &mut lo, &mut mid, &mut hi, &mut scratch, t).unwrap(),
     }
     carried(&lo, &mid, &hi)
+}
+
+// A product's limbs on a plan with its tables lent, in exactly the tables and scratch asked for, all
+// dirty.
+fn lent_product_limbs(a: &[u64], b: Option<&[u64]>, t: &Tuning) -> Vec<u64> {
+    let lb = b.unwrap_or(a).len();
+    let mut tables = vec![DIRTY; Product::table_len(a.len(), lb, t).unwrap()];
+    let product = Product::new_in(a.len(), lb, &mut tables, t).unwrap();
+    let (mut limbs, mut scratch) = (vec![7u64; product.out_len()], vec![DIRTY; product.scratch_len()]);
+    match b {
+        Some(b) => product.mul(a, b, &mut limbs, &mut scratch),
+        None => product.sqr(a, &mut limbs, &mut scratch),
+    }
+    limbs
+}
+
+// How often this thread has taken tables from the process's caches.
+fn fetches() -> usize {
+    CACHE_FETCHES.with(|fetches| fetches.get())
+}
+
+// A plan on lent tables takes nothing from the process's caches, at every level and on both tiers, and
+// makes what it should; a plan on the caches does fetch. Under `SERIAL` every call runs on this thread,
+// whose fetches are the ones counted.
+#[test]
+fn test_plans_on_lent_tables_leave_the_caches_alone() {
+    let mut rng = StdRng::seed_from_u64(0x1e47);
+    let wide = SERIAL.with_wide(Some(0));
+    // The 60-bit tier's tables are whole whatever `leaf_roots64`, and the words the same.
+    let lean = wide.with_leaf_roots64(Some(0));
+    // Among them a size of every odd part of the 60-bit tier (a + b - 1 points).
+    let shapes = [(1usize, 1usize), (3, 2), (40, 9), (64, 64), (7 << 4, 1), (100, 29), (21 << 3, 1), (300, 205), (25 << 3, 1), (27 << 3, 1), (45 << 3, 1), (135 << 2, 1), (700, 300)];
+    for (la, lb) in shapes {
+        let (a, b): (Vec<u64>, Vec<u64>) = ((0..la).map(|_| edge_limb(&mut rng)).collect(), (0..lb).map(|_| edge_limb(&mut rng)).collect());
+        // The schoolbook's limbs and a carry out, which is none.
+        let (want, want_sq) = (schoolbook(&a, &b), schoolbook(&a, &a));
+        assert!(matches!(plan(la, lb, &SERIAL), Ok(Plan::Pool(..))) && matches!(plan(la, lb, &lean), Ok(Plan::Wide(..))));
+        for t in [SERIAL, wide, lean] {
+            let before = fetches();
+            assert!(lent_product_limbs(&a, Some(&b), &t) == want[..la + lb], "{la} by {lb} limbs on lent tables, {t:?}");
+            assert!(lent_product_limbs(&a, None, &t) == want_sq[..2 * la], "{la} limbs squared on lent tables, {t:?}");
+            assert!(fetches() == before, "a product on lent tables took the caches', {t:?}");
+            assert!(product_limbs(&a, Some(&b), None, &t) == want && fetches() > before, "a product on the caches' tables, {t:?}");
+        }
+
+        let shape = Shape::Linear { a: la, b: lb };
+        let sums = coefficient_sums(&a, &b, None);
+        for pool in [true, false] {
+            let mut tables = vec![DIRTY; if pool { Convolution::table_len32(shape) } else { Convolution::table_len64(shape) }.unwrap()];
+            let before = fetches();
+            let lent = if pool { Convolution::cpu32_in(shape, &mut tables, &lean) } else { Convolution::cpu64_in(shape, &mut tables, &lean) }.unwrap();
+            assert!(convolved(&lent, &a, Some(&b)) == sums && fetches() == before, "{la} by {lb} points on lent tables, {lent:?}");
+        }
+
+        // Spectra: a forward transform each, a plain and a shifted term, a product of spectra and the
+        // way back.
+        let len = la + lb;
+        let bound = Bound::Signed(170);
+        let x = [a.clone(), b.clone()];
+        let outputs = [
+            vec![BatchTerm { a: 0, b: 1, shift: 0, minus: false }, BatchTerm { a: 1, b: 1, shift: 64 * (len - (2 * lb - 1)) as u64 + 9, minus: true }],
+            vec![BatchTerm { a: 1, b: 0, shift: 37, minus: true }],
+        ];
+        for pool in [true, false] {
+            let cached = if pool { SpectrumPlan::cpu32(len, bound, &lean) } else { SpectrumPlan::cpu64(len, bound, &lean) }.unwrap();
+            let before = fetches();
+            let want = run_batch(&cached, &x, &outputs, len);
+            assert!(fetches() > before, "spectra on the caches' tables");
+            let mut tables = vec![DIRTY; if pool { SpectrumPlan::table_len32(len, bound) } else { SpectrumPlan::table_len64(len, bound) }.unwrap()];
+            let before = fetches();
+            let lent = if pool { SpectrumPlan::cpu32_in(len, bound, &mut tables, &lean) } else { SpectrumPlan::cpu64_in(len, bound, &mut tables, &lean) }.unwrap();
+            assert!(run_batch(&lent, &x, &outputs, len) == want && fetches() == before, "spectra of {len} coefficients on lent tables, {lent:?}");
+        }
+    }
+
+    // An empty product takes no tables.
+    assert_eq!(Product::table_len(0, 9, &SERIAL).unwrap(), 0);
+    assert_eq!(lent_product_limbs(&[], Some(&[1; 9]), &SERIAL), [0; 9]);
+    assert_eq!(Convolution::table_len64(Shape::Linear { a: 9, b: 0 }).unwrap(), 0);
+
+    // Tables a word short are refused when the plan is made; longer ones are taken. Seen where a panic
+    // unwinds: on WebAssembly it ends the process (the harness leaves `should_panic` tests out there too).
+    let refused = |what: &str, f: &mut dyn FnMut()| {
+        assert!(!cfg!(panic = "unwind") || std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err(), "{what} was not refused");
+    };
+    let (la, lb) = (40usize, 9usize);
+    let (a, b): (Vec<u64>, Vec<u64>) = ((0..la).map(|_| rng.gen()).collect(), (0..lb).map(|_| rng.gen()).collect());
+    let (shape, bound) = (Shape::Linear { a: la, b: lb }, Bound::Signed(170));
+    for t in [SERIAL, wide] {
+        let need = Product::table_len(la, lb, &t).unwrap();
+        let mut tables = vec![DIRTY; need + 1];
+        refused("a product's tables a word short", &mut || drop(Product::new_in(la, lb, &mut tables[..need - 1], &t)));
+        let product = Product::new_in(la, lb, &mut tables, &t).unwrap();
+        let mut limbs = vec![7u64; product.out_len()];
+        product.mul(&a, &b, &mut limbs, &mut vec![DIRTY; product.scratch_len() + 1]);
+        assert!(limbs == schoolbook(&a, &b)[..la + lb], "a product on tables a word long, {t:?}");
+    }
+    fn convolution_in(pool: bool, shape: Shape, tables: &mut [u64]) -> Result<Convolution<'_>, NttError> {
+        if pool { Convolution::cpu32_in(shape, tables, &SERIAL) } else { Convolution::cpu64_in(shape, tables, &SERIAL) }
+    }
+    fn spectra_in(pool: bool, len: usize, bound: Bound, tables: &mut [u64]) -> Result<SpectrumPlan<'_>, NttError> {
+        if pool { SpectrumPlan::cpu32_in(len, bound, tables, &SERIAL) } else { SpectrumPlan::cpu64_in(len, bound, tables, &SERIAL) }
+    }
+    for pool in [true, false] {
+        let need = if pool { Convolution::table_len32(shape) } else { Convolution::table_len64(shape) }.unwrap();
+        let mut tables = vec![DIRTY; need + 1];
+        refused("a convolution's tables a word short", &mut || drop(convolution_in(pool, shape, &mut tables[..need - 1])));
+        assert!(convolved(&convolution_in(pool, shape, &mut tables).unwrap(), &a, Some(&b)) == coefficient_sums(&a, &b, None), "a convolution on tables a word long");
+        let need = if pool { SpectrumPlan::table_len32(la, bound) } else { SpectrumPlan::table_len64(la, bound) }.unwrap();
+        let mut tables = vec![DIRTY; need + 1];
+        refused("a spectrum plan's tables a word short", &mut || drop(spectra_in(pool, la, bound, &mut tables[..need - 1])));
+        assert!(spectra_in(pool, la, bound, &mut tables).is_ok());
+    }
+}
+
+// A plan's lent tables are the same words built a prime after another and side by side on the pool,
+// each prime's and each block's in its own place, and through a plan the build goes where its work
+// puts it.
+#[test]
+fn test_lent_tables_are_built_across_the_pool() {
+    // Blocks cut apart from 64 roots: every composite size here has its blocks' tables side by side.
+    const BLOCKS: Tuning = SPLIT.with_cut_light(Cut { least: 64, count: 2 });
+    const { assert!(SPLIT.on_pool && BLOCKS.on_pool && !SERIAL.on_pool && !ON_POOL.on_pool) };
+    // The pool's primes: plans of five and of six, at sizes of every odd part.
+    let (mut fives, mut sixes) = (0, 0);
+    for n in [1usize, 2, 7, 64, 100, 3 << 6, 5 << 6, 9 << 6, 15 << 6, 27 << 6, 3000, 1 << 13, 15 << 10, 27 << 9] {
+        for bound in [Bound::Terms(n as u64), Bound::Signed(177)] {
+            let sizes = sizes32_holding(n, bound).unwrap();
+            (fives, sixes) = (fives + (sizes.cnt == 5) as usize, sixes + (sizes.cnt == 6) as usize);
+            let (mut turn, mut split) = (vec![DIRTY; sizes.points()], vec![!DIRTY; sizes.points()]);
+            let _ = (lend32(&sizes, &mut turn, &SERIAL), lend32(&sizes, &mut split, &SPLIT));
+            assert!(turn == split, "the tables of {n} coefficients under {bound:?}, {sizes:?}");
+        }
+    }
+    assert!(fives > 0 && sixes > 0, "{fives} plans of five primes, {sixes} of six");
+    // The 60-bit primes: every size to 2^13 points, the composite ones with their blocks cut apart.
+    let mut cut = 0;
+    for n in sizes64(1 << 13) {
+        let (mut turn, mut split, mut blocks) = (vec![DIRTY; 6 * n], vec![!DIRTY; 6 * n], vec![7; 6 * n]);
+        let _ = (lend64(n, &mut turn, &SERIAL), lend64(n, &mut split, &SPLIT), lend64(n, &mut blocks, &BLOCKS));
+        assert!(turn == split && turn == blocks, "the 60-bit tables of {n} points");
+        cut += (!n.is_power_of_two() && BLOCKS.cut_light.grain(n, true) < n) as usize;
+    }
+    assert!(cut > 50, "{cut} sizes with their blocks cut apart");
+
+    // Each join is reached. From one of the pool's threads, where the first of each kind is this
+    // thread's own; while it waits in one it may run another test's, so a count that must move is
+    // only held to have moved, and one that must not is read where nothing waits.
+    let joins = || TABLE_JOINS.with(|joins| joins.get());
+    rayon::scope(|_| {
+        let sizes = sizes32_holding(3000, Bound::Terms(3000)).unwrap();
+        let (one_block, three) = (1usize << 11, 3usize << 10);
+        let mut tables = vec![DIRTY; sizes.points().max(6 * three)];
+        let at = joins();
+        let _ = lend32(&sizes, &mut tables, &SERIAL);
+        let _ = lend64(three, &mut tables, &SERIAL);
+        // Under `SPLIT` these are under a light pass's grain: the primes side by side and no more.
+        assert!(SPLIT.cut_light.grain(three, true) == usize::MAX && BLOCKS.cut_light.grain(one_block, true) == 64);
+        assert!(joins() == at, "tables built in turn joined: {:?} from {at:?}", joins());
+        let _ = lend32(&sizes, &mut tables, &SPLIT);
+        assert!(joins()[0] > at[0], "a pool's primes were not built side by side");
+        let at = joins();
+        let _ = lend64(three, &mut tables, &SPLIT);
+        assert!(joins()[0] > at[0], "the 60-bit primes were not built side by side");
+        let at = joins();
+        let _ = lend64(one_block, &mut tables, &BLOCKS);
+        assert!(joins()[2] > at[2], "a block's table was not built in two");
+        let at = joins();
+        let _ = lend64(three, &mut tables, &BLOCKS);
+        assert!(joins()[1] > at[1] && joins()[2] > at[2], "a prime's blocks were not built side by side");
+    });
+
+    // Through a plan: a root counts for a part of a transform's point against the tier's floor.
+    let (la, lb) = (700usize, 300usize);
+    let shape = Shape::Linear { a: la, b: lb };
+    let (pool, wide) = (plan(la, lb, &SERIAL).unwrap(), plan(la, lb, &SERIAL.with_wide(Some(0))).unwrap());
+    let (Plan::Pool(sizes), Plan::Wide(n)) = (pool, wide) else { panic!("a plan of each tier") };
+    let t = SERIAL.with_pool_from(Some(100)).with_pool_from64(Some(50));
+    assert_eq!((pool.table_work(&t), wide.table_work(&t)), ((sizes.points() / 5, Some(100)), (3 * n / 4, Some(50))));
+    assert!(pool.table_work(&SERIAL).1.is_none() && wide.table_work(&SERIAL).1.is_none(), "a table built on the pool with no floor");
+    for (pool, floor) in [(true, sizes.points() / 5), (false, 3 * n / 4)] {
+        let words = if pool { Convolution::table_len32(shape) } else { Convolution::table_len64(shape) }.unwrap();
+        let built = |t: &Tuning| {
+            let mut tables = vec![DIRTY; words];
+            let _ = if pool { Convolution::cpu32_in(shape, &mut tables, t) } else { Convolution::cpu64_in(shape, &mut tables, t) }.unwrap();
+            tables
+        };
+        let want = built(&SERIAL);
+        // Just under its floor, on it, and from one of the pool's own threads.
+        let (under, on) = (ON_POOL.with_pool_from(Some(floor + 1)).with_pool_from64(Some(floor + 1)), ON_POOL.with_pool_from(Some(floor)).with_pool_from64(Some(floor)));
+        for t in [ON_POOL, under, on] {
+            assert!(built(&t) == want && rayon::scope(|_| built(&t)) == want, "tables built under a floor of {:?}, pool {pool}", t.pool_from());
+        }
+        // And the build is the pool's from its floor, not under it.
+        rayon::scope(|_| {
+            let at = joins();
+            assert!(built(&under) == want && built(&SERIAL) == want && joins() == at, "a build under its floor joined, pool {pool}");
+            assert!(built(&on) == want && joins()[0] > at[0], "a build on its floor stayed in turn, pool {pool}");
+        });
+    }
+}
+
+// Every plan's tables, scratch and spectra are within the lines its constants give: at each size, either
+// side of it, and at none, under every kind of bound and on and off the pool. The pool's extra is the
+// least its slope takes, and the 60-bit tier's lines end where they say.
+#[test]
+fn test_plans_are_within_their_linear_bounds() {
+    assert_eq!(least_extra32(POINTS32.0), POINTS32.1, "this target's `POINTS32.1` is not the least its slope takes");
+    assert!(least_extra32(POINTS32.0 - 1) > 1 << 16, "this target's plans are under a lower slope than `POINTS32.0`");
+    let within = |words: usize, (slope, extra): (usize, usize), l: usize| words as u64 <= slope as u64 * l as u64 + extra as u64;
+    let bounds = [Bound::Terms(1), Bound::Terms(1 << 17), Bound::Terms(1 << 40), Bound::Bits(145), Bound::Signed(150), Bound::Signed(170), Bound::Signed(177)];
+    let lengths: Vec<usize> = [0, 1].into_iter().chain(all_sizes().into_iter().chain(all_sizes64()).flat_map(|s| [s - 1, s, s + 1])).collect();
+    let (table32, scratch32) = ((Convolution::TABLE_SLOPE32, Convolution::TABLE_EXTRA32), (Convolution::SCRATCH_SLOPE32, Convolution::SCRATCH_EXTRA32));
+    let (table64, scratch64) = ((Convolution::TABLE_SLOPE64, Convolution::TABLE_EXTRA64), (Convolution::SCRATCH_SLOPE64, Convolution::SCRATCH_EXTRA64));
+    let turn64 = (Convolution::SCRATCH_TURN_SLOPE64, Convolution::SCRATCH_TURN_EXTRA64);
+    let (spectrum32, spectrum64) = ((SpectrumPlan::SPECTRUM_SLOPE32, SpectrumPlan::SPECTRUM_EXTRA32), (SpectrumPlan::SPECTRUM_SLOPE64, SpectrumPlan::SPECTRUM_EXTRA64));
+    assert_eq!((table32, (SpectrumPlan::TABLE_SLOPE32, SpectrumPlan::TABLE_EXTRA32)), (POINTS32, POINTS32));
+    assert_eq!((table64, (SpectrumPlan::TABLE_SLOPE64, SpectrumPlan::TABLE_EXTRA64), turn64, spectrum64), ((7, 6), (7, 6), (5, 4), (4, 3)));
+    let (product_tables, product_scratch) = ((Product::TABLE_SLOPE, Product::TABLE_EXTRA), (Product::SCRATCH_SLOPE, Product::SCRATCH_EXTRA));
+    assert!(product_tables.0 >= table32.0.max(table64.0) && product_tables.1 >= table32.1.max(table64.1) && product_scratch == product_tables);
+    // What is reached: plans of five and of six primes, a 60-bit scratch side by side that is past the
+    // line of one in turn, and a plan of the pool's on its line.
+    let (mut fives, mut sixes, mut apart, mut on_the_line) = (0, 0, 0, 0);
+    let in_turn = ON_POOL.with_turn64(Some(0));
+    for &n in &lengths {
+        for bound in bounds {
+            if let Some(sizes) = sizes32_holding(n, bound) {
+                assert!(within(sizes.points(), POINTS32, n), "{n} coefficients under {bound:?} on {sizes:?}");
+                (fives, sixes) = (fives + (sizes.cnt == 5) as usize, sixes + (sizes.cnt == 6) as usize);
+                on_the_line += (sizes.points() == POINTS32.0 * n + POINTS32.1) as usize;
+                let plan = SpectrumPlan::cpu32(n, bound, &ON_POOL).unwrap();
+                assert!(SpectrumPlan::table_len32(n, bound).unwrap() == sizes.points() && within(plan.spectrum_len(), spectrum32, n), "spectra of {n} coefficients under {bound:?}");
+            }
+            if let Ok(plan) = SpectrumPlan::cpu64(n, bound, &ON_POOL) {
+                let tables = SpectrumPlan::table_len64(n, bound).unwrap();
+                assert!(tables == 2 * plan.spectrum_len() && within(tables, table64, n) && within(plan.spectrum_len(), spectrum64, n), "60-bit spectra of {n} coefficients");
+            }
+        }
+        // Convolutions and products of n coefficients: L = a + b = n + 1, or n points mod z^n - 1.
+        let shapes = [Shape::Linear { a: 1, b: n }, Shape::Linear { a: n / 2 + 1, b: n - n / 2 }, Shape::Cyclic { n }];
+        for shape in shapes.into_iter().filter(|_| n > 0) {
+            let l = match shape {
+                Shape::Linear { a, b } => a + b,
+                Shape::Cyclic { n } => n,
+            };
+            for t in [SERIAL, ON_POOL, in_turn] {
+                if let Ok(conv) = Convolution::cpu32(shape, &t) {
+                    assert!(within(Convolution::table_len32(shape).unwrap(), table32, l) && within(conv.scratch_len(), scratch32, l), "{shape:?} on the pool's primes");
+                }
+                if let Ok(conv) = Convolution::cpu64(shape, &t) {
+                    assert!(within(Convolution::table_len64(shape).unwrap(), table64, l) && within(conv.scratch_len(), scratch64, l), "{shape:?} on the 60-bit primes");
+                    let turned = t == SERIAL || t == in_turn;
+                    assert!(!turned || within(conv.scratch_len(), turn64, l), "{shape:?} with its primes in turn, {t:?}");
+                    apart += (!turned && !within(conv.scratch_len(), turn64, l)) as usize;
+                }
+                if let Shape::Linear { a, b } = shape {
+                    for t in [t, t.with_wide(Some(0))] {
+                        if let Ok(product) = Product::new(a, b, &t) {
+                            let tables = Product::table_len(a, b, &t).unwrap();
+                            assert!(within(tables, product_tables, l) && within(product.scratch_len(), product_scratch, l), "a product of {a} by {b} limbs, {t:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(fives > 1000 && sixes > 1000 && apart > 100 && on_the_line > 0, "{fives} plans of five primes, {sixes} of six, {apart} apart, {on_the_line} on the line");
+    // The 60-bit tier's lines hold to their reach and not past it.
+    #[cfg(target_pointer_width = "64")]
+    {
+        let reach = POINTS64_REACH as usize;
+        assert!(within(SpectrumPlan::table_len64(reach, bounds[0]).unwrap(), table64, reach));
+        assert!(!within(SpectrumPlan::table_len64(reach + 1, bounds[0]).unwrap(), table64, reach + 1));
+    }
 }
 
 // Everything a caller can ask, as residues and limbs: what no tuning may change.
@@ -2672,6 +3003,10 @@ fn works(t: &Tuning, seed: u64) -> Vec<Vec<u64>> {
         let product = Product::new(la, lb, t).unwrap();
         let mut limbs = vec![7u64; product.out_len()];
         product.mul(&a, &b, &mut limbs, &mut vec![0u64; product.scratch_len()]);
+        // On lent tables, on the tier the tuning picks and on the 60-bit one.
+        for t in [*t, t.with_wide(Some(0))] {
+            assert!(lent_product_limbs(&a, Some(&b), &t) == limbs, "{la} by {lb} limbs on lent tables, {t:?}");
+        }
         out.push(limbs);
     }
     for shape in [Shape::Linear { a: 300, b: 77 }, Shape::Cyclic { n: 3 << 8 }, Shape::Cyclic { n: 1 << 11 }] {
@@ -2683,9 +3018,16 @@ fn works(t: &Tuning, seed: u64) -> Vec<Vec<u64>> {
         for conv in [Convolution::cpu32(shape, t).unwrap(), Convolution::cpu64(shape, t).unwrap()] {
             out.push(convolved(&conv, &a, Some(&b)).concat());
         }
+        let (mut tables32, mut tables64) = (vec![DIRTY; Convolution::table_len32(shape).unwrap()], vec![DIRTY; Convolution::table_len64(shape).unwrap()]);
+        for conv in [Convolution::cpu32_in(shape, &mut tables32, t).unwrap(), Convolution::cpu64_in(shape, &mut tables64, t).unwrap()] {
+            out.push(convolved(&conv, &a, Some(&b)).concat());
+        }
     }
     let len = 3000;
+    let bound = Bound::Signed(170);
+    let (mut tables32, mut tables64) = (vec![DIRTY; SpectrumPlan::table_len32(len, bound).unwrap()], vec![DIRTY; SpectrumPlan::table_len64(len, bound).unwrap()]);
     let mut plans = vec![SpectrumPlan::cpu32(len, Bound::Signed(170), t).unwrap(), SpectrumPlan::cpu64(len, Bound::Signed(170), t).unwrap()];
+    plans.extend([SpectrumPlan::cpu32_in(len, bound, &mut tables32, t).unwrap(), SpectrumPlan::cpu64_in(len, bound, &mut tables64, t).unwrap()]);
     if cfg!(feature = "wgpu") {
         plans.extend([SpectrumPlan::gpu32(len, Bound::Signed(170), t), SpectrumPlan::gpu64(len, Bound::Signed(170), t)].into_iter().flatten());
     }
@@ -2705,6 +3047,12 @@ fn field_parts(name: &str) -> Vec<String> {
     if SERIAL.any_named(name).is_some() { vec![name.to_string()] } else { vec![format!("{name}.least"), format!("{name}.count")] }
 }
 
+// A field set by name to a number, the greatest one standing for `None` where the field takes it.
+fn set_named(t: Tuning, name: &str, value: usize) -> Tuning {
+    let never = if value == usize::MAX { t.with_any_named(name, None) } else { None };
+    never.unwrap_or_else(|| t.with_any_named(name, Some(value)).unwrap())
+}
+
 // Every value a setter leaves gives the same results: each field at its ends and outside them, on and
 // off the pool, and random tunings.
 #[test]
@@ -2714,8 +3062,8 @@ fn test_any_tuning_gives_the_same_results() {
         ("pool_from", &[0, 100, 5000, M]),
         ("pool_from64", &[0, 100, 5000, M]),
         ("split_from", &[0, 100, 1000, M]),
-        ("wide", &[0, 1, 600, 1500]),
-        ("trip", &[0, 16, 256, 4096]),
+        ("wide", &[0, 1, 600, 1500, M]),
+        ("trip", &[0, 16, 256, 4096, M]),
         ("trip_layers", &[0, 4, 6, 8, M]),
         ("trip9", &[0, 9, 81, 4096, M]),
         ("turn64", &[0, 4096, M]),
@@ -2774,10 +3122,10 @@ fn test_any_tuning_gives_the_same_results() {
     check(SPLIT);
     rayon::scope(|_| {
         check(ON_POOL);
-        for from in [300, 5000, M] {
+        for from in [Some(300), Some(5000), Some(M), None] {
             check(ON_POOL.with_split_from(from));
         }
-        check(ON_POOL.with_pool_from(6000).with_pool_from64(6000));
+        check(ON_POOL.with_pool_from(Some(6000)).with_pool_from64(Some(6000)));
     });
     // A debug build takes each end on one of the two; release on both.
     let mut round = 0;
@@ -2788,19 +3136,19 @@ fn test_any_tuning_gives_the_same_results() {
                 if cfg!(debug_assertions) && round % 2 != which {
                     continue;
                 }
-                let mut t = base.with_any_named(name, value).unwrap();
+                let mut t = set_named(base, name, value);
                 if name.starts_with("device_") && *name != "device_from" {
-                    t = t.with_device_from(0);
+                    t = t.with_device_from(Some(0));
                 }
                 if name.ends_with("64") {
-                    t = t.with_device_wide(0);
+                    t = t.with_device_wide(Some(0));
                 }
                 if ["turn64", "leaf_roots64"].contains(name) {
-                    t = t.with_wide(0);
+                    t = t.with_wide(Some(0));
                 }
                 if paired {
                     t = t.with_prefetch_ahead(1 << 20).with_tile_ahead(64).with_cut_light(Cut { least: 16, count: 1 }).with_cut_core(Cut { least: 16, count: 1 });
-                    t = t.with_cut_stage(Cut { least: 16, count: 1 }).with_cut_last(Cut { least: 16, count: 1 }).with_trip(16);
+                    t = t.with_cut_stage(Cut { least: 16, count: 1 }).with_cut_last(Cut { least: 16, count: 1 }).with_trip(Some(16));
                 }
                 check(t);
             }
@@ -2812,14 +3160,16 @@ fn test_any_tuning_gives_the_same_results() {
         let mut t = if rng.gen() { SERIAL } else { ON_POOL };
         for name in Tuning::ALL_NAMES {
             for name in field_parts(name) {
-                let value = match rng.gen_range(0..6) {
-                    0 => 0,
-                    1 => M,
-                    2 => rng.gen_range(0..64),
-                    3 => 1usize << rng.gen_range(0..24),
+                // `None` only where the field takes it; the greatest number everywhere.
+                let value = match rng.gen_range(0..7) {
+                    0 => Some(0),
+                    1 => Some(M),
+                    2 => Some(rng.gen_range(0..64)),
+                    3 => Some(1usize << rng.gen_range(0..24)),
+                    4 => None,
                     _ => continue,
                 };
-                t = t.with_any_named(&name, value).unwrap();
+                t = t.with_any_named(&name, value).unwrap_or(t);
             }
         }
         if rng.gen() {
@@ -2833,11 +3183,11 @@ fn test_any_tuning_gives_the_same_results() {
 // A call runs where its work puts it: under `pool_from` in place, over it on the pool.
 #[test]
 fn test_a_call_is_placed_by_its_work() {
-    let t = SERIAL.with_pool_from(100).with_split_from(7);
+    let t = SERIAL.with_pool_from(Some(100)).with_split_from(Some(7));
     let pooled = t.pooled();
     assert!(!t.on_pool && !t.splits(usize::MAX - 1) && pooled.on_pool && pooled.splits(7) && !pooled.splits(6));
-    assert!(pooled.pooled() == pooled && pooled != t && [pooled.pool_from(), pooled.split_from()] == [100, 7]);
-    let whole = SERIAL.with_pool_from(0).pooled();
+    assert!(pooled.pooled() == pooled && pooled != t && [pooled.pool_from(), pooled.split_from()] == [Some(100), Some(7)]);
+    let whole = SERIAL.with_pool_from(Some(0)).pooled();
     assert!(!ON_POOL.on_pool && !ON_POOL.splits(usize::MAX - 1) && SPLIT.on_pool && SPLIT.splits(0) && whole.on_pool && !whole.splits(usize::MAX - 1));
     let here = std::thread::current().id();
     let stayed = |got: &Tuning| *got == t && std::thread::current().id() == here;
@@ -2860,10 +3210,10 @@ fn test_a_call_is_placed_by_its_work() {
         read32::<P1>(&res)
     };
     let want = run(&SERIAL);
-    let (under, over) = (ON_POOL.with_pool_from(3073), ON_POOL.with_pool_from(3072));
+    let (under, over) = (ON_POOL.with_pool_from(Some(3073)), ON_POOL.with_pool_from(Some(3072)));
     assert!(run(&under) == want && run(&over) == want && run(&SPLIT) == want && rayon::scope(|_| run(&over)) == want);
 
-    let t = SERIAL.with_pool_from(100).with_pool_from64(50).with_split_from(7);
+    let t = SERIAL.with_pool_from(Some(100)).with_pool_from64(Some(50)).with_split_from(Some(7));
     let pooled = t.pooled();
     assert!(placed(t.pool_from64, 49, &t, |got| *got == t) && placed(t.pool_from, 99, &t, |got| *got == t));
     if rayon::current_num_threads() > 1 {
@@ -2877,9 +3227,9 @@ fn test_a_call_is_placed_by_its_work() {
         read64::<Q1>(&res)
     };
     let want = run(&SERIAL);
-    let (under, over) = (ON_POOL.with_pool_from64(3073), ON_POOL.with_pool_from64(3072));
+    let (under, over) = (ON_POOL.with_pool_from64(Some(3073)), ON_POOL.with_pool_from64(Some(3072)));
     assert!(run(&under) == want && run(&over) == want && rayon::scope(|_| run(&over)) == want);
-    assert!(run(&ON_POOL.with_pool_from(usize::MAX)) == want && run(&ON_POOL.with_pool_from64(usize::MAX)) == want);
+    assert!(run(&ON_POOL.with_pool_from(None)) == want && run(&ON_POOL.with_pool_from64(None)) == want);
 
     // The plans' calls go by the same floors, each counting its own work.
     let x: Vec<u64> = (0..300).map(|_| rng.gen()).collect();
@@ -2891,7 +3241,7 @@ fn test_a_call_is_placed_by_its_work() {
         let make = |t: &Tuning| if pool { SpectrumPlan::cpu32(1024, Bound::Signed(170), t) } else { SpectrumPlan::cpu64(1024, Bound::Signed(170), t) }.unwrap();
         let want = batch(&make(&SERIAL));
         for floor in [usize::MAX, 1 << 13, 3000, 1100, 600, 300, 0] {
-            let t = ON_POOL.with_pool_from(floor).with_pool_from64(floor);
+            let t = ON_POOL.with_pool_from(Some(floor)).with_pool_from64(Some(floor));
             assert!(batch(&make(&t)) == want, "a batch at a floor of {floor}, pool {pool}");
             assert!(rayon::scope(|_| batch(&make(&t))) == want, "a batch at a floor of {floor} from a pool's thread");
         }
@@ -2907,14 +3257,14 @@ fn test_presets_names_and_ranges() {
         assert!(Tuning::preset(threads) == want, "the preset for {threads} threads");
     }
     let one = Tuning::preset(1);
-    assert!(one.pool_from() == usize::MAX && one.pool_from64() == usize::MAX && rows.iter().all(|(_, row)| !row.on_pool));
+    assert!(one.pool_from().is_none() && one.pool_from64().is_none() && one.device_from().is_none() && rows.iter().all(|(_, row)| !row.on_pool));
 
     for name in Tuning::ALL_NAMES {
         for part in field_parts(name) {
             let had = one.any_named(&part).unwrap_or_else(|| panic!("{part} names no field"));
             let set = one.with_any_named(&part, had).unwrap();
             assert!(set == one, "{part} set to what it held");
-            let moved = one.with_any_named(&part, 1 << 10).unwrap();
+            let moved = one.with_any_named(&part, Some(1 << 10)).unwrap();
             assert!(Tuning::ALL_NAMES.iter().all(|other| part.starts_with(other) || moved.any_named(other) == one.any_named(other)), "{part} moved another field");
             // A caller names the public fields alone.
             let public = Tuning::NAMES.contains(name);
@@ -2922,13 +3272,28 @@ fn test_presets_names_and_ranges() {
         }
     }
     assert!(Tuning::NAMES.len() == 15 && Tuning::ALL_NAMES.len() == 40 && Tuning::NAMES.iter().all(|name| Tuning::ALL_NAMES.contains(name)));
-    assert!(one.with_named("leaf", 1).is_none() && one.with_named("pool_from.least", 1).is_none() && one.named("cut_light").is_none());
-    assert!(one.with_named("leaf64", 1).is_none() && one.with_any_named("leaf64", 1).is_some());
+    assert!(one.with_named("leaf", Some(1)).is_none() && one.with_named("pool_from.least", Some(1)).is_none() && one.named("cut_light").is_none());
+    assert!(one.with_named("leaf64", Some(1)).is_none() && one.with_any_named("leaf64", Some(1)).is_some());
+    // A field that can be off takes `None` by name, and gives it; a plain number refuses it.
+    let takes_none = |names: &[&str]| -> Vec<String> { names.iter().flat_map(|name| field_parts(name)).filter(|part| one.with_any_named(part, None).is_some()).collect() };
+    assert_eq!(
+        takes_none(Tuning::NAMES),
+        ["pool_from", "pool_from64", "split_from", "wide", "trip", "turn64", "load_top_from", "leaf_roots64", "device_from", "device_wide", "device_memory64"]
+    );
+    assert_eq!(takes_none(Tuning::ALL_NAMES)[11..], ["trip9", "prefetch_from", "tile_ask_from", "top8_min", "device_chunk64", "device_batch64"]);
+    for part in takes_none(Tuning::ALL_NAMES) {
+        let never = one.with_any_named(&part, None).unwrap();
+        assert!(never.any_named(&part) == Some(None) && never.with_any_named(&part, Some(usize::MAX)).unwrap() != never, "{part} at never");
+    }
+    assert!(one.named("pool_from") == Some(None) && one.named("line") == Some(Some(one.line())) && one.named("lines").is_none());
 
     assert_eq!([one.with_leaf64(0).leaf64(), one.with_leaf64(5000).leaf64(), one.with_leaf64(usize::MAX).leaf64()], [4, 4096, 1 << (usize::BITS - 2)]);
     assert_eq!([one.with_crt_block(0).crt_block(), one.with_crt_block(300).crt_block(), one.with_crt_block(usize::MAX).crt_block()], [64, 256, 1024]);
     assert_eq!([one.with_leaf_log(0).leaf_log(), one.with_leaf_log(99).leaf_log()], [6, 30]);
-    assert_eq!([one.with_trip(0).trip(), one.with_top8_min(0).top8_min()], [16, 8]);
+    assert_eq!([one.with_trip(Some(0)).trip(), one.with_top8_min(Some(0)).top8_min(), one.with_trip9(Some(0)).trip9(), one.with_load_top_from(Some(0)).load_top_from()], [Some(16), Some(8), Some(9), Some(2)]);
+    assert_eq!([one.with_device_chunk64(Some(0)).device_chunk64(), one.with_device_batch64(Some(0)).device_batch64(), one.with_trip(None).trip(), one.with_device_batch64(None).device_batch64()], [Some(16), Some(1), None, None]);
+    assert!(reaches(Some(0), 0) && reaches(Some(7), 7) && !reaches(Some(8), 7) && !reaches(None, usize::MAX));
+    assert_eq!([capped(9, None), capped(9, Some(4)), capped(3, Some(4)), capped(0, Some(0))], [9, 4, 3, 0]);
     assert_eq!([one.with_line(0).line(), one.with_tile_ahead(1000).tile_ahead(), one.with_prefetch_ahead(usize::MAX).prefetch_ahead(), one.with_tile64(0).tile64()], [8, 64, 1 << 20, 1]);
     assert_eq!(one.with_cut_core(Cut { least: 0, count: 0 }).cut_core(), Cut { least: 1, count: 1 });
 
@@ -2939,9 +3304,9 @@ fn test_presets_names_and_ranges() {
         assert_eq!(format!("{row:?}"), format!("Tuning::preset({threads})"));
     }
     let (widest, row) = rows[rows.len() - 1];
-    assert_eq!(format!("{:?}", row.with_pool_from(7)), format!("Tuning::preset({widest}).with_pool_from(7)"));
-    let made = one.with_pool_from(7).with_cut_core(Cut { least: 99, count: 2 }).with_leaf64(64);
-    assert_eq!(format!("{made:?}"), "Tuning::preset(1).with_pool_from(7) cut_core=Cut { least: 99, count: 2 } leaf64=64");
+    assert_eq!(format!("{:?}", row.with_pool_from(Some(7))), format!("Tuning::preset({widest}).with_pool_from(Some(7))"));
+    let made = one.with_pool_from(Some(7)).with_cut_core(Cut { least: 99, count: 2 }).with_leaf64(64);
+    assert_eq!(format!("{made:?}"), "Tuning::preset(1).with_pool_from(Some(7)) cut_core=Cut { least: 99, count: 2 } leaf64=64");
 }
 
 // The tier boundary is `wide`.
@@ -2950,10 +3315,10 @@ fn test_the_tier_boundary_is_the_tunings() {
     let (la, lb) = (300usize, 200usize);
     let (len, size) = (la + lb - 1, ntt_size64(la + lb - 1, lb).unwrap());
     assert!(matches!(plan(la, lb, &SERIAL), Ok(Plan::Pool(..))));
-    assert!(matches!(plan(la, lb, &SERIAL.with_wide(len + 1)), Ok(Plan::Pool(..))));
-    assert!(matches!(plan(la, lb, &SERIAL.with_wide(len)), Ok(Plan::Wide(n)) if n == size));
-    assert_eq!(ntt_product_scratch_len(la, lb, &SERIAL.with_wide(0)), Ok(4 * size));
-    assert_eq!(ntt_product_scratch_len(la, lb, &ON_POOL.with_wide(0)), Ok(6 * size));
+    assert!(matches!(plan(la, lb, &SERIAL.with_wide(Some(len + 1))), Ok(Plan::Pool(..))));
+    assert!(matches!(plan(la, lb, &SERIAL.with_wide(Some(len))), Ok(Plan::Wide(n)) if n == size));
+    assert_eq!(ntt_product_scratch_len(la, lb, &SERIAL.with_wide(Some(0))), Ok(4 * size));
+    assert_eq!(ntt_product_scratch_len(la, lb, &ON_POOL.with_wide(Some(0))), Ok(6 * size));
     assert_eq!(ntt_product_scratch_len(la, lb, &SERIAL), Ok(ntt_sizes32(len, lb).unwrap().sizes().iter().sum()));
 
     let mut rng = StdRng::seed_from_u64(0x71e2);
@@ -2964,7 +3329,7 @@ fn test_the_tier_boundary_is_the_tunings() {
             let len = la + other.map_or(la, |b| b.len()) - 1;
             for wide in [0, len, len + 1, usize::MAX] {
                 for base in [SERIAL, SPLIT] {
-                    let t = base.with_wide(wide);
+                    let t = base.with_wide(Some(wide));
                     assert!(product_limbs(&a, other, None, &t) == want, "{la} by {} limbs with the boundary at {wide}", len + 1 - la);
                 }
             }
@@ -2980,7 +3345,7 @@ mod device {
     use super::*;
     use crate::gpu;
 
-    pub(super) const DEVICE: Tuning = SERIAL.with_device_from(0).with_device_layers(4).with_device_group(256).with_device_columns(32).with_device_int64(1);
+    pub(super) const DEVICE: Tuning = SERIAL.with_device_from(Some(0)).with_device_layers(4).with_device_group(256).with_device_columns(32).with_device_int64(1);
 
     pub(super) fn here(test: &str) -> bool {
         match gpu::adapter() {
@@ -3135,7 +3500,7 @@ mod device {
         let mut rng = StdRng::seed_from_u64(seed ^ P::P as u64);
         let p = P::P;
         // The CPU's without its fused load, which leaves other lazy words.
-        let cpu = SERIAL.with_load_top_from(usize::MAX);
+        let cpu = SERIAL.with_load_top_from(None);
         let limb = |rng: &mut StdRng| match rng.gen_range(0..8) {
             0 => 0,
             1 => u64::MAX,
@@ -3216,6 +3581,10 @@ mod device {
             assert!(device_limbs(&a, Some(&b), &t) == schoolbook(&a, &b), "{la} by {lb} limbs, {t:?}");
             assert!(device_limbs(&a, None, &t) == schoolbook(&a, &a), "{la} limbs squared, {t:?}");
             assert!(product_limbs(&a, Some(&b), None, &t) == schoolbook(&a, &b), "{la} by {lb} limbs through ntt_product");
+            // A plan with its tables lent goes to the device as any other.
+            let ran = gpu::PRODUCTS.get();
+            assert!(lent_product_limbs(&a, Some(&b), &t) == schoolbook(&a, &b)[..la + lb], "{la} by {lb} limbs on a plan with lent tables");
+            assert!(gpu::PRODUCTS.get() == ran + 1, "a product on a plan with lent tables did not reach the device");
         }
         let lens: &[usize] = if cfg!(debug_assertions) { &[1 << 11, 3000] } else { &[1 << 14, 3 << 14, 5 << 14, 100_000, 1 << 18] };
         for &l in lens {
@@ -3232,8 +3601,13 @@ mod device {
         let (a, b): (Vec<u64>, Vec<u64>) = ((0..300).map(|_| rng.gen()).collect(), (0..200).map(|_| rng.gen()).collect());
         gpu::DECLINE.set(true);
         let got = [product_limbs(&a, Some(&b), None, &DEVICE), product_limbs(&a, None, None, &DEVICE)];
+        // On a plan with lent tables the CPU runs it on those: nothing from the caches.
+        let (fetched, ran) = (fetches(), gpu::PRODUCTS.get());
+        let lent = [lent_product_limbs(&a, Some(&b), &DEVICE), lent_product_limbs(&a, None, &DEVICE)];
+        let stayed = fetches() == fetched && gpu::PRODUCTS.get() == ran;
         gpu::DECLINE.set(false);
         assert!(got == [schoolbook(&a, &b), schoolbook(&a, &a)], "a declined product");
+        assert!(lent == [&schoolbook(&a, &b)[..500], &schoolbook(&a, &a)[..600]] && stayed, "a declined product on lent tables");
     }
 
     // The 60-bit device arithmetic and butterflies against the CPU's, word for word, in both word
@@ -3353,14 +3727,14 @@ mod device {
     }
 
     pub(super) const DEVICE64: Tuning = SERIAL
-        .with_device_from(0)
-        .with_device_wide(0)
+        .with_device_from(Some(0))
+        .with_device_wide(Some(0))
         .with_device_layers64(2)
         .with_device_group64(256)
         .with_device_columns64(16)
         .with_device_native64(1)
         .with_device_trip64(27)
-        .with_device_batch64(1 << 10);
+        .with_device_batch64(Some(1 << 10));
 
     fn transforms64_agree<Q: NTTPrime64>((sizes, tunings, seed): (&[usize], &[Tuning], u64)) {
         let mut rng = StdRng::seed_from_u64(seed ^ Q::P);
@@ -3491,8 +3865,8 @@ mod device {
             DEVICE64.with_device_native64(0),
             DEVICE64.with_device_trip64(7),
             DEVICE64.with_device_trip64(135),
-            DEVICE64.with_top8_min(8),
-            DEVICE64.with_top8_min(usize::MAX),
+            DEVICE64.with_top8_min(Some(8)),
+            DEVICE64.with_top8_min(None),
         ];
         let small = sizes64(2000);
         let large = [1usize << 14, 1 << 15, 1 << 17, 3 << 14, 5 << 13, 7 << 13, 9 << 12, 15 << 12, 21 << 11, 25 << 11, 27 << 11, 45 << 10, 135 << 9];
@@ -3593,6 +3967,13 @@ mod device {
             assert!(device64_limbs(&a, Some(&b), &t) == schoolbook(&a, &b), "{la} by {lb} limbs, {t:?}");
             assert!(device64_limbs(&a, None, &t) == schoolbook(&a, &a), "{la} limbs squared, {t:?}");
             assert!(product_limbs(&a, Some(&b), None, &t) == schoolbook(&a, &b), "{la} by {lb} limbs through ntt_product");
+            // A plan with its tables lent, of the pool's primes or the 60-bit ones, goes to the device
+            // as any other.
+            for t in [t, t.with_wide(Some(0))] {
+                let ran = gpu::PRODUCTS.get();
+                assert!(lent_product_limbs(&a, Some(&b), &t) == schoolbook(&a, &b)[..la + lb], "{la} by {lb} limbs on a plan with lent tables, {t:?}");
+                assert!(gpu::PRODUCTS.get() == ran + 1, "a product on a plan with lent tables did not reach the device, {t:?}");
+            }
         }
         let lens: &[usize] = if cfg!(debug_assertions) { &[1 << 11, 3000] } else { &[1 << 14, 3 << 14, 5 << 14, 100_000, 1 << 18] };
         for &l in lens {
@@ -3600,9 +3981,9 @@ mod device {
             let want = wide_limbs(&a, Some(&b));
             assert!(device64_limbs(&a, Some(&b), &DEVICE64) == want, "{l} by {} limbs", b.len());
             assert!(device64_limbs(&a, None, &DEVICE64) == wide_limbs(&a, None), "{l} limbs squared");
-            assert!(product_limbs(&a, Some(&b), None, &DEVICE.with_device_wide(usize::MAX)) == want, "the 30-bit tier on the device");
-            assert!(product_limbs(&a, Some(&b), None, &DEVICE.with_device_wide(0)) == want, "the 60-bit tier on the device");
-            assert!(product_limbs(&a, Some(&b), None, &DEVICE.with_wide(0).with_device_wide(0)) == want, "the 60-bit tier on both");
+            assert!(product_limbs(&a, Some(&b), None, &DEVICE.with_device_wide(None)) == want, "the 30-bit tier on the device");
+            assert!(product_limbs(&a, Some(&b), None, &DEVICE.with_device_wide(Some(0))) == want, "the 60-bit tier on the device");
+            assert!(product_limbs(&a, Some(&b), None, &DEVICE.with_wide(Some(0)).with_device_wide(Some(0))) == want, "the 60-bit tier on both");
         }
     }
 
@@ -3612,8 +3993,14 @@ mod device {
         let (a, b): (Vec<u64>, Vec<u64>) = ((0..300).map(|_| rng.gen()).collect(), (0..200).map(|_| rng.gen()).collect());
         gpu::DECLINE.set(true);
         let got = [product_limbs(&a, Some(&b), None, &DEVICE64), product_limbs(&a, None, None, &DEVICE64)];
+        // On a plan of the 60-bit tier with lent tables the CPU runs it on those.
+        let wide = DEVICE64.with_wide(Some(0));
+        let (fetched, ran) = (fetches(), gpu::PRODUCTS.get());
+        let lent = [lent_product_limbs(&a, Some(&b), &wide), lent_product_limbs(&a, None, &wide)];
+        let stayed = fetches() == fetched && gpu::PRODUCTS.get() == ran;
         gpu::DECLINE.set(false);
         assert!(got == [schoolbook(&a, &b), schoolbook(&a, &a)], "a declined product");
+        assert!(lent == [&schoolbook(&a, &b)[..500], &schoolbook(&a, &a)[..600]] && stayed, "a declined product on lent 60-bit tables");
     }
 
     // Products held as rows (small `device_chunk64`) and out of core (small `device_memory64`) against
@@ -3631,27 +4018,27 @@ mod device {
             let mut shapes = Vec::new();
             for rows in [2, 16, 135, n / 16] {
                 for batch in [1, 4, usize::MAX] {
-                    shapes.push(DEVICE64.with_device_chunk64(n / rows).with_device_batch64(batch));
+                    shapes.push(DEVICE64.with_device_chunk64(Some(n / rows)).with_device_batch64(Some(batch)));
                 }
             }
             for row in [n / 4, 256, 16] {
-                shapes.push(DEVICE64.with_device_memory64(64 * row));
+                shapes.push(DEVICE64.with_device_memory64(Some(64 * row)));
             }
             for t in &shapes {
                 assert!(device64_limbs(&a, Some(&b), t) == want, "{l} by {} limbs at {n} points, {t:?}", b.len());
                 assert!(device64_limbs(&a, None, t) == square, "{l} limbs squared at {n} points, {t:?}");
             }
             for row in [n / 4, 16] {
-                let t = DEVICE64.with_device_memory64(64 * row);
+                let t = DEVICE64.with_device_memory64(Some(64 * row));
                 assert!(device64_limbs_in(&a, Some(&b), &t, 4) == want, "{l} by {} limbs at {n} points in 4n words, {t:?}", b.len());
             }
         }
         let (a, b): (Vec<u64>, Vec<u64>) = ((0..3000).map(|_| rng.gen()).collect(), (0..40).map(|_| rng.gen()).collect());
         let want = wide_limbs(&a, Some(&b));
         for rows in [2, 16] {
-            let t = DEVICE64.with_device_chunk64(4096 / rows);
+            let t = DEVICE64.with_device_chunk64(Some(4096 / rows));
             assert!(device64_limbs(&a, Some(&b), &t) == want, "3000 by 40 limbs, {t:?}");
-            assert!(device64_limbs(&a, Some(&b), &t.with_device_memory64(64 * 4096 / rows)) == want, "3000 by 40 limbs out of core, {t:?}");
+            assert!(device64_limbs(&a, Some(&b), &t.with_device_memory64(Some(64 * 4096 / rows))) == want, "3000 by 40 limbs out of core, {t:?}");
         }
         use gpu::reached64::*;
         let seen = gpu::REACHED64.get();
@@ -3781,7 +4168,7 @@ mod device {
 
         for (len, pool) in [(5000usize, true), (5000, false), (15 << 9, true), (45 << 7, false), (1 << 14, true)] {
             let (x, y, z): (Vec<u64>, Vec<u64>, Vec<u64>) = ((0..len / 3).map(|_| rng.gen::<u64>() >> 8).collect(), (0..len / 4).map(|_| rng.gen::<u64>() >> 8).collect(), (0..len / 10).map(|_| rng.gen::<u64>() >> 8).collect());
-            let (bound, cpu) = (Bound::Bits(176), SERIAL.with_load_top_from(usize::MAX));
+            let (bound, cpu) = (Bound::Bits(176), SERIAL.with_load_top_from(None));
             let (on, off) = match pool {
                 true => (SpectrumPlan::gpu32(len, bound, &DEVICE_BOTH), SpectrumPlan::cpu32(len, bound, &cpu)),
                 false => (SpectrumPlan::gpu64(len, bound, &DEVICE_BOTH), SpectrumPlan::cpu64(len, bound, &cpu)),
@@ -3879,17 +4266,17 @@ mod device {
             return;
         }
         let mut rng = StdRng::seed_from_u64(0xca7);
-        let rows = DEVICE64.with_device_chunk64(1 << 10).with_device_batch64(16);
-        let out_of_core = rows.with_device_memory64(1 << 16);
+        let rows = DEVICE64.with_device_chunk64(Some(1 << 10)).with_device_batch64(Some(16));
+        let out_of_core = rows.with_device_memory64(Some(1 << 16));
         let ways = [(DEVICE64, 0, 0), (DEVICE64, 1, 1), (rows, 0, 2), (DEVICE64, 2, 2), (out_of_core, 0, 3), (out_of_core, 1, 3), (DEVICE64, 3, 3)];
         for (la, lb) in [(5000usize, 4000usize), (3000, 3000), (7, 1)] {
             let operands = [(vec![u64::MAX; la], vec![u64::MAX; lb]), ((0..la).map(|_| rng.gen()).collect(), (0..lb).map(|_| rng.gen()).collect())];
             for (a, b) in &operands {
                 let want = schoolbook(a, b)[..la + lb].to_vec();
                 for &(t, oom, way) in &ways {
-                    for t in [t, t.with_wide(0)] {
+                    for t in [t, t.with_wide(Some(0))] {
                         let product = Product::new(la, lb, &t).unwrap();
-                        assert_eq!(product.scratch_len(), Product::new(la, lb, &t.with_device_from(usize::MAX)).unwrap().scratch_len());
+                        assert_eq!(product.scratch_len(), Product::new(la, lb, &t.with_device_from(None)).unwrap().scratch_len());
                         let mut got = vec![3u64; product.out_len()];
                         gpu::OOM64.set(oom);
                         gpu::MODE64.set(u32::MAX);
@@ -3952,7 +4339,7 @@ mod device {
         }
         let shape = Shape::Linear { a: 5000, b: 4000 };
         let (x, y) = (limbs(&mut rng, 5000), limbs(&mut rng, 4000));
-        let tight = Convolution::gpu64(shape, &DEVICE64.with_device_memory64(1 << 16)).unwrap();
+        let tight = Convolution::gpu64(shape, &DEVICE64.with_device_memory64(Some(1 << 16))).unwrap();
         assert!(convolved(&tight, &x, Some(&y)) == convolved(&Convolution::cpu64(shape, &SERIAL).unwrap(), &x, Some(&y)), "out of core on the device");
         let conv = Convolution::gpu32(shape, &DEVICE).unwrap();
         let (mut lo, mut mid, mut hi) = (vec![0u64; conv.len()], vec![0u64; conv.len()], vec![0u64; conv.len()]);
@@ -3968,7 +4355,7 @@ mod device {
             cpu.mul(&a, &b, &mut want, &mut vec![0u64; cpu.scratch_len()]);
             for t in [DEVICE, DEVICE64] {
                 let product = Product::new(la, lb, &t).unwrap();
-                assert_eq!(product.scratch_len(), Product::new(la, lb, &t.with_device_from(usize::MAX)).unwrap().scratch_len());
+                assert_eq!(product.scratch_len(), Product::new(la, lb, &t.with_device_from(None)).unwrap().scratch_len());
                 let mut got = vec![3u64; product.out_len()];
                 product.mul(&a, &b, &mut got, &mut vec![9u64; product.scratch_len()]);
                 assert!(got == want, "a product of {la} by {lb} limbs on the device, {t:?}");
@@ -4024,7 +4411,7 @@ mod files {
             let (a, b): (Vec<u64>, Vec<u64>) = ((0..la).map(|_| rng.gen()).collect(), (0..lb).map(|_| rng.gen()).collect());
             put(&dir.at("a"), &a);
             put(&dir.at("b"), &b);
-            for t in [SERIAL, SERIAL.with_wide(0), ON_POOL] {
+            for t in [SERIAL, SERIAL.with_wide(Some(0)), ON_POOL] {
                 let product = Product::new(la, lb, &t).unwrap();
                 let mut want = vec![0u64; product.out_len()];
                 product.mul(&a, &b, &mut want, &mut vec![0u64; product.scratch_len()]);

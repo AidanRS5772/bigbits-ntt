@@ -2,8 +2,8 @@
 
 The gaps with no plan of their own. The larger pieces have theirs: `bigbits.md`, `cubecl.md`
 and `cuda.md`. The root README's "Not done" is the caller's short form of this list. The API and
-the feature set are final for now (2026-11-30), so anything here that a caller would see waits
-on that.
+the feature set are final for now (2026-11-30, widened by the user on 2026-12-01 and 2026-12-02),
+so anything here that a caller would see waits on that.
 
 ## Targets
 
@@ -18,6 +18,17 @@ on that.
 
 - **A twisted radix-7 stage**, which odd parts 35 and 105 would need.
 - **More trips**: a radix-5 stage and its thirds (45, 135), or a radix-7 stage and a top pass.
+- **A short form of the 60-bit tier's lent tables**, as `leaf_roots64` is to the cached ones: a
+  lent plan's tables are whole (48 bytes a point, against the 30-bit tier's 8 a point a prime),
+  and a caller short of memory has only the cached short ones. It would need the leaves' roots
+  made in memory the caller lends too, where today they are in a thread's buffer.
+- **The lent tables' counts on the M1.** What a root of a plan's lent tables counts for against
+  the pool's floor (`TABLES32`, `TABLES64`) was measured on the i7 alone
+  (`guides/tuning.md`, `--work tables`).
+- **Tables written past the cache.** A build past it is bound by memory, on the pool and nearly
+  so on one thread (about 10 GB/s written on the i7, where a plain copy is 14): the pool gains
+  at most 1.15 times on the 30-bit tier there and 1.3 to 1.8 on the 60-bit tier. Stores that
+  skip the cache are untried; a 60-bit layer reads back the half it has just written.
 - **A single-prime level of the API** (one prime's transform and convolution) on primes a caller
   chooses, and convolutions of small signed coefficients on fewer primes. A single-prime level on
   the crate's own primes was built and removed on 2026-11-29 (`design/history.md`).
@@ -29,7 +40,13 @@ on that.
   tested but not timed against a bus.
 - **A spectrum past the device's memory** (held as rows, as a product is). Today
   `device_storage` is a `Device` error there.
-- **Lent tables on the device** (`cpu32_in` has no GPU form).
+- **Lent tables on the device.** The device makes and keeps its own, and its calls allocate: a
+  plan with lent tables that the tuning sends there runs as any other (the user's decision,
+  2026-12-02).
+- **The 30-bit tier's device tables made on the device**, as the 60-bit tier's are. Today their
+  first words are the host's cache's, built there once a size and sent (`design/gpu.md` 3). The
+  other way round, the host's tables built on the device, was timed and dropped
+  (`design/history.md`).
 - **A carrying CRT on the device**, which would bring a third of the bytes down.
 - **Twiddles made on the way.** The first backward pass and the first forward pass after a trip
   read their twiddles at about twice the cost of the other passes. Making them on the way, or the

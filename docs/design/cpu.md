@@ -101,6 +101,30 @@ against the crate's 1.0200: the pool of eight does less work and was kept.
 balanced product ends at 9·2^21 coefficients, the longest size six primes have; one with few
 terms, which five hold, goes to 15·2^21. Past that the 60-bit tier takes it.
 
+**A plan's points are under a line.** A caller whose memory is sized when it is compiled (BigBits'
+static integers) needs every buffer bounded by a line in its lengths, and sizes chosen by cost
+have no such line by construction: a prime may run well past the length. So the line is proved.
+A plan for n coefficients, whatever its bound, has at most `POINTS32.0 · n + POINTS32.1` points
+in all: 8n + 120 under the M1's table, 8n + 248 under the i7's, 9n + 39 under WebAssembly's,
+each extra the least its slope takes. (One slope lower is no line: 7 takes an extra of
+15,728,633 under the i7's table, and 8 one of 4,194,296 under WebAssembly's, whose 27-sizes are
+priced out.) `POINTS32` sits beside each target's `NTT_COSTS` in `preset.rs`, and `size.rs`
+proves it when the crate is built:
+
+- the size choice is `const fn`s (`candidates`, `size_among`, `found32`), the ones `ntt_sizes32`
+  runs, so the proof and the choice cannot differ;
+- a prime's size changes only where n passes one of the pool's 150 sizes, and a line is
+  tightest at the first n past one, so those n, with none and one, are all there is to try;
+- a plan is some five of the primes or the six cheapest, so at each n the five largest sizes
+  and the six cheapest are tried, which covers every bound without the bound's logic;
+- a cyclic plan has five or six primes at n, under the slope.
+
+A cost table that breaks its constants does not compile. Tables and scratch are a word a point
+and a spectrum half, which is what the public constants say (`TABLE_SLOPE32`, `SCRATCH_SLOPE32`,
+`SPECTRUM_SLOPE32`); `test_plans_are_within_their_linear_bounds` holds the plans' real lengths
+to them. Most plans are well under: over every N by N product to 2^22 limbs under the i7's
+table the tables take at most 7.25 words a limb of a + b, and 5.95 on average.
+
 ### 2.3 Arithmetic
 
 **A product by a known factor** (a twiddle, a CRT constant) is one of two forms, and which is
@@ -183,8 +207,19 @@ is the front of the table for 2^(k+1). A table for n points is n pairs.
 
 Tables are built when first needed, by doubling (each stretch of powers is the stretch before
 times the base, so a vector takes several at once), and kept for the process in one cache a
-prime behind a reader-writer lock: a product's primes run on whichever threads take them. A
-`Convolution::cpu32_in` builds its tables in memory the caller lends instead.
+prime behind a reader-writer lock: a product's primes run on whichever threads take them.
+
+Every plan has a form on tables built in memory the caller lends instead (`Product::new_in`,
+`Convolution::cpu32_in`, `SpectrumPlan::cpu32_in`): a prime's table is its transform's length
+in words (`SliceNTTTwidles`), one prime's after another's, built when the plan is made. The plan
+carries them untyped (`Lent::Pool`) and each prime's call takes its own; the cache is neither
+read nor grown (`test_plans_on_lent_tables_leave_the_caches_alone` counts the fetches), and off
+the pool nothing is allocated (`tests/no_heap.rs`). The build is 0.54 to 0.59 ns a point on the
+i7 from 2^12 points, against a convolution's 8.5 to 12: 5 to 6% of a plan used once
+(`profile_tables`), where a fetch from the cache is 35 to 63 ns. It is placed as a call is
+(section 5): where it is, a prime after another, or on the pool with the primes side by side
+(`build32`), which gains 1.1 to 1.5 times while the tables are in the cache and at most 1.15
+past it, where five or six threads writing at once are bound by memory.
 
 ### 2.6 The CRT
 
@@ -334,12 +369,45 @@ and each leaf makes its own roots in its thread's buffer. The same words, 12 to 
 root a point at about 16 instructions, where a leaf does about 5 a point a layer); a product of
 2^24 limbs on one thread holds 2.18 GB where it held 3.77. Calls on files always run with it.
 
+**Lent tables** (`Product::new_in`, `Convolution::cpu64_in`, `SpectrumPlan::cpu64_in`). A
+transform of n = odd·2^k points has `odd` blocks under its outer stage, each with its own twist
+and so its own table, and no pass reads past a block's 2^k roots. So a prime's lent tables are
+exactly n roots, block i's at `[i·2^k..][..2^k]` (`SliceNTTTwidles64`): 2n words a prime and 6n a
+plan, with no map and nothing shared between sizes. Each is filled as the cache's is
+(`fill_core64`, with its roots a layer on the stack, not in a `Vec`). They are whole whatever
+`leaf_roots64`: `with_tables64!` takes a lent table before it asks about short ones, so a lent
+plan touches neither the cache nor a thread's leaf buffer. A short lent form is not built
+(`plans/open.md`). The build is 2.1 to 2.9 ns a point on the i7, against a convolution's 27 to
+38 from 2^14 points: 6 to 10% of a plan used once (`profile_tables`). The cache's fetch is a
+lookup a block, so 62 ns at a power of two and 12.5 µs at 135·2^11, still under a thousandth of
+that convolution.
+
+On the pool (section 5) the three primes' tables are built side by side, each prime's blocks
+side by side while a run of them is over a light pass's grain (`cut_light`, `fill_blocks64`),
+and a block's table over that grain in two: its top layer beside the layers under it, which are
+as many roots (`fill_core64_cut`). A layer is not cut further, since each half of one is made
+from the half before it. The cut inside a table is what a power of two has, being one block: its
+build gains 1.4 to 1.9 times with it where the three primes alone gave 1.0 to 1.7. On the i7
+each preset's build is 1.15 to 3.1 times faster than one thread's from its floor with the calls
+apart, most at composite sizes in the cache (3.1 at 15·2^13 points on twelve threads), and 1.3
+to 1.8 past the cache, where the build writes at about 10 GB/s and memory bounds it. The cache's
+own build (`fill_core64`) is never joined: it runs under the cache's lock.
+
 ### 3.6 Sizes
 
 `ntt_size64` takes the least size at or above the length, with no cost table: a mixed size costs
 2 to 9% more a point than a power of two, and the least size is the cheapest for what just fits
-it at every length this tier serves. Each odd part beyond 1, 3, 5, 9 and 15 was built and timed
-against padding to the sizes above it (`profile_sizes64`):
+it at every length this tier serves.
+
+The least size is within a ninth of the length (the widest gap is 9·2^k to 10·2^k), so this
+tier's buffers are under lines too, the same on every target: for n coefficients, tables and
+scratch side by side (6 words a point) under 7n + 6, scratch with the primes in turn (4) under
+5n + 4, a spectrum (3) under 4n + 3. They hold to 135·2^38 coefficients, where the sizes thin
+out (the primes share only 2^41, and the next size is 21·2^41), and are proved when the crate is
+built as the pool's are (`size.rs`, `POINTS64_REACH`).
+
+Each odd part beyond 1, 3, 5, 9 and 15 was built and timed against padding to the sizes above it
+(`profile_sizes64`):
 
 - **7**: 2.5 to 9% faster than either neighbour on one thread, 4 to 18% on the pool from about
   half a million limbs.
@@ -453,8 +521,9 @@ which is a term's time against a forward transform's.
 The crate runs on the calling thread unless the tuning says otherwise, call by call, and one
 function decides (`placed` in `lib.rs`). Each call hands it its work in the points its transforms
 go over: a transform of n points is n, a convolution 3n, a square 2n, a product its primes'
-convolutions together. Under the tier's floor (`pool_from`, `pool_from64`) the call runs where
-it is and nothing splits. Over it the call runs on rayon's pool: taken there once from a thread
+convolutions together, and building a plan's lent tables their roots over `TABLES32` (5) or
+`TABLES64` (4), counts measured on the i7 (`guides/tuning.md`). Under the tier's floor
+(`pool_from`, `pool_from64`) the call runs where it is and nothing splits. Over it the call runs on rayon's pool: taken there once from a thread
 outside it, or run in place from one of its threads.
 
 On the pool a product's primes and a convolution's two forward transforms always run side by

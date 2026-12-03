@@ -1,0 +1,299 @@
+//! A plan on lent tables takes nothing from the heap: every level of the API and both tiers, off the
+//! pool, as a caller with only the stack calls it. Through the public names alone, and in a binary of
+//! its own, because the count is the process's allocator's.
+
+use bigbits_ntt::{Bound, Convolution, Product, Shape, Sign, SpectrumPlan, Tuning};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+// The system's allocator, counting each thread's calls for memory.
+struct Counting;
+
+thread_local! {
+    // Made when the thread is, with nothing to drop: reading it allocates nothing.
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn count() {
+    let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+}
+
+// SAFETY: every call is the system allocator's own.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count();
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count();
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+// How often `work` asked for memory, on this thread.
+fn allocations(work: impl FnOnce()) -> usize {
+    let before = ALLOCATIONS.with(Cell::get);
+    work();
+    ALLOCATIONS.with(Cell::get) - before
+}
+
+// What a buffer the crate fills holds before the call, and what a table holds before it is built.
+const DIRTY: u64 = 0x5ca7_c4ed_5ca7_c4ed;
+
+// One thread's preset on each tier: the pool is never touched and nothing goes to a GPU.
+fn tiers() -> [Tuning; 2] {
+    [Tuning::preset(1).with_wide(None), Tuning::preset(1).with_wide(Some(0))]
+}
+
+// Dense limbs, every one its own.
+fn limbs(len: usize, seed: u64) -> Vec<u64> {
+    let mut state = seed;
+    (0..len)
+        .map(|_| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            state ^ state >> 29
+        })
+        .collect()
+}
+
+// Operands to 2^14 limbs, where the crate's speed is judged, and small ones.
+const SHAPES: [(usize, usize); 6] = [(1, 1), (9, 40), (300, 700), (2000, 2100), (5000, 5003), (1 << 14, 1 << 14)];
+
+#[test]
+fn the_count_sees_an_allocation() {
+    assert!(allocations(|| drop(std::hint::black_box(Vec::<u64>::with_capacity(100)))) > 0);
+    assert_eq!(
+        allocations(|| {
+            std::hint::black_box([0u64; 100]);
+        }),
+        0
+    );
+    // A plan on the process's tables builds them: a size no other test here has.
+    let (a, mut out) = (limbs(3 << 9, 1), vec![0u64; 3 << 10]);
+    for tuning in tiers() {
+        let mut scratch = vec![0u64; Product::new(3 << 9, 3 << 9, &tuning).unwrap().scratch_len()];
+        assert!(allocations(|| Product::new(3 << 9, 3 << 9, &tuning).unwrap().sqr(&a, &mut out, &mut scratch)) > 0, "{tuning:?}");
+    }
+}
+
+#[test]
+fn products_on_lent_tables_take_no_heap() {
+    for (la, lb) in SHAPES {
+        let (a, b) = (limbs(la, 3), limbs(lb, 5));
+        for tuning in tiers() {
+            let cached = Product::new(la, lb, &tuning).unwrap();
+            let (mut want, mut want_sq) = (vec![DIRTY; la + lb], vec![DIRTY; 2 * la]);
+            let mut scratch = vec![DIRTY; cached.scratch_len().max(Product::new(la, la, &tuning).unwrap().scratch_len())];
+            cached.mul(&a, &b, &mut want, &mut scratch);
+            Product::new(la, la, &tuning).unwrap().sqr(&a, &mut want_sq, &mut scratch);
+
+            let mut tables = vec![DIRTY; Product::table_len(la, lb, &tuning).unwrap().max(Product::table_len(la, la, &tuning).unwrap())];
+            let (mut got, mut got_sq) = (vec![DIRTY; la + lb], vec![DIRTY; 2 * la]);
+            let made = allocations(|| {
+                let product = Product::new_in(la, lb, &mut tables, &tuning).unwrap();
+                product.mul(&a, &b, &mut got, &mut scratch);
+                let square = Product::new_in(la, la, &mut tables, &tuning).unwrap();
+                square.sqr(&a, &mut got_sq, &mut scratch);
+            });
+            assert_eq!(made, 0, "a product of {la} by {lb} limbs on lent tables allocated, {tuning:?}");
+            assert!(got == want && got_sq == want_sq && got.iter().any(|&limb| limb != DIRTY), "{la} by {lb} limbs, {tuning:?}");
+        }
+    }
+}
+
+// A convolution and a square on `conv`, into `out` (six runs of its length).
+fn convolve(conv: &Convolution, x: &[u64], y: &[u64], out: &mut [u64], scratch: &mut [u64]) {
+    let mut runs = out.chunks_exact_mut(conv.len());
+    let mut next = || runs.next().unwrap();
+    conv.mul(x, y, next(), next(), next(), scratch).unwrap();
+    conv.sqr(x, next(), next(), next(), scratch).unwrap();
+}
+
+#[test]
+fn convolutions_on_lent_tables_take_no_heap() {
+    let tuning = Tuning::preset(1);
+    for (la, lb) in SHAPES {
+        let (x, y) = (limbs(la, 7), limbs(lb, 11));
+        for pool in [true, false] {
+            let cyclic = if pool { Convolution::cyclic_len32(la.max(lb)) } else { Convolution::cyclic_len64(la.max(lb)) }.unwrap();
+            // A square of x is as long as x by x, so the linear shape is the square's.
+            for shape in [Shape::Linear { a: la, b: la }, Shape::Cyclic { n: cyclic }] {
+                let y = if matches!(shape, Shape::Linear { .. }) { &limbs(la, 11) } else { &y };
+                let cached = if pool { Convolution::cpu32(shape, &tuning) } else { Convolution::cpu64(shape, &tuning) }.unwrap();
+                let (mut want, mut got) = (vec![DIRTY; 6 * cached.len()], vec![DIRTY; 6 * cached.len()]);
+                let mut scratch = vec![DIRTY; cached.scratch_len()];
+                convolve(&cached, &x, y, &mut want, &mut scratch);
+
+                let mut tables = vec![DIRTY; if pool { Convolution::table_len32(shape) } else { Convolution::table_len64(shape) }.unwrap()];
+                let made = allocations(|| {
+                    let lent = if pool { Convolution::cpu32_in(shape, &mut tables, &tuning) } else { Convolution::cpu64_in(shape, &mut tables, &tuning) }.unwrap();
+                    convolve(&lent, &x, y, &mut got, &mut scratch);
+                });
+                assert_eq!(made, 0, "{shape:?} on lent tables allocated, on the {} primes", if pool { "pool's" } else { "60-bit" });
+                assert!(got == want && got.iter().any(|&limb| limb != DIRTY), "{shape:?}");
+            }
+        }
+    }
+}
+
+// Everything a spectrum plan does, on `plan`: a sum of a plain and a shifted, subtracted term; a
+// product of two spectra; a square, read as a band. Spectra in `store` (three of them), the
+// coefficients into `out` (nine runs of the plan's length).
+fn spectra(plan: &SpectrumPlan, x: &[u64], y: &[u64], store: &mut [u64], out: &mut [u64]) {
+    let len = plan.len();
+    let mut stores = store.chunks_exact_mut(plan.spectrum_len());
+    let (of_x, of_y, third) = (stores.next().unwrap(), stores.next().unwrap(), stores.next().unwrap());
+    let mut runs = out.chunks_exact_mut(len);
+    let mut next = || runs.next().unwrap();
+    let (fx, fy) = (plan.forward(x, of_x), plan.forward(y, of_y));
+
+    let mut sum = plan.zeroed(&mut *third);
+    sum.mul_add(&fx, &fy);
+    sum.mul_add_shifted(&fx, &fy, 64 * 3 + 5, Sign::Minus);
+    plan.invert(sum, next(), next(), next()).unwrap();
+
+    let mut both = plan.forward(x, &mut *third);
+    both.mul_assign(&fy);
+    plan.invert(both, next(), next(), next()).unwrap();
+
+    let mut square = plan.forward(x, &mut *third);
+    square.square();
+    plan.invert_band(square, 2, &mut next()[..len - 2], &mut next()[..len - 2], &mut next()[..len - 2]).unwrap();
+}
+
+#[test]
+fn spectra_on_lent_tables_take_no_heap() {
+    let tuning = Tuning::preset(1);
+    let bound = Bound::Signed(170);
+    for (la, lb) in SHAPES {
+        let (x, y) = (limbs(la, 13), limbs(lb, 17));
+        // Room for x y three limbs up, and for x squared (x is the shorter).
+        let len = la + lb + 3;
+        for pool in [true, false] {
+            let cached = if pool { SpectrumPlan::cpu32(len, bound, &tuning) } else { SpectrumPlan::cpu64(len, bound, &tuning) }.unwrap();
+            let mut store = vec![DIRTY; 3 * cached.spectrum_len()];
+            let (mut want, mut got) = (vec![DIRTY; 9 * len], vec![DIRTY; 9 * len]);
+            spectra(&cached, &x, &y, &mut store, &mut want);
+
+            let mut tables = vec![DIRTY; if pool { SpectrumPlan::table_len32(len, bound) } else { SpectrumPlan::table_len64(len, bound) }.unwrap()];
+            store.fill(DIRTY);
+            let made = allocations(|| {
+                let lent = if pool { SpectrumPlan::cpu32_in(len, bound, &mut tables, &tuning) } else { SpectrumPlan::cpu64_in(len, bound, &mut tables, &tuning) }.unwrap();
+                spectra(&lent, &x, &y, &mut store, &mut got);
+            });
+            assert_eq!(made, 0, "spectra of {len} coefficients on lent tables allocated, on the {} primes", if pool { "pool's" } else { "60-bit" });
+            assert!(got == want && got.iter().any(|&limb| limb != DIRTY), "spectra of {len} coefficients");
+        }
+    }
+}
+
+// K rows of N words and E more, one after another: memory of the form K N + E, which is what a caller
+// whose sizes are const generics can have on the stack (an array's length cannot be worked out from N,
+// but a count of rows that does not depend on it can be).
+#[repr(C)]
+struct Words<const N: usize, const K: usize, const E: usize> {
+    rows: [[u64; N]; K],
+    extra: [u64; E],
+}
+
+impl<const N: usize, const K: usize, const E: usize> Words<N, K, E> {
+    const fn new() -> Self {
+        Words { rows: [[DIRTY; N]; K], extra: [DIRTY; E] }
+    }
+
+    fn words(&mut self) -> &mut [u64] {
+        // SAFETY: `repr(C)` over nothing but `u64`s, so K N + E of them with no padding, all this
+        // borrow's.
+        unsafe { std::slice::from_raw_parts_mut((self as *mut Self).cast::<u64>(), K * N + E) }
+    }
+}
+
+// The product of two N-limb integers with everything on the stack, sized by `Product`'s constants
+// (`a + b` is 2 N): its limbs, and how often it asked for memory.
+fn product_on_the_stack<const N: usize>(a: &[u64; N], b: &[u64; N], tuning: &Tuning) -> ([[u64; N]; 2], usize) {
+    let mut tables = Words::<N, { 2 * Product::TABLE_SLOPE }, { Product::TABLE_EXTRA }>::new();
+    let mut scratch = Words::<N, { 2 * Product::SCRATCH_SLOPE }, { Product::SCRATCH_EXTRA }>::new();
+    let mut out = [[DIRTY; N]; 2];
+    let made = allocations(|| {
+        let product = Product::new_in(N, N, tables.words(), tuning).unwrap();
+        product.mul(a, b, out.as_flattened_mut(), scratch.words());
+    });
+    (out, made)
+}
+
+// The same through a `Convolution` of the pool's primes: the coefficients' low words.
+fn convolution_on_the_stack<const N: usize>(x: &[u64; N], y: &[u64; N], tuning: &Tuning) -> ([[u64; N]; 2], usize) {
+    let mut tables = Words::<N, { 2 * Convolution::TABLE_SLOPE32 }, { Convolution::TABLE_EXTRA32 }>::new();
+    let mut scratch = Words::<N, { 2 * Convolution::SCRATCH_SLOPE32 }, { Convolution::SCRATCH_EXTRA32 }>::new();
+    let (mut lo, mut mid, mut hi) = ([[DIRTY; N]; 2], [[DIRTY; N]; 2], [[DIRTY; N]; 2]);
+    let made = allocations(|| {
+        let conv = Convolution::cpu32_in(Shape::Linear { a: N, b: N }, tables.words(), tuning).unwrap();
+        let len = conv.len();
+        conv.mul(x, y, &mut lo.as_flattened_mut()[..len], &mut mid.as_flattened_mut()[..len], &mut hi.as_flattened_mut()[..len], scratch.words()).unwrap();
+    });
+    (lo, made)
+}
+
+// And through spectra of the 60-bit primes, of 2 N coefficients, with the primes in turn.
+fn spectra_on_the_stack<const N: usize>(x: &[u64; N], y: &[u64; N], tuning: &Tuning) -> ([[u64; N]; 2], usize) {
+    let mut tables = Words::<N, { 2 * SpectrumPlan::TABLE_SLOPE64 }, { SpectrumPlan::TABLE_EXTRA64 }>::new();
+    let mut of_x = Words::<N, { 2 * SpectrumPlan::SPECTRUM_SLOPE64 }, { SpectrumPlan::SPECTRUM_EXTRA64 }>::new();
+    let mut of_y = Words::<N, { 2 * SpectrumPlan::SPECTRUM_SLOPE64 }, { SpectrumPlan::SPECTRUM_EXTRA64 }>::new();
+    let (mut lo, mut mid, mut hi) = ([[DIRTY; N]; 2], [[DIRTY; N]; 2], [[DIRTY; N]; 2]);
+    let made = allocations(|| {
+        let plan = SpectrumPlan::cpu64_in(2 * N, Bound::Terms(N as u64), tables.words(), tuning).unwrap();
+        let fy = plan.forward(y, of_y.words());
+        let mut product = plan.forward(x, of_x.words());
+        product.mul_assign(&fy);
+        plan.invert(product, lo.as_flattened_mut(), mid.as_flattened_mut(), hi.as_flattened_mut()).unwrap();
+    });
+    (lo, made)
+}
+
+fn on_the_stack<const N: usize>() {
+    let (a, b): ([u64; N], [u64; N]) = (limbs(N, 19).try_into().unwrap(), limbs(N, 23).try_into().unwrap());
+    let mut low = Vec::new();
+    for tuning in tiers() {
+        let cached = Product::new(N, N, &tuning).unwrap();
+        let mut want = vec![DIRTY; 2 * N];
+        cached.mul(&a, &b, &mut want, &mut vec![DIRTY; cached.scratch_len()]);
+        let (got, made) = product_on_the_stack(&a, &b, &tuning);
+        assert_eq!(made, 0, "a product of {N} limbs on the stack allocated, {tuning:?}");
+        assert!(got.as_flattened() == want, "a product of {N} limbs on the stack, {tuning:?}");
+        // A coefficient's low word is the same on either tier.
+        let conv = Convolution::cpu64(Shape::Linear { a: N, b: N }, &tuning).unwrap();
+        let (mut lo, mut mid, mut hi) = (vec![DIRTY; 2 * N - 1], vec![DIRTY; 2 * N - 1], vec![DIRTY; 2 * N - 1]);
+        conv.mul(&a, &b, &mut lo, &mut mid, &mut hi, &mut vec![DIRTY; conv.scratch_len()]).unwrap();
+        low = lo;
+    }
+    let tuning = Tuning::preset(1);
+    let (got, made) = convolution_on_the_stack(&a, &b, &tuning);
+    assert_eq!(made, 0, "a convolution of {N} points on the stack allocated");
+    assert!(got.as_flattened()[..2 * N - 1] == low, "a convolution of {N} points on the stack");
+    let (got, made) = spectra_on_the_stack(&a, &b, &tuning);
+    assert_eq!(made, 0, "spectra of {N} points on the stack allocated");
+    assert!(got.as_flattened()[..2 * N - 1] == low && got[1][N - 1] == 0, "spectra of {N} points on the stack");
+}
+
+// As a caller whose memory is sized when it is compiled calls it: N a const generic, every buffer
+// K N + E words by the plans' constants.
+#[test]
+fn plans_sized_by_their_constants_run_on_the_stack() {
+    on_the_stack::<1>();
+    on_the_stack::<7>();
+    on_the_stack::<64>();
+    on_the_stack::<1000>();
+}

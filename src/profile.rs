@@ -258,6 +258,19 @@ fn profile_tables() {
         let fetch = best(|| { black_box(dyn_ntt_table32::<P1>(black_box(n))); });
         println!("{n:>9} {build:>12.3} {conv:>14.3} {:>9.1}% {fetch:>16.1}", 100.0 * build / (build + conv));
     }
+    // The 60-bit tier's lent tables: a table a block, so sizes of one block and of many.
+    println!("\n== tables (Q1), {}", lanes_in_use());
+    println!("{:>9} {:>12} {:>14} {:>10} {:>16}", "points", "build ns/pt", "convolve ns/pt", "build %", "cached fetch ns");
+    for n in [1usize << 10, 1 << 12, 15 << 10, 1 << 16, 7 << 14, 15 << 14, 135 << 11, 1 << 20] {
+        let (a, b) = (limbs(n / 2, 1), limbs(n / 2, 2));
+        let mut table = vec![0u64; 2 * n];
+        let build = best(|| { black_box(SliceNTTTwidles64::<Q1>::build(black_box(&mut table))); }) / n as f64;
+        let tw = SliceNTTTwidles64::<Q1>::build(&mut table);
+        let (mut res, mut second) = (vec![0u64; n], vec![0u64; n]);
+        let conv = best(|| ntt_convolution64::<Q1>(black_box(&a), &b, &mut res, &tw, &mut second, &SERIAL)) / n as f64;
+        let fetch = best(|| { black_box(dyn_ntt_table64::<Q1>(black_box(n))); });
+        println!("{n:>9} {build:>12.3} {conv:>14.3} {:>9.1}% {fetch:>16.1}", 100.0 * build / (build + conv));
+    }
     control();
 }
 
@@ -439,12 +452,15 @@ fn profile_cache() {
 }
 
 // Profiles run under the one-thread preset, and for the pool every call on it (or NTT_GATES=preset),
-// then NTT_TUNE's fields.
+// then NTT_TUNE's fields: `name=number`, or `name=never` for a field that can be off.
 fn tuned(mut tuning: Tuning) -> Tuning {
     for field in std::env::var("NTT_TUNE").unwrap_or_default().split(',').filter(|field| !field.is_empty()) {
         let (name, value) = field.split_once('=').unwrap_or_else(|| panic!("NTT_TUNE: {field:?} is not name=value"));
-        let value = value.parse().unwrap_or_else(|_| panic!("NTT_TUNE: {value:?} is not a number"));
-        tuning = tuning.with_any_named(name, value).unwrap_or_else(|| panic!("NTT_TUNE: {name:?} names no field of a tuning"));
+        let value = match value {
+            "never" => None,
+            number => Some(number.parse().unwrap_or_else(|_| panic!("NTT_TUNE: {value:?} is not a number or `never`"))),
+        };
+        tuning = tuning.with_any_named(name, value).unwrap_or_else(|| panic!("NTT_TUNE: {name:?} names no field of a tuning that takes {value:?}"));
     }
     tuning
 }
@@ -453,7 +469,7 @@ static OPEN: LazyLock<Tuning> = LazyLock::new(|| {
     if std::env::var("NTT_GATES").is_ok_and(|gates| gates == "preset") {
         return tuned(Tuning::preset(rayon::current_num_threads()));
     }
-    tuned(Tuning::preset(1).with_pool_from(0).with_pool_from64(0).with_split_from(1 << 14)).pooled()
+    tuned(Tuning::preset(1).with_pool_from(Some(0)).with_pool_from64(Some(0)).with_split_from(Some(1 << 14))).pooled()
 });
 
 fn five_bufs(n: usize) -> Vec<(Vec<u32>, Vec<u32>)> {
@@ -539,7 +555,7 @@ fn profile_one() {
             let (a, b) = (limbs(n, 1), limbs(n, 2));
             let len = 2 * n - 1;
             let tuning = if kind.ends_with("_gated") { *OPEN } else { *SERIAL };
-            let tuning = if kind.starts_with("pool") { tuning.with_wide(usize::MAX) } else { tuning };
+            let tuning = if kind.starts_with("pool") { tuning.with_wide(None) } else { tuning };
             let mut scratch = vec![0u64; ntt_product_scratch_len(n, n, &tuning).unwrap()];
             let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
             best(|| ntt_product(black_box(&a), Some(&b), &mut lo, &mut mid, &mut hi, &mut scratch, &tuning).unwrap())
@@ -616,7 +632,7 @@ fn profile_one() {
         "pool_carried" | "pool_carried_gated" | "wide_carried" | "wide_carried_gated" => {
             let (a, b) = (limbs(n, 1), limbs(n, 2));
             let tuning = if kind.ends_with("_gated") { *OPEN } else { *SERIAL };
-            let tuning = if kind.starts_with("pool") { tuning.with_wide(usize::MAX) } else { tuning.with_wide(0) };
+            let tuning = if kind.starts_with("pool") { tuning.with_wide(None) } else { tuning.with_wide(Some(0)) };
             let product = Product::new(n, n, &tuning).unwrap();
             let mut scratch = vec![0u64; product.scratch_len()];
             let mut out = vec![0u64; product.out_len()];
@@ -627,7 +643,7 @@ fn profile_one() {
             let (a, b) = (limbs(n, 1), limbs(n, 2));
             let len = 2 * n - 1;
             let tuning = if kind.ends_with("_gated") { *OPEN } else { *SERIAL };
-            let tuning = if kind.starts_with("pool") { tuning.with_wide(usize::MAX) } else { tuning.with_wide(0) };
+            let tuning = if kind.starts_with("pool") { tuning.with_wide(None) } else { tuning.with_wide(Some(0)) };
             let mut scratch = vec![0u64; ntt_product_scratch_len(n, n, &tuning).unwrap()];
             let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
             let mut out = vec![0u64; 2 * n];
@@ -648,8 +664,8 @@ fn profile_one() {
         "device_product" | "device_product64" => {
             let (a, b) = (limbs(n, 1), limbs(n, 2));
             let len = 2 * n - 1;
-            let tuning = SERIAL.with_device_from(0);
-            let tuning = if kind == "device_product64" { tuning.with_device_wide(0) } else { tuning };
+            let tuning = SERIAL.with_device_from(Some(0));
+            let tuning = if kind == "device_product64" { tuning.with_device_wide(Some(0)) } else { tuning };
             assert!(super::gpu::adapter().is_some(), "no device to time");
             let mut scratch = vec![0u64; ntt_product_scratch_len(n, n, &tuning).unwrap()];
             let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
@@ -658,8 +674,8 @@ fn profile_one() {
         #[cfg(feature = "wgpu")]
         "device_carried" | "device_carried64" => {
             let (a, b) = (limbs(n, 1), limbs(n, 2));
-            let tuning = SERIAL.with_device_from(0);
-            let tuning = if kind == "device_carried64" { tuning.with_device_wide(0) } else { tuning };
+            let tuning = SERIAL.with_device_from(Some(0));
+            let tuning = if kind == "device_carried64" { tuning.with_device_wide(Some(0)) } else { tuning };
             assert!(super::gpu::adapter().is_some(), "no device to time");
             let product = Product::new(n, n, &tuning).unwrap();
             let (mut out, mut scratch) = (vec![0u64; product.out_len()], vec![0u64; product.scratch_len()]);

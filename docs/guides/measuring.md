@@ -46,7 +46,8 @@ NTT_ONE=device_product NTT_N=1048576 cargo test --release --features wgpu profil
 - `NTT_GATES=preset` (the preset of the pool's width) or `NTT_GATED=1` (every call on the pool,
   pieces split from 2^14 points); without either, the one-thread preset.
 - `NTT_TUNE="leaf64=1024,cut_core.least=8192"`: any fields by name, the crate's own too, so one
-  build compares two values of a field.
+  build compares two values of a field. A field that can be off takes `never`
+  (`NTT_TUNE=wide=never`).
 - `NTT_LANES_CAP=1`: a lane (a word) at a time, so one build compares two forms.
 - The lazy networks' kinds (`forward`, `backward` and their `64`s) are called directly from the
   test thread. `forward64` hands the network values under 16p, so a change to the stage a product

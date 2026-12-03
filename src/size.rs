@@ -21,6 +21,7 @@ pub const NTT_MAX_LEN: usize = 1 << 23;
 pub(crate) const NTT_MAX_TWOS32: usize = 24;
 
 use super::preset::NTT_COSTS;
+pub(crate) use super::preset::POINTS32;
 #[cfg(test)]
 pub(crate) use super::preset::{POOL_COST_BOUND, POOL_SIX_PRIME_LENGTHS};
 
@@ -60,33 +61,130 @@ pub fn ntt_cost(size: usize) -> u64 {
 // (cost, points, odd part, twos).
 type Candidate = (u64, usize, usize, usize);
 
-fn least_twos(n: usize, odd: usize) -> u32 {
-    let need = n.div_ceil(odd).max(1);
+// The choice of sizes is `const`: the proof of the plans' linear bounds, below, runs it when the crate
+// is built.
+const fn least_twos(n: usize, odd: usize) -> u32 {
+    let need = n.div_ceil(odd);
+    let need = if need == 0 { 1 } else { need };
     usize::BITS - (need - 1).leading_zeros()
 }
 
 // For each odd part, the least size reaching n and the one above.
-fn candidates(n: usize) -> [Candidate; 2 * NTT_ODD_PARTS.len()] {
+const fn candidates(n: usize) -> [Candidate; 2 * NTT_ODD_PARTS.len()] {
     let mut out = [(u64::MAX, 0, 0, usize::MAX); 2 * NTT_ODD_PARTS.len()];
-    for (part, odd) in NTT_ODD_PARTS.into_iter().enumerate() {
-        let least = least_twos(n, odd) as usize;
-        for (slot, twos) in (least..least + 2).enumerate() {
+    let mut part = 0;
+    while part < NTT_ODD_PARTS.len() {
+        let (odd, least) = (NTT_ODD_PARTS[part], least_twos(n, NTT_ODD_PARTS[part]) as usize);
+        let mut slot = 0;
+        while slot < 2 {
+            let twos = least + slot;
             if twos <= NTT_MAX_TWOS32 {
                 out[2 * part + slot] = (cost_at(part, twos), odd << twos, odd, twos);
             }
+            slot += 1;
         }
+        part += 1;
     }
     out
 }
 
-// The cheapest a prime with these powers in P - 1 has; the smaller between equals.
-fn size_among(candidates: &[Candidate], exp: [usize; NTT_RADIX_CNT]) -> Option<(u64, usize)> {
-    candidates
-        .iter()
-        .filter(|&&(_, _, odd, twos)| twos <= exp[0] && odd_part_fits(odd, exp))
-        .min()
-        .map(|&(cost, size, _, _)| (cost, size))
+// The cheapest a prime with these powers in P - 1 has; the smaller between equals (a size is one odd
+// part and one count of twos, so no two candidates are the same).
+const fn size_among(candidates: &[Candidate; 2 * NTT_ODD_PARTS.len()], exp: [usize; NTT_RADIX_CNT]) -> Option<(u64, usize)> {
+    let mut best: Option<(u64, usize)> = None;
+    let mut at = 0;
+    while at < candidates.len() {
+        let (cost, size, odd, twos) = candidates[at];
+        if twos <= exp[0] && odd_part_fits(odd, exp) {
+            best = match best {
+                Some((least, held)) if least < cost || (least == cost && held < size) => best,
+                _ => Some((cost, size)),
+            };
+        }
+        at += 1;
+    }
+    best
 }
+
+// Each pool prime's cheapest size for n points as (cost, size, prime), cheapest first and the larger
+// prime first among equals, and how many have one.
+const fn found32(n: usize) -> ([(u64, usize, usize); NTT_POOL_CNT], usize) {
+    let candidates = candidates(n);
+    let mut found = [(0u64, 0usize, 0usize); NTT_POOL_CNT];
+    let (mut cnt, mut idx) = (0, 0);
+    while idx < NTT_POOL_CNT {
+        if let Some((cost, size)) = size_among(&candidates, NTT_POOL_EXP[idx]) {
+            // Into its place among those before it: at most eight.
+            let mut at = cnt;
+            while at > 0 && (cost < found[at - 1].0 || (cost == found[at - 1].0 && NTT_POOL[idx] > NTT_POOL[found[at - 1].2])) {
+                found[at] = found[at - 1];
+                at -= 1;
+            }
+            found[at] = (cost, size, idx);
+            cnt += 1;
+        }
+        idx += 1;
+    }
+    (found, cnt)
+}
+
+// The most points a plan for n coefficients has, whatever its bound: `sizes32_holding` takes some five
+// primes or the six cheapest, so the five largest sizes or those six. `None` where fewer than five primes
+// have a size.
+const fn most_points32(n: usize) -> Option<usize> {
+    let (found, cnt) = found32(n);
+    if cnt < NTT_MIN_PRIMES {
+        return None;
+    }
+    let mut taken = [false; NTT_POOL_CNT];
+    let (mut five, mut round) = (0, 0);
+    while round < NTT_MIN_PRIMES {
+        let (mut most, mut at) = (cnt, 0);
+        while at < cnt {
+            if !taken[at] && (most == cnt || found[at].1 > found[most].1) {
+                most = at;
+            }
+            at += 1;
+        }
+        taken[most] = true;
+        five += found[most].1;
+        round += 1;
+    }
+    let (mut six, mut at) = (0, 0);
+    while cnt >= NTT_MAX_PRIMES && at < NTT_MAX_PRIMES {
+        six += found[at].1;
+        at += 1;
+    }
+    Some(if six > five { six } else { five })
+}
+
+// The excess of a plan's points over `slope` times its coefficients, at its most over every length: the
+// least `extra` the slope takes. A prime's size only changes where n passes a size, and a line is least
+// at the first n past one, so those n (and none, which plans as one point) are all there is to try.
+pub(crate) const fn least_extra32(slope: usize) -> usize {
+    let (mut most, mut part, mut twos) = (0u64, 0, 0);
+    while part <= NTT_ODD_PARTS.len() {
+        // No coefficients and one, then the first n past each size.
+        let n = if part == NTT_ODD_PARTS.len() { twos } else { (NTT_ODD_PARTS[part] << twos) + 1 };
+        if let Some(points) = most_points32(n) {
+            let over = (points as u64).saturating_sub(slope as u64 * n as u64);
+            most = if over > most { over } else { most };
+        }
+        twos += 1;
+        if twos > if part == NTT_ODD_PARTS.len() { 1 } else { NTT_MAX_TWOS32 } {
+            (part, twos) = (part + 1, 0);
+        }
+    }
+    most as usize
+}
+
+// **The 30-bit tier's linear bound**, proved for this target's cost table when the crate is built: a
+// plan for n coefficients has at most `POINTS32.0 * n + POINTS32.1` points, whatever its bound. Its
+// tables and its scratch are that many words and a spectrum half. A cyclic plan has every prime at n.
+const _: () = {
+    assert!(NTT_MAX_PRIMES <= POINTS32.0);
+    assert!(least_extra32(POINTS32.0) <= POINTS32.1, "a plan of the pool's has more points than this target's `POINTS32` allows");
+};
 
 /// A product too large for the tier asked: too few primes have a transform of `coefficients`
 /// points, or their product cannot hold a coefficient of `terms` terms.
@@ -331,17 +429,8 @@ pub fn ntt_sizes32(n: usize, terms: usize) -> Result<NttSizes, NttTooLarge> {
 // `ntt_sizes32` under any bound: `None` past the pool's reach.
 pub(crate) fn sizes32_holding(n: usize, bound: Bound) -> Option<NttSizes> {
     // Each prime's size, cheapest first, the larger prime first among equals.
-    let candidates = candidates(n);
-    let mut found = [(0u64, 0usize, 0usize); NTT_POOL_CNT];
-    let mut cnt = 0;
-    for (idx, &exp) in NTT_POOL_EXP.iter().enumerate() {
-        if let Some((cost, size)) = size_among(&candidates, exp) {
-            found[cnt] = (cost, size, idx);
-            cnt += 1;
-        }
-    }
-    let found = &mut found[..cnt];
-    found.sort_unstable_by_key(|&(cost, _, idx)| (cost, std::cmp::Reverse(NTT_POOL[idx])));
+    let (found, cnt) = found32(n);
+    let found = &found[..cnt];
 
     let take = |mask: u32| {
         let mut sizes = NttSizes { cnt: 0, primes: [0; NTT_MAX_PRIMES], sizes: [0; NTT_MAX_PRIMES] };
@@ -454,15 +543,81 @@ pub fn ntt_size64(n: usize, terms: usize) -> Result<usize, NttTooLarge> {
 }
 
 pub(crate) fn size64_holding(n: usize, bound: Bound) -> Option<usize> {
-    let least = NTT_ODD_PARTS64
-        .iter()
-        .filter_map(|&odd| {
-            let twos = least_twos(n, odd);
-            (twos as usize <= NTT_MAX_TWOS64).then(|| odd.checked_mul(1usize.checked_shl(twos)?)).flatten()
-        })
-        .min();
-    least.filter(|_| bound.held_by(MODULUS64))
+    least_size64(n).filter(|_| bound.held_by(MODULUS64))
 }
+
+// The least of the 60-bit tier's sizes with n points, where there is one.
+const fn least_size64(n: usize) -> Option<usize> {
+    let (mut least, mut part): (Option<usize>, usize) = (None, 0);
+    while part < NTT_ODD_PARTS64.len() {
+        let twos = least_twos(n, NTT_ODD_PARTS64[part]);
+        let size = match 1usize.checked_shl(twos) {
+            Some(two) if twos as usize <= NTT_MAX_TWOS64 => NTT_ODD_PARTS64[part].checked_mul(two),
+            _ => None,
+        };
+        least = match (least, size) {
+            (Some(held), Some(size)) if size < held => Some(size),
+            (None, size) => size,
+            _ => least,
+        };
+        part += 1;
+    }
+    least
+}
+
+/// The 60-bit tier's lines, each a (slope, extra): a plan for n coefficients, of a size of s points,
+/// has its words within `slope * n + extra`. Its tables and its scratch with the primes side by side
+/// are 6 s words, its scratch with them in turn 4 s, a spectrum 3 s. A size is within a ninth of the
+/// one under it, so a seventh more than the points does; the extra is a plan for no coefficients,
+/// which is a plan for one point.
+pub(crate) const TABLE_POINTS64: (usize, usize) = (7, 6);
+pub(crate) const TURN_POINTS64: (usize, usize) = (5, 4);
+pub(crate) const SPECTRUM_POINTS64: (usize, usize) = (4, 3);
+
+// Each with its words a point.
+const POINTS64: [(usize, (usize, usize)); 3] = [(6, TABLE_POINTS64), (4, TURN_POINTS64), (3, SPECTRUM_POINTS64)];
+
+/// The coefficients to which those hold: the tier's sizes are that close to here and thin out above
+/// (the next is 21 2^41), as its primes share only 2^41. About 3.7 10^13.
+pub(crate) const POINTS64_REACH: u64 = 135 << 38;
+
+// Whether a plan for n coefficients is within them, or past their reach or the tier's.
+const fn within64(n: usize) -> bool {
+    let size = match least_size64(n) {
+        Some(size) if n as u64 <= POINTS64_REACH => size as u64,
+        _ => return true,
+    };
+    let mut at = 0;
+    while at < POINTS64.len() {
+        let (words, (slope, extra)) = POINTS64[at];
+        if words as u64 * size > slope as u64 * n as u64 + extra as u64 {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+// **The 60-bit tier's linear bounds**, proved when the crate is built, as the pool's are: at no
+// coefficients, at one, and at the first n past each size a `usize` holds.
+const _: () = {
+    assert!(within64(0) && within64(1));
+    let mut part = 0;
+    while part < NTT_ODD_PARTS64.len() {
+        let mut twos = 0;
+        while twos <= NTT_MAX_TWOS64 as u32 {
+            let size = match 1usize.checked_shl(twos) {
+                Some(two) => NTT_ODD_PARTS64[part].checked_mul(two),
+                None => None,
+            };
+            if let Some(size) = size {
+                assert!(size == usize::MAX || within64(size + 1), "a 60-bit plan has more points than `POINTS64` allows");
+            }
+            twos += 1;
+        }
+        part += 1;
+    }
+};
 
 pub(crate) fn cyclic64(n: usize, bound: Bound) -> Result<(), NttError> {
     match size_parts64(n) {

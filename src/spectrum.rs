@@ -8,10 +8,11 @@ use super::field::{
     shoup_under, size_parts64, splat2, with_ntt_prime, Kernel64, Lanes, Lanes64, Modulus, NTTPrime32, NTTPrime64, NTTPrimeFn, On, Red,
     Reduce, Shoup, NTT_ODD_PARTS64, Q1, Q2, Q3,
 };
-use super::size::{Bound, NttError, NttSizes, NTT_MAX_PRIMES};
+use super::size::{Bound, NttError, NttSizes, NTT_MAX_PRIMES, POINTS32, SPECTRUM_POINTS64, TABLE_POINTS64};
 use super::transform::{each_stretch, pass64, pool_grain, stretches, transform32, transform64, under, Reduced, Shared, BLOCK_RESIDUES, ODD_MAX};
 use super::twiddles::{
-    factor_of, factors, lend32, ntt_root32, ntt_root64, scale, times_steps64, with_tables32, with_tables64, LentTables32, NTTBackward,
+    factor_of, factors, ntt_root32, ntt_root64, scale, times_steps64, with_tables32, with_tables64, Lent, LentTables32, LentTables64,
+    NTTBackward,
 };
 use super::{gpu_here, join, placed, Device, Tuning};
 use std::marker::PhantomData;
@@ -63,7 +64,7 @@ pub struct SpectrumPlan<'t> {
     min_len: usize,
     bound: Bound,
     device: Device,
-    lent: Option<[LentTables32<'t>; NTT_MAX_PRIMES]>,
+    lent: Option<Lent<'t>>,
     tuning: Tuning,
 }
 
@@ -103,17 +104,64 @@ impl SpectrumPlan<'static> {
     /// The `u64` words of tables [`cpu32_in`](SpectrumPlan::cpu32_in) takes for these: a
     /// transform's length for each prime.
     pub fn table_len32(min_len: usize, bound: Bound) -> Result<usize, NttError> {
-        let plan = SpectrumPlan::cpu32(min_len, bound, &Tuning::default())?;
-        Ok(plan.sizes32().points())
+        Ok(plan_holding(true, min_len.max(1), bound)?.table_len())
     }
+
+    /// The `u64` words of tables [`cpu64_in`](SpectrumPlan::cpu64_in) takes for these: two a point
+    /// of the transform for each of the three primes.
+    pub fn table_len64(min_len: usize, bound: Bound) -> Result<usize, NttError> {
+        Ok(plan_holding(false, min_len.max(1), bound)?.table_len())
+    }
+
+    /// With [`TABLE_EXTRA32`](Self::TABLE_EXTRA32), the line a 30-bit plan's tables are under:
+    /// [`table_len32`](Self::table_len32) is at most `TABLE_SLOPE32 * min_len + TABLE_EXTRA32`
+    /// words, whatever the bound, at every length the tier takes. For a caller whose memory is
+    /// sized when it is compiled ([`Product::TABLE_SLOPE`](crate::Product::TABLE_SLOPE) shows
+    /// how). This target's, from its cost table and proved against it when the crate is built: a
+    /// slope of 8 on AArch64 and x86-64, of 9 on WebAssembly.
+    pub const TABLE_SLOPE32: usize = POINTS32.0;
+    /// See [`TABLE_SLOPE32`](Self::TABLE_SLOPE32).
+    pub const TABLE_EXTRA32: usize = POINTS32.1;
+    /// With [`SPECTRUM_EXTRA32`](Self::SPECTRUM_EXTRA32), the line a 30-bit plan's spectrum is
+    /// under: [`spectrum_len`](Self::spectrum_len) is at most `SPECTRUM_SLOPE32 * min_len +
+    /// SPECTRUM_EXTRA32` words (half the tables': a point is half a word). 4 on AArch64 and
+    /// x86-64, 5 on WebAssembly.
+    pub const SPECTRUM_SLOPE32: usize = POINTS32.0.div_ceil(2);
+    /// See [`SPECTRUM_SLOPE32`](Self::SPECTRUM_SLOPE32).
+    pub const SPECTRUM_EXTRA32: usize = POINTS32.1.div_ceil(2);
+    /// With [`TABLE_EXTRA64`](Self::TABLE_EXTRA64), the line a 60-bit plan's tables are under:
+    /// [`table_len64`](Self::table_len64) is at most `TABLE_SLOPE64 * min_len + TABLE_EXTRA64`
+    /// words, to 135 2^38 coefficients (about 3.7 10^13; the tier's sizes are further apart past
+    /// that). The same on every target: 7 and 6.
+    pub const TABLE_SLOPE64: usize = TABLE_POINTS64.0;
+    /// See [`TABLE_SLOPE64`](Self::TABLE_SLOPE64).
+    pub const TABLE_EXTRA64: usize = TABLE_POINTS64.1;
+    /// With [`SPECTRUM_EXTRA64`](Self::SPECTRUM_EXTRA64), the line a 60-bit plan's spectrum is
+    /// under: [`spectrum_len`](Self::spectrum_len) is at most `SPECTRUM_SLOPE64 * min_len +
+    /// SPECTRUM_EXTRA64` words, as [`TABLE_SLOPE64`](Self::TABLE_SLOPE64). 4 and 3.
+    pub const SPECTRUM_SLOPE64: usize = SPECTRUM_POINTS64.0;
+    /// See [`SPECTRUM_SLOPE64`](Self::SPECTRUM_SLOPE64).
+    pub const SPECTRUM_EXTRA64: usize = SPECTRUM_POINTS64.1;
 }
 
 impl<'t> SpectrumPlan<'t> {
     /// `cpu32` with its twiddle tables built in `tables` (at least
-    /// [`table_len32`](SpectrumPlan::table_len32) words), which the plan holds while it lives.
+    /// [`table_len32`](SpectrumPlan::table_len32) words, which need not be zeroed), which the plan
+    /// holds while it lives. The process's cache is neither read nor grown, and a call that stays
+    /// off the pool allocates nothing. Tables too short panic here.
     pub fn cpu32_in(min_len: usize, bound: Bound, tables: &'t mut [u64], tuning: &Tuning) -> Result<Self, NttError> {
         let mut plan: SpectrumPlan<'t> = SpectrumPlan::cpu32(min_len, bound, tuning)?;
-        plan.lent = Some(lend32(plan.sizes32(), tables));
+        plan.lent = Some(plan.plan.lend(tables, tuning));
+        Ok(plan)
+    }
+
+    /// `cpu64` with its twiddle tables built in `tables` (at least
+    /// [`table_len64`](SpectrumPlan::table_len64) words), as
+    /// [`cpu32_in`](SpectrumPlan::cpu32_in)'s are. The tables are whole, whatever
+    /// [`leaf_roots64`](Tuning::leaf_roots64).
+    pub fn cpu64_in(min_len: usize, bound: Bound, tables: &'t mut [u64], tuning: &Tuning) -> Result<Self, NttError> {
+        let mut plan: SpectrumPlan<'t> = SpectrumPlan::cpu64(min_len, bound, tuning)?;
+        plan.lent = Some(plan.plan.lend(tables, tuning));
         Ok(plan)
     }
 
@@ -133,7 +181,9 @@ impl<'t> SpectrumPlan<'t> {
     }
 
     /// The `u64` words a spectrum takes: in host storage on a CPU plan, in a [`DeviceStorage`] on a
-    /// GPU plan.
+    /// GPU plan. Under a line in the plan's length
+    /// ([`SPECTRUM_SLOPE32`](SpectrumPlan::SPECTRUM_SLOPE32),
+    /// [`SPECTRUM_SLOPE64`](SpectrumPlan::SPECTRUM_SLOPE64)); storage may be longer.
     pub fn spectrum_len(&self) -> usize {
         match self.plan {
             Plan::Pool(sizes) => sizes.points().div_ceil(2),
@@ -165,7 +215,7 @@ impl<'t> SpectrumPlan<'t> {
                         let points = points32(words, &sizes);
                         placed(t.pool_from, points.len(), t, |t| primes32(self, &sizes, points, &Forward32 { x }, t));
                     }
-                    Plan::Wide(n) => placed(t.pool_from64, 3 * n, t, |t| primes64(n, words, &Forward64 { x }, t)),
+                    Plan::Wide(n) => placed(t.pool_from64, 3 * n, t, |t| primes64(self, n, words, &Forward64 { x }, t)),
                 }
                 None
             }
@@ -232,7 +282,7 @@ impl<'t> SpectrumPlan<'t> {
                 });
             }
             Plan::Wide(n) => placed(t.pool_from64, 3 * n, t, |t| {
-                primes64(n, words, &Backward64 { wide }, t);
+                primes64(self, n, words, &Backward64 { wide }, t);
                 let (r1, rest) = words.split_at(n);
                 let (r2, r3) = rest.split_at(n);
                 let res = [&r1[from..], &r2[from..], &r3[from..n]];
@@ -275,20 +325,17 @@ impl<'t> SpectrumPlan<'t> {
         }
     }
 
-    fn sizes32(&self) -> &NttSizes {
-        match &self.plan {
-            Plan::Pool(sizes) => sizes,
-            Plan::Wide(_) => unreachable!("a 60-bit plan has no pool sizes"),
-        }
-    }
-
     #[cfg(all(test, feature = "wgpu"))]
     pub(crate) fn on_gpu(&self) -> bool {
         self.device == Device::Gpu
     }
 
     fn lent_at(&self, at: usize) -> Option<LentTables32<'t>> {
-        self.lent.map(|lent| lent[at])
+        self.lent.as_ref().map(|lent| lent.pool()[at])
+    }
+
+    fn lent64_at(&self, at: usize) -> Option<LentTables64<'t>> {
+        self.lent.as_ref().map(|lent| lent.wide(at))
     }
 }
 
@@ -463,7 +510,7 @@ impl Spectrum<'_> {
                 Plan::Wide(n) => {
                     let op = AddTerm64 { x: xw, y: yw, term };
                     let work = 3 * n / if limbs == 0 { PLAIN64 } else { SHIFTED64 };
-                    placed(t.pool_from64, work, t, |t| primes64(n, acc, &op, t));
+                    placed(t.pool_from64, work, t, |t| primes64(plan, n, acc, &op, t));
                 }
             },
             (Words::Device(acc), Words::Device(xs), Words::Device(ys)) => {
@@ -515,7 +562,7 @@ impl Spectrum<'_> {
                         let points = points32(acc, &sizes);
                         placed(t.pool_from, points.len() / PLAIN32, t, |t| primes32(plan, &sizes, points, &Times32 { y: ys }, t));
                     }
-                    Plan::Wide(n) => placed(t.pool_from64, 3 * n / PLAIN64, t, |t| primes64(n, acc, &Times64 { y }, t)),
+                    Plan::Wide(n) => placed(t.pool_from64, 3 * n / PLAIN64, t, |t| primes64(plan, n, acc, &Times64 { y }, t)),
                 }
             }
             Words::Device(acc) => {
@@ -647,19 +694,21 @@ impl<O: PrimeOp32> NTTPrimeFn for Visit32<'_, O> {
     }
 }
 
+// Per 60-bit prime: `j` is its place, `lent` its lent tables if any.
 trait PrimeOp64: Sync {
-    fn on<Q: NTTPrime64>(&self, j: usize, points: &mut [u64], t: &Tuning);
+    fn on<Q: NTTPrime64>(&self, j: usize, points: &mut [u64], lent: Option<LentTables64<'_>>, t: &Tuning);
 }
 
-fn primes64<O: PrimeOp64>(n: usize, words: &mut [u64], op: &O, t: &Tuning) {
+fn primes64<O: PrimeOp64>(plan: &SpectrumPlan<'_>, n: usize, words: &mut [u64], op: &O, t: &Tuning) {
     let (w1, rest) = words.split_at_mut(n);
     let (w2, w3) = rest.split_at_mut(n);
+    let tw = |j: usize| plan.lent64_at(j);
     if t.on_pool {
-        join(|| op.on::<Q1>(0, w1, t), || join(|| op.on::<Q2>(1, w2, t), || op.on::<Q3>(2, w3, t)));
+        join(|| op.on::<Q1>(0, w1, tw(0), t), || join(|| op.on::<Q2>(1, w2, tw(1), t), || op.on::<Q3>(2, w3, tw(2), t)));
     } else {
-        op.on::<Q1>(0, w1, t);
-        op.on::<Q2>(1, w2, t);
-        op.on::<Q3>(2, w3, t);
+        op.on::<Q1>(0, w1, tw(0), t);
+        op.on::<Q2>(1, w2, tw(1), t);
+        op.on::<Q3>(2, w3, tw(2), t);
     }
 }
 
@@ -678,8 +727,8 @@ struct Forward64<'x> {
 }
 
 impl PrimeOp64 for Forward64<'_> {
-    fn on<Q: NTTPrime64>(&self, _: usize, points: &mut [u64], t: &Tuning) {
-        with_tables64!(Q, points.len(), t, |tw| forward64::<Q>(self.x, points, tw, t))
+    fn on<Q: NTTPrime64>(&self, _: usize, points: &mut [u64], lent: Option<LentTables64<'_>>, t: &Tuning) {
+        with_tables64!(Q, lent, points.len(), t, |tw| forward64::<Q>(self.x, points, tw, t))
     }
 }
 
@@ -697,11 +746,11 @@ struct Backward64 {
 }
 
 impl PrimeOp64 for Backward64 {
-    fn on<Q: NTTPrime64>(&self, _: usize, points: &mut [u64], t: &Tuning) {
+    fn on<Q: NTTPrime64>(&self, _: usize, points: &mut [u64], lent: Option<LentTables64<'_>>, t: &Tuning) {
         if self.wide {
             pass64::<Q, 1>(points, pool_grain(points.len(), t), Reduced);
         }
-        with_tables64!(Q, points.len(), t, |tw| transform64::<Q, NTTBackward>(points, tw, t, 16))
+        with_tables64!(Q, lent, points.len(), t, |tw| transform64::<Q, NTTBackward>(points, tw, t, 16))
     }
 }
 
@@ -721,7 +770,7 @@ struct Times64<'y> {
 }
 
 impl PrimeOp64 for Times64<'_> {
-    fn on<Q: NTTPrime64>(&self, j: usize, points: &mut [u64], t: &Tuning) {
+    fn on<Q: NTTPrime64>(&self, j: usize, points: &mut [u64], _: Option<LentTables64<'_>>, t: &Tuning) {
         let n = points.len();
         pointwise64::<Q>(points, self.y.map(|y| &y[j * n..(j + 1) * n]), pool_grain(n, t));
     }
@@ -904,7 +953,7 @@ struct AddTerm64<'s> {
 }
 
 impl PrimeOp64 for AddTerm64<'_> {
-    fn on<Q: NTTPrime64>(&self, j: usize, points: &mut [u64], t: &Tuning) {
+    fn on<Q: NTTPrime64>(&self, j: usize, points: &mut [u64], _: Option<LentTables64<'_>>, t: &Tuning) {
         let n = points.len();
         let (x, y) = (&self.x[j * n..(j + 1) * n], &self.y[j * n..(j + 1) * n]);
         let term = self.term;

@@ -7,11 +7,11 @@ use super::field::{
 };
 use super::size::{
     cyclic32, cyclic64, least_cyclic32, least_cyclic64, ntt_size64, ntt_sizes32, size64_holding, sizes32_holding, Bound, NttError,
-    NttSizes, NttTooLarge, NTT_MAX_PRIMES,
+    NttSizes, NttTooLarge, NTT_MAX_PRIMES, POINTS32, TABLE_POINTS64, TURN_POINTS64,
 };
 use super::transform::{core_halves, each_stretch, fills64, loaded_under, pool_grain, stretches, transform32, transform64, transform64_of, under, Shared};
-use super::twiddles::{lend32, with_tables32, with_tables64, LentTables32, NTTBackward, NTTForward, NTTTwidles32, NTTTwidles64};
-use super::{gpu_here, join, join_if, placed, Device, Tuning};
+use super::twiddles::{lend32, lend64, with_tables32, with_tables64, Lent, LentTables32, LentTables64, NTTBackward, NTTForward, NTTTwidles32, NTTTwidles64};
+use super::{gpu_here, join, join_if, placed, reaches, Device, Tuning};
 
 // Residues of limbs [from, to), limb j at slot `last - j`.
 #[inline(always)]
@@ -161,7 +161,7 @@ pub(crate) fn load_top<P: NTTPrime32>(src: &[u64], dst: &mut [u32], w: &[u32], w
 
 pub(crate) fn forward32<P: NTTPrime32>(src: &[u64], dst: &mut [u32], tw: &impl NTTTwidles32<P>, tuning: &Tuning) {
     let n = dst.len();
-    let fused = n >= tuning.load_top_from
+    let fused = reaches(tuning.load_top_from, n)
         && n.is_power_of_two()
         && !src.is_empty()
         && src.len() - 1 <= n / 2;
@@ -365,7 +365,7 @@ pub(crate) fn plan(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<Plan, 
     debug_assert!(len_a > 0 && len_b > 0);
     let (len, terms) = (len_a + len_b - 1, len_a.min(len_b));
     let pool = ntt_sizes32(len, terms);
-    if pool.is_err() || len >= tuning.wide {
+    if pool.is_err() || reaches(tuning.wide, len) {
         if let Ok(n) = ntt_size64(len, terms) {
             return Ok(Plan::Wide(n));
         }
@@ -381,13 +381,41 @@ impl Plan {
             Plan::Pool(sizes) => sizes.points(),
             Plan::Wide(n) => {
                 let (work, floor) = self.work(false, tuning);
-                if in_turn64(*n, work >= floor, tuning) { 4 * n } else { 6 * n }
+                if in_turn64(*n, reaches(floor, work), tuning) { 4 * n } else { 6 * n }
             }
         }
     }
 
+    // The words of tables it takes lent: a transform's length a pool prime, two words a point of each
+    // 60-bit prime.
+    pub(crate) fn table_len(&self) -> usize {
+        match self {
+            Plan::Pool(sizes) => sizes.points(),
+            Plan::Wide(n) => 6 * n,
+        }
+    }
+
+    // Its tables, built in `tables`: placed as a call is, by what the build counts for against its
+    // tier's floor.
+    pub(crate) fn lend<'t>(&self, tables: &'t mut [u64], tuning: &Tuning) -> Lent<'t> {
+        let (work, floor) = self.table_work(tuning);
+        placed(floor, work, tuning, |tuning| match self {
+            Plan::Pool(sizes) => Lent::Pool(lend32(sizes, tables, tuning)),
+            Plan::Wide(n) => Lent::Wide(lend64(*n, tables, tuning)),
+        })
+    }
+
+    // What building its tables counts for, in a transform's points, and its tier's pool floor: a
+    // root is a part of what a point of a transform costs.
+    pub(crate) fn table_work(&self, tuning: &Tuning) -> (usize, Option<usize>) {
+        match self {
+            Plan::Pool(sizes) => (sizes.points() / TABLES32, tuning.pool_from),
+            Plan::Wide(n) => (n.saturating_mul(3) / TABLES64, tuning.pool_from64),
+        }
+    }
+
     // Its primes' convolutions' points (3n a prime, 2n squared) and its tier's pool floor.
-    fn work(&self, square: bool, tuning: &Tuning) -> (usize, usize) {
+    fn work(&self, square: bool, tuning: &Tuning) -> (usize, Option<usize>) {
         let (points, floor) = match self {
             Plan::Pool(sizes) => (sizes.points(), tuning.pool_from),
             Plan::Wide(n) => (n.saturating_mul(3), tuning.pool_from64),
@@ -396,8 +424,13 @@ impl Plan {
     }
 }
 
+// A table's roots that count for `placed` as a point of a transform, on each tier: with a preset's
+// floor, the least build the pool gains on with its threads asleep (the i7, `tune --work tables`).
+const TABLES32: usize = 5;
+const TABLES64: usize = 4;
+
 fn in_turn64(n: usize, on_pool: bool, tuning: &Tuning) -> bool {
-    !on_pool || n >= tuning.turn64
+    !on_pool || reaches(tuning.turn64, n)
 }
 
 /// The limbs of scratch `ntt_product` needs for these operand lengths (twice one length for a
@@ -418,7 +451,7 @@ pub fn ntt_product(
     tuning: &Tuning,
 ) -> Result<(), NttTooLarge> {
     let plan = plan(a.len(), b.unwrap_or(a).len(), tuning)?;
-    product_any(&plan, a, b, Out::Split([lo, mid, hi]), scratch, tuning);
+    product_any(&plan, None, a, b, Out::Split([lo, mid, hi]), scratch, tuning);
     Ok(())
 }
 
@@ -448,18 +481,91 @@ pub fn ntt_product(
 /// # Ok::<(), bigbits_ntt::NttError>(())
 /// ```
 #[derive(Clone, Copy, Debug)]
-pub struct Product {
+pub struct Product<'t> {
     plan: Option<Plan>,
     lens: (usize, usize),
+    lent: Option<Lent<'t>>,
     tuning: Tuning,
 }
 
-impl Product {
-    /// A product of operands of `len_a` and `len_b` limbs under `tuning`. The error is for one too
-    /// large for either tier.
-    pub fn new(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<Product, NttError> {
+impl Product<'static> {
+    /// A product of operands of `len_a` and `len_b` limbs under `tuning`, on the process's twiddle
+    /// tables. The error is for one too large for either tier.
+    pub fn new(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<Self, NttError> {
         let plan = if len_a == 0 || len_b == 0 { None } else { Some(plan(len_a, len_b, tuning)?) };
-        Ok(Product { plan, lens: (len_a, len_b), tuning: *tuning })
+        Ok(Product { plan, lens: (len_a, len_b), lent: None, tuning: *tuning })
+    }
+
+    /// The `u64` words of tables [`new_in`](Product::new_in) takes for these lengths under
+    /// `tuning` (whose [`wide`](Tuning::wide) picks the tier): a word a point of each prime's
+    /// transform on the 30-bit tier, two on the 60-bit tier.
+    pub fn table_len(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<usize, NttError> {
+        Ok(Product::new(len_a, len_b, tuning)?.plan.map_or(0, |plan| plan.table_len()))
+    }
+
+    /// With [`TABLE_EXTRA`](Self::TABLE_EXTRA), the line every product's tables are under:
+    /// [`table_len`](Self::table_len) is at most `TABLE_SLOPE * (len_a + len_b) + TABLE_EXTRA`
+    /// words, whatever the tuning. So `2 * TABLE_SLOPE * N + TABLE_EXTRA` words hold the tables of
+    /// any product of operands of at most N limbs, which is how a caller whose memory is sized when
+    /// it is compiled lends them:
+    ///
+    /// ```
+    /// use bigbits_ntt::{Product, Tuning};
+    ///
+    /// // A product of two N-limb integers with everything it takes on the stack.
+    /// const N: usize = 64;
+    /// let mut tables = [0u64; 2 * Product::TABLE_SLOPE * N + Product::TABLE_EXTRA];
+    /// let mut scratch = [0u64; 2 * Product::SCRATCH_SLOPE * N + Product::SCRATCH_EXTRA];
+    /// let mut out = [0u64; 2 * N];
+    ///
+    /// // One thread's preset: the pool is never touched, and no preset sends a product to a GPU,
+    /// // so nothing here allocates.
+    /// let product = Product::new_in(N, N, &mut tables, &Tuning::preset(1))?;
+    /// product.mul(&[u64::MAX; N], &[u64::MAX; N], &mut out, &mut scratch[..product.scratch_len()]);
+    /// // (2^4096 - 1)^2 = 2^8192 - 2^4097 + 1.
+    /// assert_eq!((out[0], out[N - 1], out[N], out[2 * N - 1]), (1, 0, u64::MAX - 1, u64::MAX));
+    /// # Ok::<(), bigbits_ntt::NttError>(())
+    /// ```
+    ///
+    /// Where N is a const generic an array's length cannot be worked out from it, and the same
+    /// numbers size a block of `2 * TABLE_SLOPE` rows of N words with `TABLE_EXTRA` more.
+    ///
+    /// The numbers are this target's (the 30-bit tier's come from its cost table, proved against
+    /// it when the crate is built): a slope of 8 on AArch64 and x86-64, of 9 on WebAssembly. They
+    /// hold at every length the 30-bit tier takes, and on the 60-bit tier to 135 2^38
+    /// coefficients (about 3.7 10^13), past which its sizes are further apart.
+    pub const TABLE_SLOPE: usize = most(POINTS32.0, TABLE_POINTS64.0);
+    /// See [`TABLE_SLOPE`](Self::TABLE_SLOPE).
+    pub const TABLE_EXTRA: usize = most(POINTS32.1, TABLE_POINTS64.1);
+    /// With [`SCRATCH_EXTRA`](Self::SCRATCH_EXTRA), the line every product's scratch is under:
+    /// [`scratch_len`](Self::scratch_len) is at most `SCRATCH_SLOPE * (len_a + len_b) +
+    /// SCRATCH_EXTRA` words, whatever the tuning. As [`TABLE_SLOPE`](Self::TABLE_SLOPE).
+    pub const SCRATCH_SLOPE: usize = most(POINTS32.0, TABLE_POINTS64.0);
+    /// See [`SCRATCH_SLOPE`](Self::SCRATCH_SLOPE).
+    pub const SCRATCH_EXTRA: usize = most(POINTS32.1, TABLE_POINTS64.1);
+}
+
+const fn most(a: usize, b: usize) -> usize {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+impl<'t> Product<'t> {
+    /// [`new`](Product::new) with its twiddle tables built here in `tables` (at least
+    /// [`table_len`](Product::table_len) words, which need not be zeroed), which the plan holds
+    /// while it lives: the process's cache is neither read nor grown, and a call that stays on the
+    /// CPU and off the pool allocates nothing. On the 60-bit tier the tables are whole, whatever
+    /// [`leaf_roots64`](Tuning::leaf_roots64). Tables too short panic here.
+    ///
+    /// A product the tuning sends to a GPU ([`device_from`](Tuning::device_from), `None` in every
+    /// preset) runs there as [`new`](Product::new)'s does, on the device's own tables.
+    pub fn new_in(len_a: usize, len_b: usize, tables: &'t mut [u64], tuning: &Tuning) -> Result<Self, NttError> {
+        let mut product: Product<'t> = Product::new(len_a, len_b, tuning)?;
+        product.lent = product.plan.map(|plan| plan.lend(tables, tuning));
+        Ok(product)
     }
 
     /// The product's limbs: `len_a + len_b`.
@@ -467,7 +573,9 @@ impl Product {
         self.lens.0 + self.lens.1
     }
 
-    /// The limbs of scratch a call takes: the same whether it runs on the CPU or on a GPU.
+    /// The limbs of scratch a call takes: the same whether it runs on the CPU or on a GPU, and at
+    /// most `SCRATCH_SLOPE * (len_a + len_b) + SCRATCH_EXTRA`
+    /// ([`SCRATCH_SLOPE`](Product::SCRATCH_SLOPE)).
     pub fn scratch_len(&self) -> usize {
         self.plan.map_or(0, |plan| plan.scratch_len(&self.tuning))
     }
@@ -498,7 +606,7 @@ impl Product {
         let Some(plan) = &self.plan else {
             return out.fill(0);
         };
-        product_any(plan, a, b, Out::Carried(out), scratch, &self.tuning)
+        product_any(plan, self.lent.as_ref(), a, b, Out::Carried(out), scratch, &self.tuning)
     }
 }
 
@@ -570,7 +678,7 @@ pub struct Convolution<'t> {
     plan: Option<Plan>,
     len: usize,
     device: Device,
-    lent: Option<[LentTables32<'t>; NTT_MAX_PRIMES]>,
+    lent: Option<Lent<'t>>,
     tuning: Tuning,
 }
 
@@ -598,11 +706,51 @@ impl Convolution<'static> {
     /// The `u64` words of tables [`cpu32_in`](Convolution::cpu32_in) takes for this shape: a
     /// transform's length for each of its primes.
     pub fn table_len32(shape: Shape) -> Result<usize, NttError> {
-        Ok(match plan_of(true, shape)?.0 {
-            Some(Plan::Pool(sizes)) => sizes.points(),
-            _ => 0,
-        })
+        Ok(plan_of(true, shape)?.0.map_or(0, |plan| plan.table_len()))
     }
+
+    /// The `u64` words of tables [`cpu64_in`](Convolution::cpu64_in) takes for this shape: two a
+    /// point of the transform for each of the three primes.
+    pub fn table_len64(shape: Shape) -> Result<usize, NttError> {
+        Ok(plan_of(false, shape)?.0.map_or(0, |plan| plan.table_len()))
+    }
+
+    /// With [`TABLE_EXTRA32`](Self::TABLE_EXTRA32), the line a 30-bit plan's tables are under:
+    /// [`table_len32`](Self::table_len32) is at most `TABLE_SLOPE32 * L + TABLE_EXTRA32` words, for
+    /// L = a + b of a linear shape and n of a cyclic one, at every length the tier takes. For a
+    /// caller whose memory is sized when it is compiled ([`Product::TABLE_SLOPE`] shows how). This
+    /// target's, from its cost table and proved against it when the crate is built: a slope of 8
+    /// on AArch64 and x86-64, of 9 on WebAssembly.
+    pub const TABLE_SLOPE32: usize = POINTS32.0;
+    /// See [`TABLE_SLOPE32`](Self::TABLE_SLOPE32).
+    pub const TABLE_EXTRA32: usize = POINTS32.1;
+    /// With [`SCRATCH_EXTRA32`](Self::SCRATCH_EXTRA32), the line a 30-bit plan's scratch is under:
+    /// [`scratch_len`](Self::scratch_len) is at most `SCRATCH_SLOPE32 * L + SCRATCH_EXTRA32` words,
+    /// as [`TABLE_SLOPE32`](Self::TABLE_SLOPE32).
+    pub const SCRATCH_SLOPE32: usize = POINTS32.0;
+    /// See [`SCRATCH_SLOPE32`](Self::SCRATCH_SLOPE32).
+    pub const SCRATCH_EXTRA32: usize = POINTS32.1;
+    /// With [`TABLE_EXTRA64`](Self::TABLE_EXTRA64), the line a 60-bit plan's tables are under:
+    /// [`table_len64`](Self::table_len64) is at most `TABLE_SLOPE64 * L + TABLE_EXTRA64` words, L
+    /// as for [`TABLE_SLOPE32`](Self::TABLE_SLOPE32), to 135 2^38 coefficients (about 3.7 10^13;
+    /// the tier's sizes are further apart past that). The same on every target: 7 and 6.
+    pub const TABLE_SLOPE64: usize = TABLE_POINTS64.0;
+    /// See [`TABLE_SLOPE64`](Self::TABLE_SLOPE64).
+    pub const TABLE_EXTRA64: usize = TABLE_POINTS64.1;
+    /// With [`SCRATCH_EXTRA64`](Self::SCRATCH_EXTRA64), the line a 60-bit plan's scratch is under
+    /// whatever the tuning: [`scratch_len`](Self::scratch_len) is at most `SCRATCH_SLOPE64 * L +
+    /// SCRATCH_EXTRA64` words, as [`TABLE_SLOPE64`](Self::TABLE_SLOPE64). 7 and 6.
+    pub const SCRATCH_SLOPE64: usize = TABLE_POINTS64.0;
+    /// See [`SCRATCH_SLOPE64`](Self::SCRATCH_SLOPE64).
+    pub const SCRATCH_EXTRA64: usize = TABLE_POINTS64.1;
+    /// With [`SCRATCH_TURN_EXTRA64`](Self::SCRATCH_TURN_EXTRA64), the lower line a 60-bit plan's
+    /// scratch is under where its primes run in turn, sharing one buffer: under a tuning that
+    /// never takes the pool ([`pool_from64`](Tuning::pool_from64) `None`, as in
+    /// [`Tuning::preset(1)`](Tuning::preset)) or that has [`turn64`](Tuning::turn64) at
+    /// `Some(0)`. 5 and 4.
+    pub const SCRATCH_TURN_SLOPE64: usize = TURN_POINTS64.0;
+    /// See [`SCRATCH_TURN_SLOPE64`](Self::SCRATCH_TURN_SLOPE64).
+    pub const SCRATCH_TURN_EXTRA64: usize = TURN_POINTS64.1;
 
     /// The least n at or above `min` for which `Shape::Cyclic { n }` runs on the 30-bit primes.
     pub fn cyclic_len32(min: usize) -> Result<usize, NttError> {
@@ -625,13 +773,22 @@ impl Convolution<'static> {
 
 impl<'t> Convolution<'t> {
     /// On the CPU, on the pool of 30-bit primes, with its twiddle tables built here in `tables`
-    /// (at least [`table_len32`](Convolution::table_len32) words), which the plan holds while it
-    /// lives. The process's cache is neither read nor grown.
+    /// (at least [`table_len32`](Convolution::table_len32) words, which need not be zeroed), which
+    /// the plan holds while it lives. The process's cache is neither read nor grown, and a call
+    /// that stays off the pool allocates nothing. Tables too short panic here.
     pub fn cpu32_in(shape: Shape, tables: &'t mut [u64], tuning: &Tuning) -> Result<Self, NttError> {
         let mut conv: Convolution<'t> = Convolution::cpu32(shape, tuning)?;
-        if let Some(Plan::Pool(sizes)) = conv.plan {
-            conv.lent = Some(lend32(&sizes, tables));
-        }
+        conv.lent = conv.plan.map(|plan| plan.lend(tables, tuning));
+        Ok(conv)
+    }
+
+    /// On the CPU, on the three 60-bit primes, with its twiddle tables built here in `tables` (at
+    /// least [`table_len64`](Convolution::table_len64) words), as
+    /// [`cpu32_in`](Convolution::cpu32_in)'s are. The tables are whole, whatever
+    /// [`leaf_roots64`](Tuning::leaf_roots64): 48 bytes a point, in memory for a call on files too.
+    pub fn cpu64_in(shape: Shape, tables: &'t mut [u64], tuning: &Tuning) -> Result<Self, NttError> {
+        let mut conv: Convolution<'t> = Convolution::cpu64(shape, tuning)?;
+        conv.lent = conv.plan.map(|plan| plan.lend(tables, tuning));
         Ok(conv)
     }
 
@@ -642,7 +799,7 @@ impl<'t> Convolution<'t> {
 
     #[cfg(feature = "files")]
     pub(crate) fn lean(&self) -> Self {
-        Convolution { tuning: self.tuning.with_leaf_roots64(0), ..*self }
+        Convolution { tuning: self.tuning.with_leaf_roots64(Some(0)), ..*self }
     }
 
     /// The coefficients it makes, the length of each of `lo`, `mid` and `hi`.
@@ -655,7 +812,9 @@ impl<'t> Convolution<'t> {
         self.len == 0
     }
 
-    /// The `u64` words of scratch a call takes.
+    /// The `u64` words of scratch a call takes: under a line in the shape's lengths
+    /// ([`SCRATCH_SLOPE32`](Convolution::SCRATCH_SLOPE32),
+    /// [`SCRATCH_SLOPE64`](Convolution::SCRATCH_SLOPE64)).
     pub fn scratch_len(&self) -> usize {
         self.plan.map_or(0, |plan| plan.scratch_len(&self.tuning))
     }
@@ -683,8 +842,7 @@ impl<'t> Convolution<'t> {
         };
         match self.device {
             Device::Cpu => {
-                let lent = self.lent.as_ref().map(|lent| &lent[..]);
-                convolve_on(plan, self.len, lent, x, y, Out::Split(out), scratch, &self.tuning);
+                convolve_on(plan, self.len, self.lent.as_ref(), x, y, Out::Split(out), scratch, &self.tuning);
                 Ok(())
             }
             Device::Gpu => on_gpu(plan, x, y, out, scratch, &self.tuning),
@@ -769,11 +927,11 @@ impl Out<'_> {
 fn on_device(plan: &Plan, a: &[u64], b: Option<&[u64]>, out: Out<'_>, scratch: &mut [u64], tuning: &Tuning) -> bool {
     let (la, lb) = (a.len(), b.unwrap_or(a).len());
     let (len, terms) = (la + lb - 1, la.min(lb));
-    if len < tuning.device_from {
+    if !reaches(tuning.device_from, len) {
         return false;
     }
     assert!(out.holds(len) && scratch.len() >= plan.scratch_len(tuning), "a product's outputs or its scratch are too short");
-    if len < tuning.device_wide {
+    if !reaches(tuning.device_wide, len) {
         let sizes = match plan {
             Plan::Pool(sizes) => Ok(*sizes),
             Plan::Wide(_) => ntt_sizes32(len, terms),
@@ -789,16 +947,20 @@ fn on_device(plan: &Plan, a: &[u64], b: Option<&[u64]>, out: Out<'_>, scratch: &
     n.is_ok_and(|n| super::gpu::product64(n, a, b, out, scratch, tuning).is_ok())
 }
 
-// On the device where it takes it, else the CPU.
+// On the device where it takes it, else the CPU: there on the plan's lent tables, where it has them.
 #[cfg_attr(not(feature = "wgpu"), allow(unused_mut))]
-fn product_any(plan: &Plan, a: &[u64], b: Option<&[u64]>, mut out: Out<'_>, scratch: &mut [u64], tuning: &Tuning) {
+fn product_any(plan: &Plan, lent: Option<&Lent<'_>>, a: &[u64], b: Option<&[u64]>, mut out: Out<'_>, scratch: &mut [u64], tuning: &Tuning) {
     #[cfg(feature = "wgpu")]
     if on_device(plan, a, b, out.reborrow(), &mut *scratch, tuning) {
+        #[cfg(test)]
+        super::gpu::PRODUCTS.set(super::gpu::PRODUCTS.get() + 1);
         return;
     }
-    product_on(plan, a, b, out, scratch, tuning)
+    convolve_on(plan, a.len() + b.unwrap_or(a).len() - 1, lent, a, b, out, scratch, tuning)
 }
 
+// On the CPU whatever the tuning says of a device, on the process's tables: the tests' and the timings'.
+#[cfg(test)]
 pub(crate) fn product_on(plan: &Plan, a: &[u64], b: Option<&[u64]>, out: Out<'_>, scratch: &mut [u64], tuning: &Tuning) {
     convolve_on(plan, a.len() + b.unwrap_or(a).len() - 1, None, a, b, out, scratch, tuning)
 }
@@ -808,7 +970,7 @@ pub(crate) fn product_on(plan: &Plan, a: &[u64], b: Option<&[u64]>, out: Out<'_>
 pub(crate) fn convolve_on(
     plan: &Plan,
     len: usize,
-    lent: Option<&[LentTables32<'_>]>,
+    lent: Option<&Lent<'_>>,
     a: &[u64],
     b: Option<&[u64]>,
     out: Out<'_>,
@@ -823,7 +985,7 @@ pub(crate) fn convolve_on(
         match plan {
             Plan::Pool(sizes) => {
                 let points = &mut as_points(scratch)[..2 * plan.scratch_len(tuning)];
-                primes32(sizes.primes(), sizes.sizes(), lent, a, b, points, tuning);
+                primes32(sizes.primes(), sizes.sizes(), lent.map(Lent::pool), a, b, points, tuning);
                 // Each prime's result is the first half of its part.
                 let mut res: [&[u32]; NTT_MAX_PRIMES] = [&[]; NTT_MAX_PRIMES];
                 let mut rest = &points[..];
@@ -849,16 +1011,20 @@ pub(crate) fn convolve_on(
                 let (res, seconds) = scratch.split_at_mut(3 * n);
                 let (r1, rest) = res.split_at_mut(n);
                 let (r2, r3) = rest.split_at_mut(n);
+                let tw = |j: usize| lent.map(|lent| lent.wide(j));
                 if in_turn64(n, par, tuning) {
                     let second = &mut seconds[..n];
-                    prime64::<Q1>(a, b, r1, second, tuning);
-                    prime64::<Q2>(a, b, r2, second, tuning);
-                    prime64::<Q3>(a, b, r3, second, tuning);
+                    prime64::<Q1>(a, b, r1, second, tw(0), tuning);
+                    prime64::<Q2>(a, b, r2, second, tw(1), tuning);
+                    prime64::<Q3>(a, b, r3, second, tw(2), tuning);
                 } else {
                     let (s1, rest) = seconds.split_at_mut(n);
                     let (s2, s3) = rest.split_at_mut(n);
                     let s3 = &mut s3[..n];
-                    join(|| prime64::<Q1>(a, b, r1, s1, tuning), || join(|| prime64::<Q2>(a, b, r2, s2, tuning), || prime64::<Q3>(a, b, r3, s3, tuning)));
+                    join(
+                        || prime64::<Q1>(a, b, r1, s1, tw(0), tuning),
+                        || join(|| prime64::<Q2>(a, b, r2, s2, tw(1), tuning), || prime64::<Q3>(a, b, r3, s3, tw(2), tuning)),
+                    );
                 }
                 let (crt, res) = (CRT64.scaled(n), [&*r1, &*r2, &*r3]);
                 match out {
@@ -981,6 +1147,6 @@ fn primes32(primes: &[usize], sizes: &[usize], lent: Option<&[LentTables32<'_>]>
     );
 }
 
-fn prime64<Q: NTTPrime64>(a: &[u64], b: Option<&[u64]>, res: &mut [u64], second: &mut [u64], tuning: &Tuning) {
-    with_tables64!(Q, res.len(), tuning, |tw| convolution64::<Q>(a, b, res, tw, second, tuning))
+fn prime64<Q: NTTPrime64>(a: &[u64], b: Option<&[u64]>, res: &mut [u64], second: &mut [u64], lent: Option<LentTables64<'_>>, tuning: &Tuning) {
+    with_tables64!(Q, lent, res.len(), tuning, |tw| convolution64::<Q>(a, b, res, tw, second, tuning))
 }

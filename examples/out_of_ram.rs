@@ -107,14 +107,15 @@ fn main() {
     std::fs::create_dir_all(&dir).unwrap();
 
     // The 60-bit tier's plan (`wide` 0), on the device out of core unless `--cpu`.
-    let mut t = Tuning::preset(1).with_wide(0);
+    let mut t = Tuning::preset(1).with_wide(Some(0));
     if !cpu {
-        t = t.with_device_from(0).with_device_wide(0).with_device_memory64(budget);
+        t = t.with_device_from(Some(0)).with_device_wide(Some(0)).with_device_memory64(Some(budget));
     }
     if let Some(named) = value("--tune") {
         for kv in named.split(',').filter(|kv| !kv.is_empty()) {
             let (k, v) = kv.split_once('=').unwrap();
-            t = t.with_named(k, v.parse().unwrap()).unwrap_or_else(|| panic!("no field {k}"));
+            let v = if v == "never" { None } else { Some(v.parse().unwrap()) };
+            t = t.with_named(k, v).unwrap_or_else(|| panic!("no field {k} that takes {v:?}"));
         }
     }
     let plan = Product::new(limbs, limbs, &t).unwrap();
@@ -182,7 +183,7 @@ fn main() {
     println!("checked mod 2^61 - 1 in {:.1} s: right", checked.elapsed().as_secs_f64());
 
     if has("--exact") {
-        let cpu_t = Tuning::preset(1).with_wide(0);
+        let cpu_t = Tuning::preset(1).with_wide(Some(0));
         let exact = Product::new(limbs, limbs, &cpu_t).unwrap();
         let mut out = vec![0u64; exact.out_len()];
         exact.mul(&words_of(&pa), &words_of(&pb), &mut out, &mut vec![0u64; exact.scratch_len()]);

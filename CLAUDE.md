@@ -8,7 +8,9 @@ every buffer.
 
 **The API and feature set are final for now** (the user's word, 2026-11-30): nothing a caller sees
 changes, but what the user changes (2026-12-01: `Tuning`'s public fields narrowed to the 15 that
-differ by machine). Internals still change: kernels, backends, structure, the GPU's move to CubeCL.
+differ by machine; 2026-12-02: lent tables on every level and tier, every buffer's linear bound
+as constants, `Option` thresholds). Internals still change: kernels, backends, structure, the
+GPU's move to CubeCL.
 
 ## Where the detail is
 
@@ -41,6 +43,7 @@ don't chase a slow 16- or 64-point call.
 ```bash
 cargo test                                         # src/tests.rs; NEON on the M1, AVX2 (detected) on the i7
 cargo test --release                               # no debug_asserts
+cargo test --test no_heap                          # lent plans allocate nothing (in `cargo test` too)
 cargo test --features files                        # tests::files
 cargo test --features wgpu device                  # the GPU, both tiers
 cargo test --doc                                   # rustdoc and README examples
@@ -75,18 +78,19 @@ WebAssembly, the profiles, `profile_one`, A/B comparisons and the tuner are in t
 |---|---|
 | `lib.rs` | the public names; `Tuning` (`tuning!`: each field's doc, range, getter, setter, `pub` or the crate's own); `placed`; `join` |
 | `field.rs` | primes (`ntt_pool!`, `P1`..`P8`, `Q1`..`Q3`) and their constants; the 30-bit policy (`Reduce`, `Lazy`, `Rounded`, `Red`); `Lanes`/`Lanes64` backends; `by_arch!`, `on_lanes64`; `Flag`/`typed!` |
-| `twiddles.rs` | tables and the process's caches |
+| `twiddles.rs` | tables: the process's caches, and those built in lent memory (`SliceNTTTwidles`, `SliceNTTTwidles64`, `Lent`) |
 | `transform.rs` | `transform32`/`64`, every kernel, `stretches`, `steps64`, the tools' reduced transforms and reorderings |
 | `convolution.rs` | load, forward, pointwise, backward; `Product`, `Convolution`, `Shape`, `plan`, `product_on` |
 | `spectrum.rs` | `SpectrumPlan`, `Spectrum`, the storage kinds, the shift's twist |
-| `size.rs` | `ntt_sizes32`, `cyclic32`/`64`, `Bound`, `NttError` |
+| `size.rs` | `ntt_sizes32`, `cyclic32`/`64`, `Bound`, `NttError`; the plans' linear bounds, proved in `const` blocks |
 | `crt.rs` | `CRT32`, `CRT64`, their scaled and signed forms |
-| `preset.rs` | each target's preset rows, `NTT_COSTS`, `REORDER_WORK`, `QUOTIENT_STEP` |
+| `preset.rs` | each target's preset rows, `NTT_COSTS`, `POINTS32`, `REORDER_WORK`, `QUOTIENT_STEP` |
 | `gpu.rs`, `*.wgsl` | the `wgpu` path; the kernels are generated here |
 | `files.rs` | the `files` feature |
 | `tests.rs`, `profile.rs` | the tests; the `#[ignore]`d timings |
 
-`examples/`: `api_tour`, `tune`, `pool_search`, `out_of_ram`. `scripts/`: `snap.sh`, `ab.py`,
+`examples/`: `api_tour`, `tune`, `pool_search`, `out_of_ram`. `tests/no_heap.rs`: the one
+integration test, a binary of its own for its counting allocator. `scripts/`: `snap.sh`, `ab.py`,
 `preset-check.sh`, `cost-table.py`, `wasi-run.mjs`.
 
 Flow: `field` → `twiddles` → `transform` → `convolution` → `crt`, with `size` choosing primes and
@@ -106,8 +110,26 @@ both carries none (`Product`); a name one tier alone has keeps its own (`NttSize
 - A plan fails at once with an `NttError` and states every buffer's length. **Lengths assert in
   release too** (they guard raw pointers); value ranges are `debug_assert`s, and no public call
   takes a lazy word.
-- **The caller lends all memory** (scratch, spectrum storage, `cpu32_in`'s tables, scratch files).
-  No allocating forms without asking.
+- **The caller lends all memory** (scratch, spectrum storage, scratch files). No allocating forms
+  without asking.
+- **Every level and both tiers have a form on lent twiddle tables** (the user's rule, 2026-12-02,
+  for callers with only the stack): `Product::new_in`, `Convolution::cpu32_in`/`cpu64_in`,
+  `SpectrumPlan::cpu32_in`/`cpu64_in`, each with its `table_len`. A new plan or tier gets one.
+  **A call on a lent plan that stays on the CPU and off the pool allocates nothing and never
+  touches the caches**: no `Vec`, `Box` or cache fetch on such a path (`tests/no_heap.rs`,
+  `CACHE_FETCHES`). The GPU and the pool may allocate; a lent `Product` still honours
+  `device_from`. A 60-bit lent table is whole (`leaf_roots64` is ignored). **A lent plan's
+  tables are built as a call is placed** (`Plan::lend`): where it is under the tier's floor, and
+  across the pool over it (primes, the 60-bit blocks, a block's table in two).
+- **Every buffer a public call takes is under a line in the plan's lengths, at every length**,
+  published as `*_SLOPE`/`*_EXTRA` associated constants (flat names, the user's choice), so
+  `K N + E` words hold it. The 30-bit tier's are the target's (`POINTS32` beside its `NTT_COSTS`:
+  8 L + 120 on AArch64, 8 L + 248 on x86-64, 9 L + 39 on wasm32), the 60-bit tier's every
+  target's (7 L + 6, 5 L + 4 in turn, 4 L + 3 a spectrum, to 135 2^38 coefficients). **They are
+  proved when the crate is built** (`size.rs`'s `const` blocks, on the `const fn`s the size choice
+  itself runs: keep those one implementation), and are what a caller sees: changing a number is
+  the user's. A new buffer gets its pair, its row in `test_plans_are_within_their_linear_bounds`
+  and in the README's table.
 - `Twidles` in table names is the name, not a typo.
 
 **BigBits** (`../BigBits`) is the one user and does not build against this crate yet: it is pinned
@@ -175,14 +197,16 @@ one.
 
 One `RwLock` cache a prime for the process: find tables under the read lock, build what is
 missing under the write lock, hold no lock on return. **Never hold one across a transform**: a
-thread blocked in a rayon join can run another transform that needs the same cache. Caches are
+thread blocked in a rayon join can run another transform that needs the same cache. So the
+cache's own build is never joined (`fill_core64`); only a lent plan's is (`fill_core64_cut`). Caches are
 never freed (80 bytes a limb of the largest operand on the 30-bit tier, 96 on the 60-bit).
 
 ### Threads (`docs/design/cpu.md` 5)
 
 - **`placed` (`lib.rs`) alone decides where a splittable call runs**: the call's work in points
   (a transform n, a convolution 3n, a square 2n, a product its primes' convolutions, a reordering
-  `reorder_work` by its target's `REORDER_WORK`, a spectrum's term its points over `SHIFTED32`/`PLAIN32` or `SHIFTED64`/`PLAIN64`)
+  `reorder_work` by its target's `REORDER_WORK`, a spectrum's term its points over `SHIFTED32`/`PLAIN32` or `SHIFTED64`/`PLAIN64`,
+  a plan's lent tables their roots over `TABLES32`/`TABLES64`)
   against its tier's floor (`pool_from`, `pool_from64`). Under it the call runs where it is and
   nothing splits; over it the call gets `Tuning::pooled` and runs on the pool.
 - **A new kind of call needs its count measured**, not assumed (`docs/guides/tuning.md`).
@@ -200,7 +224,11 @@ never freed (80 bytes a limb of the largest operand on the 30-bit tier, 96 on th
 ### Tuning, sizes and the pool (`docs/guides/tuning.md`)
 
 - **Every speed-only number is a `Tuning` field**, never a crate `const` (the user's rule); the
-  three a target fixes, `NTT_COSTS`, `REORDER_WORK` and `QUOTIENT_STEP`, are consts in `preset.rs`.
+  three a target fixes, `NTT_COSTS`, `REORDER_WORK` and `QUOTIENT_STEP`, are consts in `preset.rs`
+  (with `POINTS32`, which is no speed number: the bound its `NTT_COSTS` gives).
+- **A field that can be off is an `Option<usize>`: `None` is never, or no limit** (the user's
+  rule, 2026-12-02; no `usize::MAX` sentinel). 17 are, read only through `reaches` and `capped`
+  (`lib.rs`), by name too (`with_named(name, None)`, refused by a plain field), `never` in text.
 - **A field is public only if it differs by machine** (or is a caller's switch no preset turns
   on), the user's rule of 2026-12-01: 15 are (`NAMES`). The other 25 measured the same on the M1
   and the i7 and are the crate's own, in `tuning!`'s `crate` group: crate-private getter and
@@ -212,8 +240,9 @@ never freed (80 bytes a limb of the largest operand on the 30-bit tier, 96 on th
 - Row 1 of a preset never touches the pool; `device_from`, `device_wide` and `leaf_roots64` are in
   no row, and `trip` only where it was measured to pay (the i7's rows from four threads, 2026-11-30;
   no M1 row). A finished row is read on every kind of work before it goes in.
-- Changing the pool means rerunning `pool_search` and fixing three tests' figures; the guide
-  lists them. `NTT_MAX_LEN` (2^23) is the pool's reach: past it `ntt_sizes32` returns `NttTooLarge`.
+- Changing the pool or a cost table means rerunning `pool_search` and fixing three tests' figures
+  (the guide lists them), and `POINTS32` where the build's proof no longer passes. `NTT_MAX_LEN`
+  (2^23) is the pool's reach: past it `ntt_sizes32` returns `NttTooLarge`.
   **The two tiers stay separate calls.**
 
 ### GPU (`docs/design/gpu.md` 9)
@@ -228,7 +257,8 @@ never freed (80 bytes a limb of the largest operand on the 30-bit tier, 96 on th
 
 ### Files
 
-Every file call runs `leaf_roots64 = 0` over the caller's tuning (`Convolution::lean`). Outputs are
+Every file call runs `leaf_roots64 = 0` over the caller's tuning (`Convolution::lean`; a plan on
+lent tables keeps them, whole and in memory). Outputs are
 preallocated (`F_PREALLOCATE`, `posix_fallocate`) so a full disk is an `Io` error, not a SIGBUS in
 a mapped write; a scratch file is `create_new` and removed on every exit. Not on WebAssembly or
 big-endian targets.
@@ -253,7 +283,8 @@ big-endian targets.
 - **Keep ground-truth tests dense**: a mostly-zero result cannot see a skipped butterfly.
 - **Sizes that reach a path are listed by hand** (`SHORT_LEAF`, `FINE`, `TRIP9`, the 7·2^k and
   composite sizes).
-- A new public entry goes in `works()`. GPU tests print "NOT checked" with no adapter.
+- A new public entry goes in `works()`; a call a lent plan can make goes in `tests/no_heap.rs`
+  too. GPU tests print "NOT checked" with no adapter.
 - After restoring a file a planted fault changed, `touch` it, or cargo keeps the faulted build.
 
 ## Tried and dropped (`docs/design/history.md`)
@@ -265,4 +296,5 @@ primes, Goldilocks, Montgomery for 60-bit roots, radix 11; on the 60-bit tier th
 top pass, an eight-leg butterfly, trips of eight or ten layers, a convolution fused below the
 cache, asking for a tile ahead; prefetching the 30-bit core, sharing reordering cycles, `turn` and
 `back` as const generics; on the GPU naga's loop counter off, a 60-bit strided workgroup, reading
-the CRT back while it runs, pairing 60-bit forward passes; the single-prime API level.
+the CRT back while it runs, pairing 60-bit forward passes, building the host's tables there; the
+single-prime API level.

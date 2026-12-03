@@ -173,7 +173,7 @@ fn mismatch(what: String) -> NttError {
     NttError::Io(io::Error::new(io::ErrorKind::InvalidInput, what))
 }
 
-impl Product {
+impl Product<'static> {
     /// The product of the integers in files `a` and `b` into file `out`, as [`mul`](Self::mul)
     /// leaves it: `a`'s and `b`'s words long in all. `scratch` is a file this makes (it must not be
     /// there) and removes. Built with the `files` feature.
@@ -189,7 +189,7 @@ impl Product {
     pub fn mul_files(a: &Path, b: &Path, out: &Path, scratch: &Path, tuning: &Tuning) -> Result<(), NttError> {
         apart(&[out, scratch], &[a, b])?;
         let (a, b) = (Input::open(a)?, Input::open(b)?);
-        let product = Product::new(a.words().len(), b.words().len(), &tuning.with_leaf_roots64(0))?;
+        let product = Product::new(a.words().len(), b.words().len(), &tuning.with_leaf_roots64(Some(0)))?;
         let mut work = Output::scratch(scratch, product.scratch_len())?;
         let mut limbs = Output::create(out, product.out_len())?;
         product.mul(a.words(), b.words(), limbs.words(), work.words());
@@ -201,7 +201,7 @@ impl Product {
         apart(&[out, scratch], &[a])?;
         let a = Input::open(a)?;
         let len = a.words().len();
-        let product = Product::new(len, len, &tuning.with_leaf_roots64(0))?;
+        let product = Product::new(len, len, &tuning.with_leaf_roots64(Some(0)))?;
         let mut work = Output::scratch(scratch, product.scratch_len())?;
         let mut limbs = Output::create(out, product.out_len())?;
         product.sqr(a.words(), limbs.words(), work.words());

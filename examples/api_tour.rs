@@ -7,7 +7,9 @@
 //!     cargo run --release --features files --example api_tour  # and the calls on files
 //!
 //! There are two levels, and each is a plan: made for a shape, it says at once what it cannot do
-//! (an `NttError`) and how long every buffer is. The caller lends every buffer.
+//! (an `NttError`) and how long every buffer is. The caller lends every buffer: the twiddle tables
+//! too, where it asks (`lent_tables`), and then a call on one thread takes nothing from the heap
+//! (`on_the_stack`).
 //!
 //! 1. `Product`: big integers' limbs in, their product's limbs out. Everything else is the crate's.
 //! 2. `Convolution`: two sequences' linear or cyclic convolution, each coefficient exact as three
@@ -23,6 +25,9 @@ fn main() -> Result<(), NttError> {
     convolutions(&a, &b)?;
     batch()?;
     products_of_spectra()?;
+    lent_tables(&a, &b)?;
+    on_the_stack::<64>()?;
+    on_the_stack::<1000>()?;
     spectra_on_a_gpu()?;
     middle_product()?;
     refusals();
@@ -41,13 +46,16 @@ fn tunings() {
     // What this target measured for a pool this wide: a call with enough work goes to rayon's pool.
     let pooled = Tuning::preset(rayon::current_num_threads());
     println!("preset({}) = {pooled:?}", rayon::current_num_threads());
-    let mine = Tuning::default().with_load_top_from(1).with_named("trip", 1 << 20).unwrap();
-    assert_eq!((mine.load_top_from(), mine.trip()), (2, 1 << 20));
+    // A field that says from what size something is done is an `Option`: `None` is never.
+    let mine = Tuning::default().with_load_top_from(Some(1)).with_named("trip", Some(1 << 20)).unwrap();
+    assert_eq!((mine.load_top_from(), mine.trip(), mine.device_from()), (Some(2), Some(1 << 20), None));
     // A cut: how a pass is cut into stretches across the pool (stretches of `least` points, and
     // only where that makes `count` of them). Every field by name, for a tuner.
     let cut = Cut { least: 1 << 13, count: 2 };
     let mine = mine.with_cut_light(cut);
-    assert_eq!((mine.cut_light(), mine.named("cut_light.least")), (cut, Some(1 << 13)));
+    assert_eq!((mine.cut_light(), mine.named("cut_light.least")), (cut, Some(Some(1 << 13))));
+    // By name a field that can be off takes and gives `None`; a plain number refuses it.
+    assert!(mine.with_named("trip", None).unwrap().named("trip") == Some(None) && mine.with_named("line", None).is_none());
     assert!(Tuning::NAMES.iter().all(|name| mine.named(name).is_some() || mine.named(&format!("{name}.least")).is_some()));
 }
 
@@ -65,7 +73,7 @@ fn product(a: &[u64], b: &[u64]) -> Result<(), NttError> {
     square.sqr(a, &mut out, &mut vec![0u64; square.scratch_len()]);
     assert!(out == schoolbook(a, a));
     // The 60-bit primes inside the 30-bit tier's reach, on the pool, from `wide`.
-    let wide = Tuning::preset(rayon::current_num_threads()).with_wide(0);
+    let wide = Tuning::preset(rayon::current_num_threads()).with_wide(Some(0));
     let product = Product::new(a.len(), b.len(), &wide)?;
     let mut out = vec![0u64; product.out_len()];
     product.mul(a, b, &mut out, &mut vec![0u64; product.scratch_len()]);
@@ -184,6 +192,110 @@ fn products_of_spectra() -> Result<(), NttError> {
     let want: Vec<(u128, u64)> = want.into_iter().map(|c| (c, 0)).collect();
     assert!(split(invert(squared)?) == want && split(invert(again)?) == want);
     println!("Spectrum: a product and a square in place, as a sum's term would be");
+    Ok(())
+}
+
+// Every plan on twiddle tables built in memory the caller lends, where the others take the process's
+// (built once a size, kept for the process, on the heap): `table_len` says how many words, the plan
+// borrows them and builds its tables there as it is made. With them lent, a call on the CPU that does
+// not reach the pool allocates nothing.
+fn lent_tables(a: &[u64], b: &[u64]) -> Result<(), NttError> {
+    // One thread's preset never touches the pool. `wide` picks a product's tier, so the length of
+    // its tables is the tuning's too.
+    let t = Tuning::preset(1);
+    for t in [t, t.with_wide(Some(0))] {
+        let mut tables = vec![0u64; Product::table_len(a.len(), b.len(), &t)?];
+        let product = Product::new_in(a.len(), b.len(), &mut tables, &t)?;
+        let mut out = vec![0u64; product.out_len()];
+        product.mul(a, b, &mut out, &mut vec![0u64; product.scratch_len()]);
+        assert!(out == schoolbook(a, b));
+    }
+    // A convolution names its primes, so its tables do: `cpu32_in` is above, this is the 60-bit one.
+    let shape = Shape::Linear { a: a.len(), b: b.len() };
+    let want = coefficients(a, b, None);
+    let mut tables = vec![0u64; Convolution::table_len64(shape)?];
+    let lent = Convolution::cpu64_in(shape, &mut tables, &t)?;
+    assert!(convolved(&lent, a, b)? == want);
+    // Spectra on either tier: a b as a product of two spectra.
+    let len = a.len() + b.len() - 1;
+    let bound = Bound::Terms(b.len() as u64);
+    let (mut tables32, mut tables64) = (vec![0u64; SpectrumPlan::table_len32(len, bound)?], vec![0u64; SpectrumPlan::table_len64(len, bound)?]);
+    for plan in [SpectrumPlan::cpu32_in(len, bound, &mut tables32, &t)?, SpectrumPlan::cpu64_in(len, bound, &mut tables64, &t)?] {
+        let words = plan.spectrum_len();
+        let mut store = vec![0u64; 2 * words];
+        let (of_a, of_b) = store.split_at_mut(words);
+        let mut product = plan.forward(a, of_a);
+        product.mul_assign(&plan.forward(b, of_b));
+        let (mut lo, mut mid, mut hi) = (vec![0; len], vec![0; len], vec![0; len]);
+        plan.invert(product, &mut lo, &mut mid, &mut hi)?;
+        assert!((0..len).all(|k| [lo[k], mid[k], hi[k]] == want[k]));
+    }
+
+    // Every buffer a plan takes is under a line in L, at every length: L is a + b for a product and a
+    // linear convolution (n for a cyclic one, the plan's length for spectra), and each line is a pair
+    // of constants, `SLOPE * L + EXTRA` words. They are this target's: the 30-bit tier's slope is 8 on
+    // AArch64 and x86-64, 9 on WebAssembly.
+    let l = a.len() + b.len();
+    let under = |words: usize, slope: usize, extra: usize| words <= slope * l + extra;
+    let wide = t.with_wide(Some(0));
+    for t in [t, wide, Tuning::default()] {
+        let product = Product::new(a.len(), b.len(), &t)?;
+        assert!(under(Product::table_len(a.len(), b.len(), &t)?, Product::TABLE_SLOPE, Product::TABLE_EXTRA));
+        assert!(under(product.scratch_len(), Product::SCRATCH_SLOPE, Product::SCRATCH_EXTRA));
+    }
+    let (conv32, conv64) = (Convolution::cpu32(shape, &t)?, Convolution::cpu64(shape, &t)?);
+    assert!(under(Convolution::table_len32(shape)?, Convolution::TABLE_SLOPE32, Convolution::TABLE_EXTRA32));
+    assert!(under(conv32.scratch_len(), Convolution::SCRATCH_SLOPE32, Convolution::SCRATCH_EXTRA32));
+    assert!(under(Convolution::table_len64(shape)?, Convolution::TABLE_SLOPE64, Convolution::TABLE_EXTRA64));
+    // The 60-bit scratch is three primes' side by side on the pool and two's in turn off it, as here.
+    assert!(under(Convolution::cpu64(shape, &Tuning::default())?.scratch_len(), Convolution::SCRATCH_SLOPE64, Convolution::SCRATCH_EXTRA64));
+    assert!(under(conv64.scratch_len(), Convolution::SCRATCH_TURN_SLOPE64, Convolution::SCRATCH_TURN_EXTRA64));
+    let (plan32, plan64) = (SpectrumPlan::cpu32(l, bound, &t)?, SpectrumPlan::cpu64(l, bound, &t)?);
+    assert!(under(SpectrumPlan::table_len32(l, bound)?, SpectrumPlan::TABLE_SLOPE32, SpectrumPlan::TABLE_EXTRA32));
+    assert!(under(plan32.spectrum_len(), SpectrumPlan::SPECTRUM_SLOPE32, SpectrumPlan::SPECTRUM_EXTRA32));
+    assert!(under(SpectrumPlan::table_len64(l, bound)?, SpectrumPlan::TABLE_SLOPE64, SpectrumPlan::TABLE_EXTRA64));
+    assert!(under(plan64.spectrum_len(), SpectrumPlan::SPECTRUM_SLOPE64, SpectrumPlan::SPECTRUM_EXTRA64));
+    println!("Lent tables: a product, a convolution and spectra on each tier, every buffer under its line");
+    Ok(())
+}
+
+// K rows of N words and E more, one after another: memory of the form K N + E. Where N is a const
+// generic an array's length cannot be worked out from it, but a count of rows that does not depend on
+// N can be: so a plan's constants size its buffers as `2 * SLOPE` rows (a + b is 2 N) and `EXTRA`
+// words.
+#[repr(C)]
+struct Words<const N: usize, const K: usize, const E: usize> {
+    rows: [[u64; N]; K],
+    extra: [u64; E],
+}
+
+impl<const N: usize, const K: usize, const E: usize> Words<N, K, E> {
+    const fn new() -> Self {
+        Words { rows: [[0; N]; K], extra: [0; E] }
+    }
+
+    fn words(&mut self) -> &mut [u64] {
+        // SAFETY: `repr(C)` over nothing but `u64`s, so K N + E of them with no padding, all this
+        // borrow's.
+        unsafe { std::slice::from_raw_parts_mut((self as *mut Self).cast::<u64>(), K * N + E) }
+    }
+}
+
+// A caller whose memory is sized when it is compiled (BigBits' static integers): two N-limb integers'
+// product with every buffer on the stack, tables and scratch by `Product`'s constants. One thread's
+// preset sends nothing to the pool and no preset sends a product to a GPU (`device_from` is `None`),
+// so the product takes nothing from the heap (`tests/no_heap.rs` counts).
+fn on_the_stack<const N: usize>() -> Result<(), NttError> {
+    let a: [u64; N] = std::array::from_fn(|i| (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let b: [u64; N] = std::array::from_fn(|i| !(i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    let mut tables = Words::<N, { 2 * Product::TABLE_SLOPE }, { Product::TABLE_EXTRA }>::new();
+    let mut scratch = Words::<N, { 2 * Product::SCRATCH_SLOPE }, { Product::SCRATCH_EXTRA }>::new();
+    let mut out = [[0u64; N]; 2];
+    let product = Product::new_in(N, N, tables.words(), &Tuning::preset(1))?;
+    // Scratch may be longer than `scratch_len`; `out` is exactly `out_len`, which is 2 N.
+    product.mul(&a, &b, out.as_flattened_mut(), scratch.words());
+    assert!(out.as_flattened() == schoolbook(&a, &b));
+    println!("Product: {N} by {N} limbs with tables, scratch and limbs on the stack");
     Ok(())
 }
 

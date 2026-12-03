@@ -55,9 +55,9 @@
 //! (on an M1 it is at 2^23 limbs on one thread). `--compare A B` times two tunings against
 //! each other over a spread of work, by the same measure, and settles nothing: from this
 //! thread, or with `--inside` from one of the pool's, and with `--pause` the calls apart.
-//! `--work conv,product,transform,back,square,order,spectrum` chooses the spread (the first two unless
-//! said): a caller's own transforms forward and backward, a square and a spectrum's
-//! reordering are each placed by a count of their own. `--sizes LEAST,MOST` keeps it to
+//! `--work conv,product,transform,back,square,order,spectrum,tables` chooses the spread (the first two unless
+//! said): a caller's own transforms forward and backward, a square, a spectrum's reordering
+//! and a plan's tables built in lent memory are each placed by a count of their own. `--sizes LEAST,MOST` keeps it to
 //! the sizes between two (points; limbs an operand for a product).
 //! Close what else is running: a tuning measured on a busy machine is that machine's while
 //! busy.
@@ -67,7 +67,7 @@ use bigbits_ntt::dev::{
     ntt_product, ntt_product_scratch_len, ntt_sizes32, ntt_sqr_convolution32, ntt_sqr_convolution64, with_ntt_prime,
     NTTBackward, NTTForward, NTTPrime32, NTTPrimeFn, NTT_ODD_PARTS, NTT_ODD_PARTS64, NTT_POOL, NTT_PRIMES64, Q1,
 };
-use bigbits_ntt::{Bound, Sign, Spectrum, SpectrumPlan, Tuning};
+use bigbits_ntt::{Bound, Convolution, Shape, Sign, Spectrum, SpectrumPlan, Tuning};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::hint::black_box;
@@ -110,6 +110,9 @@ enum Work {
     // or the 60-bit ones. A plan is a tuning's, so each tuning tried gets a plan and spectra of its
     // own, made the first time and kept (leaked) for the run: only the term is timed.
     Term { wide: bool, n: usize, made: Vec<(Tuning, [Spectrum<'static>; 3])> },
+    // A plan's twiddle tables built in lent memory (`Convolution::cpu32_in`, `cpu64_in`): a cyclic
+    // convolution's of n points, so every prime's table is n points.
+    Tables { wide: bool, n: usize, buf: Vec<u64> },
 }
 
 struct Figure {
@@ -229,8 +232,8 @@ impl Figure {
         // Scratch for either tier, since the tuning being tried says which, and for the 60-bit tier
         // on the pool, whose primes side by side take 6 words a point where in turn they take 4.
         let one = Tuning::preset(1);
-        let pooled = one.with_wide(0).with_pool_from64(0);
-        let either = [one.with_wide(0), one.with_wide(usize::MAX), pooled].iter().filter_map(|t| ntt_product_scratch_len(l, l, t).ok()).max()?;
+        let pooled = one.with_wide(Some(0)).with_pool_from64(Some(0));
+        let either = [one.with_wide(Some(0)), one.with_wide(None), pooled].iter().filter_map(|t| ntt_product_scratch_len(l, l, t).ok()).max()?;
         let out = [vec![0; 2 * l - 1], vec![0; 2 * l - 1], vec![0; 2 * l - 1]];
         Self::of(format!("product, {l} limbs an operand"), Work::Product { a: limbs(l, 1), b: limbs(l, 2), out, scratch: vec![0; either] })
     }
@@ -243,8 +246,18 @@ impl Figure {
         Self::of(format!("a shifted term into a {}-bit spectrum, {n} points", if wide { 60 } else { 30 }), Work::Term { wide, n, made: Vec::new() })
     }
 
+    fn tables(n: usize, wide: bool) -> Option<Self> {
+        let shape = Shape::Cyclic { n };
+        let words = if wide { Convolution::table_len64(shape) } else { Convolution::table_len32(shape) }.ok()?;
+        Self::of(format!("a {}-bit plan's lent tables, {n} points", if wide { 60 } else { 30 }), Work::Tables { wide, n, buf: vec![0; words] })
+    }
+
     fn run(&mut self, tuning: &Tuning) {
         match &mut self.work {
+            Work::Tables { wide, n, buf } => {
+                let shape = Shape::Cyclic { n: *n };
+                black_box(if *wide { Convolution::cpu64_in(shape, black_box(buf), tuning) } else { Convolution::cpu32_in(shape, black_box(buf), tuning) }.unwrap());
+            }
             Work::Conv32 { prime, a, b, res, second } => with_ntt_prime(*prime, Conv { a: black_box(a), b, res, second, tuning }),
             Work::Conv64 { a, b, res, second } => {
                 let tw = dyn_ntt_table64::<Q1>(res.len());
@@ -375,10 +388,23 @@ fn pct(log: f64) -> f64 {
 // What a value read against the one a field holds, over a sweep's figures: the logarithms of
 // its time over the held one's, their mean, the worst and the best.
 struct Tried {
-    value: usize,
+    value: Value,
     mean: f64,
     worst: f64,
     best: f64,
+}
+
+// A field's value by name: a number, or `None` where the field is off.
+type Value = Option<usize>;
+
+// Numbers as a sweep's values.
+fn some(values: &[usize]) -> Vec<Value> {
+    values.iter().copied().map(Some).collect()
+}
+
+// A value's place among others: never is past every number.
+fn rank(value: Value) -> (bool, usize) {
+    (value.is_none(), value.unwrap_or(0))
 }
 
 // A step of a threshold's ladder: its work, made when the step is reached.
@@ -433,7 +459,7 @@ impl Tuner {
     }
 
     // One value of a field against the tuning that holds another, over the figures.
-    fn tried(&self, figures: &mut [Figure], held: &Tuning, field: &str, value: usize, pairs: usize, apart: bool) -> Tried {
+    fn tried(&self, figures: &mut [Figure], held: &Tuning, field: &str, value: Value, pairs: usize, apart: bool) -> Tried {
         let with = held.with_named(field, value).unwrap();
         let logs: Vec<f64> = figures.iter_mut().map(|figure| self.read(figure, held, &with, pairs, apart)).collect();
         let (worst, best) = (logs.iter().cloned().fold(f64::MIN, f64::max), logs.iter().cloned().fold(f64::MAX, f64::min));
@@ -449,11 +475,11 @@ impl Tuner {
     // the field. A finer cut keeps the pool's threads awake through a call, which a tight
     // loop reads as a gain and a caller with work of its own between calls pays for in
     // wakes; back to back alone, the cuts came out finer than either gains by.
-    fn sweep(&self, tuning: &mut Tuning, field: &str, values: &[usize], figures: Vec<Option<Figure>>, apart: bool) {
+    fn sweep(&self, tuning: &mut Tuning, field: &str, values: &[Value], figures: Vec<Option<Figure>>, apart: bool) {
         let mut figures: Vec<Figure> = figures.into_iter().flatten().collect();
         let held = tuning.named(field).unwrap();
-        let mut values: Vec<usize> = values.iter().map(|&v| tuning.with_named(field, v).unwrap().named(field).unwrap()).collect();
-        values.sort_unstable();
+        let mut values: Vec<Value> = values.iter().map(|&v| tuning.with_named(field, v).unwrap().named(field).unwrap()).collect();
+        values.sort_unstable_by_key(|&value| rank(value));
         values.dedup();
         values.retain(|&v| v != held);
         if figures.is_empty() || values.is_empty() {
@@ -480,7 +506,7 @@ impl Tuner {
         let slack = if apart { SLACK * band } else { f64::INFINITY };
         let wins = |t: &Tried| t.worst <= slack && (t.mean <= -band || (t.mean < 0.0 && t.best <= -band && t.worst <= band));
         let least = tried.iter().filter(|t| wins(t)).map(|t| t.mean).fold(f64::MAX, f64::min);
-        let place = |value: usize| values.iter().filter(|&&other| (other < value) != (other < held)).count();
+        let place = |value: Value| values.iter().filter(|&&other| (rank(other) < rank(value)) != (rank(other) < rank(held))).count();
         let won = tried.iter().filter(|t| wins(t) && t.mean <= least + 0.005).map(|t| t.value).min_by_key(|&value| place(value));
         // A pool's figures move by more than the band now and then for no reason, and with
         // several values at several sizes one of them will: the winner is measured again, on
@@ -506,7 +532,7 @@ impl Tuner {
     // A threshold is settled a size at a time. Each step of the ladder is the work of one
     // size (every kind the field touches there: both tiers' convolutions and a product) and
     // the field's value that opens it from that size and from nothing smaller. The work is
-    // timed with the field there against the field shut (`usize::MAX`), every other field
+    // timed with the field there against the field shut (`None`), every other field
     // where the tuning has it, and a step's reading is the mean of its work's.
     //
     // With the field at a step, that step and every one above it are open, so what the field
@@ -533,11 +559,11 @@ impl Tuner {
     // points at 1.8 times its time on one thread.)
     fn threshold(&self, tuning: &mut Tuning, field: &str, win: f64, apart: bool, ladder: Vec<(usize, Step<'_>)>) {
         let held = tuning.named(field).unwrap();
-        let shut = tuning.with_named(field, usize::MAX).unwrap();
+        let shut = tuning.with_named(field, None).unwrap();
         // From the top step down: the field's value there, each piece of work's reading
         // against the field shut (the worse of them) with what each way of calling read,
         // and the mean of those readings.
-        type Read = (usize, Vec<(f64, String)>, f64);
+        type Read = (Value, Vec<(f64, String)>, f64);
         let mut steps: Vec<Read> = Vec::new();
         let mut lost = 0;
         for (opens, figures) in ladder.into_iter().rev() {
@@ -545,7 +571,7 @@ impl Tuner {
             if figures.is_empty() {
                 continue;
             }
-            let open = tuning.with_named(field, opens).unwrap();
+            let open = tuning.with_named(field, Some(opens)).unwrap();
             let reads: Vec<(f64, String)> = figures
                 .iter_mut()
                 .map(|figure| {
@@ -583,7 +609,7 @@ impl Tuner {
         let fits = |at: &usize| steps[*at].2 <= -win;
         let least = (0..limit).filter(fits).map(|at| sums[at]).fold(f64::INFINITY, f64::min);
         let at = (0..limit).filter(fits).find(|&at| least <= -self.tie && sums[at] <= least + self.tie);
-        let chosen = at.map_or(usize::MAX, |at| steps[at].0);
+        let chosen = at.and_then(|at| steps[at].0);
         let why = if chosen != held { format!("was {}", show(held)) } else { "kept".to_string() };
         println!("{field:<16} {} ({why}; open against shut a step{}: the field goes where the steps from the top down to it gain the most)", show(chosen), if apart { ", calls back to back and apart, the worse of which counts" } else { "" });
         for (k, (opens, reads, _)) in steps.iter().enumerate() {
@@ -607,7 +633,7 @@ impl Tuner {
         type Makes = fn(usize, usize) -> [Option<Figure>; 2];
         const TRANSFORMS: &[usize] = &[1 << 13, 7 << 11, 15 << 10, 1 << 14, 9 << 11, 5 << 12, 3 << 13, 7 << 12, 15 << 11, 1 << 15, 9 << 12, 5 << 13, 3 << 14, 7 << 13, 15 << 12, 1 << 16, 9 << 13, 5 << 14, 3 << 15, 1 << 17, 1 << 18, 1 << 20, 1 << 22];
         const TERMS: &[usize] = &[1 << 12, 1 << 13, 3 << 12, 1 << 14, 3 << 13, 1 << 15, 3 << 14, 1 << 16, 3 << 15, 1 << 17, 1 << 18, 1 << 20];
-        let kinds: [(&str, &[usize], Makes); 7] = [
+        let kinds: [(&str, &[usize], Makes); 8] = [
             ("conv", &[1 << 10, 1 << 12, 9 << 9, 5 << 10, 3 << 11, 7 << 10, 1 << 13, 9 << 10, 5 << 11, 3 << 12, 7 << 11, 15 << 10, 1 << 14, 5 << 12, 3 << 13, 7 << 12, 15 << 11, 1 << 15, 3 << 14, 1 << 16, 1 << 17, 1 << 18, 15 << 16, 1 << 20], |n, _| [Figure::conv32(n), Figure::conv64(n)]),
             ("product", &[128, 512, 2048, 8192, 32768, 131072, 1 << 20], |l, max| [Figure::product(l, max), None]),
             ("transform", TRANSFORMS, |n, _| [Figure::ntt32(n, false), Figure::ntt64(n, false)]),
@@ -615,6 +641,7 @@ impl Tuner {
             ("square", &[1 << 12, 15 << 9, 1 << 13, 9 << 10, 3 << 12, 7 << 11, 15 << 10, 1 << 14, 9 << 11, 5 << 12, 3 << 13, 1 << 15, 9 << 12, 5 << 13, 3 << 14, 1 << 16, 1 << 18, 1 << 20], |n, _| [Figure::sqr32(n), Figure::sqr64(n)]),
             ("order", &[1 << 13, 1 << 14, 15 << 11, 1 << 15, 9 << 12, 5 << 13, 3 << 14, 7 << 13, 15 << 12, 1 << 16, 9 << 13, 5 << 14, 3 << 15, 1 << 17, 9 << 14, 5 << 15, 3 << 16, 15 << 14, 1 << 18, 3 << 17, 1 << 19, 1 << 20, 1 << 22], |n, _| [Figure::order32(n), Figure::order(n)]),
             ("spectrum", TERMS, |n, _| [Figure::term(n, false), Figure::term(n, true)]),
+            ("tables", &[1 << 12, 1 << 13, 1 << 14, 3 << 13, 1 << 15, 3 << 14, 1 << 16, 3 << 15, 15 << 13, 1 << 17, 3 << 16, 1 << 18, 15 << 15, 1 << 19, 1 << 20, 15 << 17, 1 << 22], |n, _| [Figure::tables(n, false), Figure::tables(n, true)]),
         ];
         if let Some(name) = work.iter().find(|name| kinds.iter().all(|(kind, ..)| kind != name)) {
             panic!("--work takes {}, not {name:?}", kinds.map(|(kind, ..)| kind).join(","));
@@ -638,10 +665,11 @@ impl Tuner {
     fn sizes(&self, t: &mut Tuning) {
         println!("\n-- sizes (one thread)");
         let p2 = |logs: &[u32]| logs.iter().map(|&k| 1usize << k).collect::<Vec<_>>();
-        self.sweep(t, "load_top_from", &[2, 64, 128, 256, 512, 1024, 2048, usize::MAX], p2(&[6, 7, 8, 9, 10, 11, 12]).into_iter().map(Figure::conv32).collect(), false);
+        let tops: Vec<Value> = some(&[2, 64, 128, 256, 512, 1024, 2048]).into_iter().chain([None]).collect();
+        self.sweep(t, "load_top_from", &tops, p2(&[6, 7, 8, 9, 10, 11, 12]).into_iter().map(Figure::conv32).collect(), false);
         // A reordering asks ahead only past 8 MB.
         let orders = p2(&[20, 22, 24]).into_iter().flat_map(|n| [Figure::order32(n), Figure::order(n)]).collect();
-        self.sweep(t, "line", &[32, 64, 128, 256], orders, false);
+        self.sweep(t, "line", &some(&[32, 64, 128, 256]), orders, false);
     }
 
     // How a load or a pointwise product is cut for this pool (`cut_light`; the other passes' cuts
@@ -657,14 +685,13 @@ impl Tuner {
     // square took 0.78 of its time on one thread and 0.37 at 65,536.)
     fn cuts(&self, t: &mut Tuning) {
         println!("\n-- cuts ({} threads)", rayon::current_num_threads());
-        let floor = t.pool_from();
-        if floor == usize::MAX {
+        let Some(floor) = t.pool_from() else {
             println!("    not measured: no call uses this pool, so no pass is cut on it");
             return;
-        }
+        };
         let at = |odd: usize, points: usize| (0..usize::BITS).map(|k| odd << k).find(|&n| n >= points).unwrap_or(odd << 22);
         let (conv, square) = (floor.div_ceil(3), floor.div_ceil(2));
-        let floor64 = if t.pool_from64() == usize::MAX { floor } else { t.pool_from64() };
+        let floor64 = t.pool_from64().unwrap_or(floor);
         let (conv64, square64) = (floor64.div_ceil(3), floor64.div_ceil(2));
         let (least, count) = ([1 << 10, 1 << 12, 1 << 13, 1 << 14, 1 << 15, 1 << 16, 1 << 17], [1, 2, 4, 8, 16]);
         let convs = [at(1, conv), at(1, conv) << 1, at(1, conv) << 2, 1 << 18, 1 << 20, 1 << 22];
@@ -673,8 +700,8 @@ impl Tuner {
             let squares = [at(1, square), at(3, square), at(1, square) << 1, at(1, square) << 2].map(Figure::sqr32).into_iter().chain([at(1, square64), at(1, square64) << 1].map(Figure::sqr64));
             convs.map(Figure::conv32).into_iter().chain(wide).chain(squares).collect()
         };
-        self.sweep(t, "cut_light.least", &least, light(), true);
-        self.sweep(t, "cut_light.count", &count, light(), true);
+        self.sweep(t, "cut_light.least", &some(&least), light(), true);
+        self.sweep(t, "cut_light.count", &some(&count), light(), true);
     }
 
     // How small a block of a transform on this pool is still split (`split_from`): a stage's
@@ -692,8 +719,8 @@ impl Tuner {
         println!("\n-- how small a block of a transform is split ({} threads)", rayon::current_num_threads());
         // Its figures are of both tiers, so both floors are opened for it.
         let (floor, floor64) = (t.pool_from(), t.pool_from64());
-        *t = t.with_pool_from(0).with_pool_from64(0);
-        let values: Vec<usize> = (9..=17).map(|k| 1usize << k).chain([usize::MAX]).collect();
+        *t = t.with_pool_from(Some(0)).with_pool_from64(Some(0));
+        let values: Vec<Value> = (9..=17).map(|k| Some(1usize << k)).chain([None]).collect();
         let convs = [1usize << 15, 1 << 16, 1 << 17, 1 << 18, 15 << 14, 1 << 20];
         let figures = convs.iter().map(|&n| Figure::conv32(n)).chain([1usize << 15, 1 << 16, 1 << 18].iter().map(|&n| Figure::conv64(n)));
         let figures = figures.chain([8192usize, 32768].iter().map(|&l| Figure::product(l, self.max_limbs))).collect();
@@ -743,7 +770,8 @@ impl Tuner {
         self.products_threshold(t, "wide", 17);
         if rayon::current_num_threads() > 1 {
             let words: Vec<usize> = (20..=24).map(|k| 1usize << k).filter(|&n| n / 2 <= 2 * self.max_limbs).collect();
-            self.sweep(t, "trip", &[1 << 18, 1 << 20, 1 << 22, 1 << 24, usize::MAX], words.into_iter().map(Figure::conv64).collect(), false);
+            let trips: Vec<Value> = some(&[1 << 18, 1 << 20, 1 << 22, 1 << 24]).into_iter().chain([None]).collect();
+            self.sweep(t, "trip", &trips, words.into_iter().map(Figure::conv64).collect(), false);
         }
     }
 
@@ -761,22 +789,22 @@ impl Tuner {
         println!("\n-- the GPU, {name}, against {} threads", rayon::current_num_threads());
         let max = self.max_limbs;
         let large = || [1usize << 16, 1 << 18, 1 << 20].into_iter().map(|l| Figure::product(l, max)).collect::<Vec<_>>();
-        let mut on = t.with_device_from(0);
-        self.sweep(&mut on, "device_group", &[64, 128, 256], large(), false);
+        let mut on = t.with_device_from(Some(0));
+        self.sweep(&mut on, "device_group", &some(&[64, 128, 256]), large(), false);
         *t = t.with_device_group(on.device_group());
         // The 60-bit tier's word, on products every one of which it takes and of the sizes it is
         // the device's for; then the product from which it is the faster of the device's two tiers.
         let large64 = || [1usize << 18, 1 << 20, 1 << 21, 1 << 22].into_iter().map(|l| Figure::product(l, max)).collect::<Vec<_>>();
-        let mut wide = t.with_device_from(0).with_device_wide(0);
-        self.sweep(&mut wide, "device_native64", &[0, 1], large64(), false);
+        let mut wide = t.with_device_from(Some(0)).with_device_wide(Some(0));
+        self.sweep(&mut wide, "device_native64", &some(&[0, 1]), large64(), false);
         *t = t.with_device_native64(wide.device_native64());
-        let mut tiers = t.with_device_from(0);
+        let mut tiers = t.with_device_from(Some(0));
         self.products_threshold(&mut tiers, "device_wide", 12);
         *t = t.with_device_wide(tiers.device_wide());
         let mut crossing = *t;
         // Its buffers and tables are memory beside the host's, so by five percent, as `wide`.
         self.products_threshold(&mut crossing, "device_from", 12);
-        println!("    no row takes it: a caller opts in with `.with_device_from({})`", literal(crossing.device_from()));
+        println!("    no row takes it: a caller opts in with `.with_device_from({})`", source(&crossing, "device_from"));
     }
 }
 
@@ -787,11 +815,11 @@ const SLACK: f64 = 2.5;
 // The fields no pool changes, which `sizes` measures on one thread.
 const SIZES: [&str; 2] = ["load_top_from", "line"];
 
-fn show(value: usize) -> String {
+fn show(value: Value) -> String {
     match value {
-        usize::MAX => "never".to_string(),
-        v if v >= 1 << 10 && v.is_power_of_two() => format!("2^{}", v.trailing_zeros()),
-        v => v.to_string(),
+        None => "never".to_string(),
+        Some(v) if v >= 1 << 10 && v.is_power_of_two() => format!("2^{}", v.trailing_zeros()),
+        Some(v) => v.to_string(),
     }
 }
 
@@ -801,7 +829,7 @@ fn main() {
     let value = |name: &str| args.iter().position(|arg| arg == name).and_then(|at| args.get(at + 1)).cloned();
     if flag("--help") || flag("-h") {
         println!("tune [--all] [--only sizes,cuts,pool,pool64,tiers,device] [--threads 1,2,4,8] [--thorough] [--rows] [--max-limbs N] [--pause MICROSECONDS]");
-        println!("tune --compare A B [--threads 8] [--inside] [--pause MICROSECONDS] [--work conv,product,transform,back,square,order,spectrum] [--sizes LEAST,MOST]    two tunings, each a list name=value,.. set on the pool's preset (\"\" for the preset)");
+        println!("tune --compare A B [--threads 8] [--inside] [--pause MICROSECONDS] [--work conv,product,transform,back,square,order,spectrum,tables] [--sizes LEAST,MOST]    two tunings, each a list name=value,.. set on the pool's preset (\"\" for the preset; `never` for a field that is off)");
         return;
     }
     let only: Vec<String> = match value("--only") {
@@ -930,7 +958,7 @@ fn main() {
     if flag("--rows") {
         // A preset's rows (`src/preset.rs`): what each differs by from `BASE` there, which is
         // the sizes with nothing of a pool or a tier.
-        let base = base.with_wide(usize::MAX).with_trip(usize::MAX);
+        let base = base.with_wide(None).with_trip(None);
         println!("\n-- rows for src/preset.rs, from BASE = the sizes above, the pool unused, one tier a product and no trip");
         println!("    BASE: {base:?}");
         for (count, tuning) in &rows {
@@ -938,10 +966,10 @@ fn main() {
             for name in Tuning::NAMES {
                 if tuning.named(name).is_some() {
                     if tuning.named(name) != base.named(name) {
-                        chain += &format!(".with_{name}({})", literal(tuning.named(name).unwrap()));
+                        chain += &format!(".with_{name}({})", source(tuning, name));
                     }
                 } else {
-                    let cut = |of: &Tuning| ["least", "count"].map(|part| of.named(&format!("{name}.{part}")).unwrap());
+                    let cut = |of: &Tuning| ["least", "count"].map(|part| of.named(&format!("{name}.{part}")).flatten().unwrap());
                     if cut(tuning) != cut(&base) {
                         let [least, count] = cut(tuning);
                         chain += &format!(".with_{name}(Cut {{ least: {}, count: {} }})", literal(least), literal(count));
@@ -960,11 +988,12 @@ const ROW: &str = "=row ";
 fn fields(tuning: &Tuning) -> String {
     let mut pairs = Vec::new();
     for name in Tuning::NAMES {
+        let text = |value: Value| value.map_or("never".to_string(), |number| number.to_string());
         match tuning.named(name) {
-            Some(value) => pairs.push(format!("{name}={value}")),
+            Some(value) => pairs.push(format!("{name}={}", text(value))),
             None => {
                 for part in ["least", "count"] {
-                    pairs.push(format!("{name}.{part}={}", tuning.named(&format!("{name}.{part}")).unwrap()));
+                    pairs.push(format!("{name}.{part}={}", text(tuning.named(&format!("{name}.{part}")).unwrap())));
                 }
             }
         }
@@ -972,12 +1001,25 @@ fn fields(tuning: &Tuning) -> String {
     pairs.join(",")
 }
 
-// A tuning with the fields a list of `name=value` names.
+// A tuning with the fields a list of `name=value` names: a number, or `never` for a field that is
+// off.
 fn set(tuning: Tuning, pairs: &str) -> Tuning {
     pairs.split(',').filter(|pair| !pair.is_empty()).fold(tuning, |tuning, pair| {
         let (name, value) = pair.split_once('=').expect("name=value");
-        tuning.with_named(name, value.parse().expect("a number")).expect("a field of a tuning")
+        let value = if value == "never" { None } else { Some(value.parse().expect("a number, or `never`")) };
+        tuning.with_named(name, value).expect("a field of a tuning, and `never` only for one that can be off")
     })
+}
+
+// A field's value as its setter takes it: `Some(..)` or `None` where the field can be off (which
+// is a field that takes `None` by name).
+fn source(tuning: &Tuning, name: &str) -> String {
+    let value = tuning.named(name).expect("a field of a tuning");
+    match value {
+        Some(number) if tuning.with_named(name, None).is_none() => literal(number),
+        Some(number) => format!("Some({})", literal(number)),
+        None => "None".to_string(),
+    }
 }
 
 // A number as source: a power of two as a shift.

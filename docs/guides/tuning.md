@@ -20,6 +20,13 @@ the part a change to the crate has to keep.
 - **The setters are the only way in** (`with_<field>`, `with_named`), each bringing its value
   into the range the kernels take, so no tuning can break an unchecked kernel. A field's range is
   in its doc in the `tuning!` list (`lib.rs`).
+- **A field that can be off is an `Option<usize>`, and `None` is never** (the user's rule,
+  2026-12-02, replacing `usize::MAX` for never): the 14 thresholds ("from n points") and the 3
+  limits ("the most"), 11 of them public. Code reads one through `reaches(from, n)` or
+  `capped(n, most)` (`lib.rs`), never by comparing. By name a value is an `Option<usize>` too:
+  `with_named(name, None)` is refused by a plain number, which is how the tuner tells the two
+  kinds apart, and as text (`NTT_TUNE`, the tuner's `--compare` and `--from`, `out_of_ram`'s
+  `--tune`) `None` is `never`. A new field that can be off is an `Option` from the start.
 - **Every tuning gives the same residues and limbs**, and
   `test_any_tuning_gives_the_same_results` holds the crate to it. **A new field goes in that
   test's `ends`.**
@@ -58,7 +65,7 @@ How it settles a field:
 - **`wide` only where the 60-bit tier wins by 5%.**
 
 **Read a finished row on all kinds of work**: `--compare` with
-`--work conv,product,transform,back,square,order,spectrum`, all four ways (from outside the pool
+`--work conv,product,transform,back,square,order,spectrum,tables`, all four ways (from outside the pool
 and `--inside` it, back to back and `--pause 200`). Then read it through the profiles with
 `scripts/preset-check.sh` (after `scripts/snap.sh <build>`): rows have passed on convolutions
 while a reordering lost.
@@ -68,13 +75,22 @@ points against the tier's floor, and a new kind's count is what it costs against
 time it on the pool against off it at every size, back to back and with `--pause 200`:
 
 ```bash
-cargo run --release --example tune -- --compare "pool_from=18446744073709551615" "pool_from=1" --work <kind>
+cargo run --release --example tune -- --compare "pool_from=never" "pool_from=1" --work <kind>
 ```
 
 A count can be right on one target and not another. A spectrum's reordering only moves memory,
 and on the i7, whose pool is slow to wake, it lost to one thread just past the floor with the
 calls apart (9 to 41%) under the M1's count, so its count is the target's (`REORDER_WORK`): on the
 i7 a third lower, and half again for 32-bit words, with which every reordering on the pool gains.
+
+A plan's lent tables are built as a call is placed, their roots over `TABLES32` (5) or `TABLES64`
+(4) against the tier's floor (`convolution.rs`; `--work tables` is a cyclic plan made on lent
+tables at each size). On the i7 with the calls apart the 30-bit build breaks even at 4.0 to 4.4
+roots a point of the floor on two, six and twelve threads, so 5 is where it gains; the 60-bit
+build breaks even at 2 to 4 by the row, and 4 is the least count with which no size on any row
+is slower (at 3 the two-thread row loses about 5% at 32,768 points). Back to back both gain from far
+lower, which is the reading the floor is not set by. **The M1's counts are not measured**: run
+the same there, and make the count the target's, as `REORDER_WORK` is, if it differs.
 
 ## The cost table and the pool
 
@@ -92,6 +108,16 @@ cargo run --release --example pool_search          # `-- crate`: the crate's poo
 The pool depends on the table. To change it, edit `ntt_pool!` (`field.rs`), rerun `pool_search`,
 and fix `test_ntt_sizes`, `POOL_COST_BOUND` and `POOL_SIX_PRIME_LENGTHS`. The search has the
 selection written a second time and checks it against `ntt_sizes32` each run.
+
+**`POINTS32` goes with the table.** It is the line a plan's points are under (slope, extra),
+beside each target's `NTT_COSTS`, and the public bounds a caller sizes memory by are made from
+it (`design/cpu.md` 2.2). The build proves it against the table and the pool, so a new table or
+pool that breaks it fails to compile on that target (`cargo check --target
+aarch64-unknown-linux-gnu` proves the M1's from the i7). Then set it to the least that passes:
+keep the slope where one lower would take an extra of millions of words, and take the extra
+`test_plans_are_within_their_linear_bounds` names (it asserts the constant is the least). Both
+numbers are what callers see, in the README's table and the constants' docs: a change there is
+a change to the API, and the user's to make.
 
 Since 27 became a size the search no longer picks the crate's pool (run 2026-11-30): under the
 M1's table the crate's worst transform is 1.26 of the least, past the search's 1.25, and another
@@ -113,7 +139,8 @@ the machine in, and keep every step's raw output in `.prof-opt/<date>-<target>-p
    AVX2's 64-bit lanes against a word (`NTT_LANES_CAP=1` in the test binary: kept,
    `design/cpu.md` 3.7), judged on whole products at every width and not on one kind of call.
 3. **The cost table and the pool** (above): paste the rows as the target's `NTT_COSTS` in
-   `preset.rs`, with `POOL_COST_BOUND` and `POOL_SIX_PRIME_LENGTHS` from the search.
+   `preset.rs`, with `POOL_COST_BOUND` and `POOL_SIX_PRIME_LENGTHS` from the search, and
+   `POINTS32` as the build and the bounds test say.
 4. **The rows**: `tune -- --all --thorough --rows --threads 1,2,4,<cores>,<threads> --max-limbs
    4194304`, every width a process of its own. `--max-limbs` bounds the products it times, so the
    tier boundary cannot be found past it; give a product twice the memory it asks for (2^23 limbs
@@ -121,7 +148,7 @@ the machine in, and keep every step's raw output in `.prof-opt/<date>-<target>-p
    two of its ladder between runs: run the pool's part again (`--only pool`) and take a value every
    run was at or under. The cuts are refused on one noisy figure by design, so read each row's
    cuts against its neighbours' with `--compare` before settling them.
-5. **The check**, against the pool unused (`M` is `usize::MAX`), four ways and through the
+5. **The check**, against the pool unused (`never`), four ways and through the
    profiles. No line may read slower than the tie band (2%) in any: a row that loses to one
    thread has its floor too low.
 
@@ -130,9 +157,9 @@ the machine in, and keep every step's raw output in `.prof-opt/<date>-<target>-p
    scripts/preset-check.sh x86 2 4 <cores> <threads>
    # `wide`: a product under the row no slower than on the pool's tier alone
    scripts/ab.py x86 x86 ntt_product_gated 1048576,4194304 --threads <threads> \
-       --a-env NTT_GATES=preset --a-env NTT_TUNE=wide=$M --b-env NTT_GATES=preset
-   ALL=conv,product,square,transform,back,order,spectrum
-   cargo run --release --example tune -- --threads 2,4,<cores>,<threads> --work $ALL --compare "pool_from=$M,pool_from64=$M" ""
+       --a-env NTT_GATES=preset --a-env NTT_TUNE=wide=never --b-env NTT_GATES=preset
+   ALL=conv,product,square,transform,back,order,spectrum,tables
+   cargo run --release --example tune -- --threads 2,4,<cores>,<threads> --work $ALL --compare "pool_from=never,pool_from64=never" ""
    # and with --pause 200, and with --pause 200 --inside
    ```
 

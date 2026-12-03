@@ -9,7 +9,7 @@ use super::field::{
 };
 use super::preset::REORDER_WORK;
 use super::twiddles::{LeafRoots64, NTTDir, NTTForward, NTTTwidles32, NTTTwidles64, MAX_STAGES32};
-use super::{join, join_if, placed, Cut, Tuning};
+use super::{join, join_if, placed, reaches, Cut, Tuning};
 
 /// The transform of `buf` in place mod P, forward or backward by `D`, residues under p in and out.
 /// Forward leaves the sums of `x[j] w^(j k)`, w = `ntt_root32::<P>(n)`, in the stages' order
@@ -226,7 +226,8 @@ fn tiles<T: Copy + Send>(x: Shared<T>, (side, mid): (u32, u32), turned: &[usize;
         return;
     }
     let len = 1usize << side;
-    let (ask_ahead, ask_from, line) = (t.tile_ahead, t.tile_ask_from, t.line);
+    // Whether this buffer is past the cache: there, ask for runs a few ahead.
+    let (ask_ahead, asks, line) = (t.tile_ahead, reaches(t.tile_ask_from, size_of::<T>() << (2 * side + mid)), t.line);
     let mut held = std::mem::MaybeUninit::<[T; 1 << (2 * TILE_LOG)]>::uninit();
     let held = held.as_mut_ptr() as *mut T;
     for b in from..to {
@@ -238,9 +239,8 @@ fn tiles<T: Copy + Send>(x: Shared<T>, (side, mid): (u32, u32), turned: &[usize;
         // by its lesser.
         unsafe {
             let run = |a: usize, b: usize| x.0.add((a << (side + mid)) + (b << side));
-            // Past the cache, ask for runs a few ahead.
             let ask = |a: usize, b: usize| {
-                if size_of::<T>() << (2 * side + mid) < ask_from {
+                if !asks {
                     return;
                 }
                 let run = x.0.wrapping_add(((a + ask_ahead) << (side + mid)) + (b << side));
@@ -360,7 +360,7 @@ pub fn transform32<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tw: &impl NTTTwidl
 #[derive(Clone, Copy)]
 pub(crate) struct Knobs32 {
     leaf_log: u32,
-    prefetch_from: usize,
+    prefetch_from: Option<usize>,
     prefetch_ahead: usize,
 }
 
@@ -607,7 +607,7 @@ unsafe fn pass_5<V: Lanes, P: NTTPrime32, D: NTTDir>(
         (V::splat(ga.w), V::splat(ga.wp)),
         (V::splat(de.w), V::splat(de.wp)),
     ];
-    let far = leg >= knobs.prefetch_from;
+    let far = reaches(knobs.prefetch_from, leg);
     let at = |i: usize, j: usize| i * leg + j;
     let mut j = from;
     while j < to {
@@ -1261,7 +1261,7 @@ pub(crate) fn transform64_of<Q: NTTPrime64, F: Fill64>(buf: &mut [u64], tw: &imp
 pub(crate) fn fills64(n: usize, t: &Tuning) -> bool {
     pool_grain(n, t) != usize::MAX
         && match ntt_radix(n) {
-            2 => n.trailing_zeros().is_multiple_of(2) || n >= t.top8_min,
+            2 => n.trailing_zeros().is_multiple_of(2) || reaches(t.top8_min, n),
             _ => t.splits(n),
         }
 }
@@ -1303,7 +1303,7 @@ fn blocks64<Q: NTTPrime64, D: NTTDir, F: Fill64>(x: &mut [u64], tw: &impl NTTTwi
 
 #[inline(always)]
 fn nines64(len: usize, t: &Tuning) -> bool {
-    len >= t.trip9 && ntt_radix(len) == 3 && ntt_radix(len / 3) == 3
+    reaches(t.trip9, len) && ntt_radix(len) == 3 && ntt_radix(len / 3) == 3
 }
 
 // A radix-3 stage and its thirds' in one trip (`nine64`), then each ninth: the same steps and folds as
@@ -1463,7 +1463,7 @@ pub(crate) fn steps64(n: usize, takes: u64, inv: bool, t: &Tuning) -> Vec<Step64
     let k = len.trailing_zeros();
     let mut pairs = k / 2;
     if whole && len >= 4 {
-        let top = if k % 2 == 1 && len >= t.top8_min {
+        let top = if k % 2 == 1 && reaches(t.top8_min, len) {
             pairs -= 1;
             Step64::Top8 { fold: bound > 4 }
         } else if k % 2 == 1 {
@@ -2169,7 +2169,7 @@ fn multi64_of<Q: NTTPrime64>(x: &mut [u64], grain: usize, roots: &[[u64; 2]], at
 
 #[inline(always)]
 fn doubles64(len: usize, t: &Tuning) -> bool {
-    len >= t.trip && core_splits(len, t)
+    reaches(t.trip, len) && core_splits(len, t)
 }
 
 #[inline(always)]
@@ -2237,7 +2237,7 @@ fn core64_fwd<Q: NTTPrime64, F: Fill64>(x: &mut [u64], roots: &[[u64; 2]], leave
     let blocks = |x: &mut [u64], kids: usize, bound: u64| each_block(x, n / kids, par, 0, &|at, part| block64_fwd::<Q>(part, roots, leaves, kids, at, bound, t));
     if whole && n >= 4 {
         debug_assert!(roots[1][0] == 1 && roots[2][0] == 1);
-        if odd && n >= t.top8_min {
+        if odd && reaches(t.top8_min, n) {
             let grain = t.cut_core.grain(n / 8, par);
             if bound > 4 {
                 top8_fwd::<Q, F, true>(x, roots, grain, fill, t);
@@ -2439,7 +2439,7 @@ fn core64_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<&
     let (par, odd) = (core_splits(n, t), n.trailing_zeros() % 2 == 1);
     let blocks = |x: &mut [u64], kids: usize| each_block(x, n / kids, par, 0, &|at, part| block64_bwd::<Q>(part, roots, leaves, kids, at, t));
     if whole && n >= 4 {
-        if odd && n >= t.top8_min {
+        if odd && reaches(t.top8_min, n) {
             blocks(x, 8);
             return top8_bwd::<Q>(x, roots, t.cut_core.grain(n / 8, par), t);
         }

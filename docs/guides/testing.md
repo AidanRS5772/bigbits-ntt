@@ -11,6 +11,7 @@ crate, so this file carries the whole weight.
 cargo test                                         # NEON on the M1; AVX2, asked of the CPU, on the i7
 cargo test test_ntt_crt_returns_the_coefficient    # one test (tests::<name>)
 cargo test --release                               # no debug_asserts
+cargo test --test no_heap                          # lent plans take nothing from the heap (in `cargo test` too)
 cargo test --features files                        # the calls on files (tests::files)
 cargo test --features wgpu device                  # the GPU, both tiers (device64: the 60-bit tier's)
 cargo test --doc                                   # the plans' rustdoc examples and the README's
@@ -53,6 +54,8 @@ A change to a kernel is judged in a debug build first (its preconditions and laz
   lanes), where `test_vector_lanes_agree_with_one` should print nothing "NOT checked".
 - **WebAssembly** needs `rustup target add wasm32-wasip1`. Node's (18 and later) and wasmtime's
   WASI run the suite; Bun's crashes partway. `usize` is 32 bits there: a shift on a `usize` stays under 32.
+  A panic ends the process there, so the harness leaves `should_panic` tests out, and a check
+  that catches one (`catch_unwind`) runs only under `cfg!(panic = "unwind")`.
 
 ## The rules the suite keeps
 
@@ -84,8 +87,33 @@ A change to a kernel is judged in a debug build first (its preconditions and laz
   `works()` lists every public entry for it, so **a new entry goes there**. It runs half its
   random tunings inside a `rayon::scope`; under WebAssembly rayon makes the calling thread its one
   worker, so every call is "on the pool" and every join runs in turn.
+- **A plan on lent tables is held three ways.** Its tables are the cache's word for word
+  (`test_cached_tables64_match_built_ones`, with a transform on each under every regrouping);
+  it takes nothing from the caches (`test_plans_on_lent_tables_leave_the_caches_alone`, by
+  `CACHE_FETCHES`, a count of this thread's fetches under `cfg(test)`: under `SERIAL` every call
+  runs on the thread that counts, and the cached plan beside it must move the count); and it
+  takes nothing from the heap (`tests/no_heap.rs`, a binary of its own with a counting
+  allocator, through the public names on `Tuning::preset(1)`: every call of every level on both
+  tiers, and each plan with its buffers on the stack as `K N + E` words sized by its constants).
+  **A new call a lent plan can make goes in `tests/no_heap.rs`**, and a new lent form in
+  `works()` too.
+- **Lent tables built across the pool are the ones built in turn**, word for word
+  (`test_lent_tables_are_built_across_the_pool`): both tiers under `SERIAL` and `SPLIT`, and the
+  60-bit tier with its blocks and tables cut from 64 roots, at every size to 2^13 points. Both
+  builds share their code a prime, so what holds the words themselves is the cache's
+  (`test_cached_tables64_match_built_ones`) and the sums. The test counts the build's joins
+  (`TABLE_JOINS`, this thread's, under `cfg(test)`: between primes, between blocks, inside a
+  table) from one of the pool's threads, where the first of each kind is that thread's own: a
+  build in turn makes none, and a build through a plan makes them from its floor and not under
+  it.
+- **Every buffer's linear bound is held to the real plans**
+  (`test_plans_are_within_their_linear_bounds`): at each size, either side of it and at none,
+  under every kind of bound, on and off the pool. The build proves the lines against the size
+  choice (`design/cpu.md` 2.2); this holds the lengths the plans report to them, and asserts each
+  target's extra is the least its slope takes.
 - **The GPU's tests** print "NOT checked" with no adapter, never pass in silence. What they cover
-  is `design/gpu.md` 8.
+  is `design/gpu.md` 8. A product on a plan with lent tables must reach the device
+  (`gpu::PRODUCTS` counts) and, declined, run on its lent tables.
 
 ## Planted faults
 
@@ -93,3 +121,12 @@ A fault put in on purpose (a twiddle one place off, a fold left out, a path's th
 must fail a test; if none fails, the suite has a gap. The GPU's each fail two or three
 (`design/gpu.md` 8). After restoring the file, `touch` it: a restored backup has an old mtime,
 and cargo keeps the faulted build.
+
+For the lent tables: the lent arm of `with_tables64!` dropped (the fetch count fails), a block
+built with the next block's twist (the composite sizes fail), a `Vec` on a path a lent plan runs
+(`no_heap` fails), and a target's `POINTS32` lowered by one (that target does not build). For
+their build on the pool, each failing `test_lent_tables_are_built_across_the_pool`: the far half
+of a prime's blocks built from the near half's first block, a table's top layer from the next
+layer's root, `Plan::lend` not placed, either tier's primes left in turn, and the block's or the
+table's cut never taken. Wrong primes for half a plan fail the sums, not that test: both builds
+share it.

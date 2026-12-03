@@ -193,8 +193,8 @@ differ, so only they are public; the rest are the crate's own (`history.md`, 202
 | `device_group64` | 128 | 256 is 3.9% slower | 128 |
 | `device_columns64` | 8 | 1.12 to 1.16 times 16 from 2^21 limbs | 8 |
 | `device_trip64` | 27 | 15 won once and not again | 27 |
-| `device_chunk64` | never | | never: rows from 2^20 points 59 to 73% slower |
-| `device_batch64` | every column | | every column: 8,192 a pass 2.3 times the time |
+| `device_chunk64` | `None` (what a buffer holds) | | `None`: rows from 2^20 points 59 to 73% slower |
+| `device_batch64` | `None` (every column) | | `None`: 8,192 a pass 2.3 times the time |
 
 On the UHD 630 the device beats one thread's product from about 32,768 limbs an operand (by
 about half from there) and never beats twelve threads'.

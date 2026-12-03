@@ -45,6 +45,8 @@ The pool of 30-bit primes runs it where it reaches and the 60-bit primes past it
 `Tuning::wide`). Built with the `wgpu` feature, a product of at least the tuning's
 `device_from` coefficients runs on a GPU, and on the CPU where there is none or it declines:
 the same limbs either way. `Product::new(n, n, ..)` and `sqr` square.
+`Product::new_in(a, b, &mut tables, ..)` builds its twiddle tables in memory the caller lends
+(`Product::table_len(a, b, &tuning)` words) instead of the process's ("Static callers" below).
 
 ### A convolution
 
@@ -69,8 +71,8 @@ fn main() -> Result<(), bigbits_ntt::NttError> {
 - **`Shape::Cyclic { n }`** runs every prime at n points: mod z^n - 1. `cyclic_len32(min)` and
   `cyclic_len64(min)` give the least n a tier takes. On the pool five or six primes must share
   n, so 27 2^k, which two have, is no cyclic length there.
-- **`cpu32_in(shape, &mut tables, ..)`** builds its twiddle tables in memory the caller lends
-  (`table_len32(shape)` words) instead of the process's.
+- **`cpu32_in(shape, &mut tables, ..)` and `cpu64_in`** build their twiddle tables in memory the
+  caller lends (`table_len32(shape)` or `table_len64(shape)` words) instead of the process's.
 
 ### Spectra: a batch of products
 
@@ -108,6 +110,8 @@ fn main() -> Result<(), bigbits_ntt::NttError> {
 - **What a spectrum is.** It is lazy and in the stages' order, on each prime at the plan's size
   for it, so only spectra of one plan combine. It lives in storage the caller lends.
   `mul_assign` and `square` take pointwise products of spectra.
+- **On lent tables.** `SpectrumPlan::cpu32_in` and `cpu64_in` build the plan's twiddle tables in
+  memory the caller lends (`table_len32(len, bound)` or `table_len64` words).
 - **On a GPU.** `SpectrumPlan::gpu32` and `gpu64` keep their spectra on the device, each in a
   `DeviceStorage` the caller makes of the plan and holds; every call runs there, and what crosses
   is the limbs each way and a shifted term's small tables. `invert` returns the device's first
@@ -159,7 +163,8 @@ device's fault return it: `Convolution::mul` and `sqr`, and `SpectrumPlan::inver
   scratch)` and `sqr_files`, whose output is `lo`, then `mid`, then `hi`. A file is its words,
   little-endian; an output's length is reserved on the disk before it is written, so a full disk
   is an `Io` error; the scratch file is made new at the path given and removed on every exit.
-  These calls hold the 60-bit tier's tables short (`leaf_roots64`, below) whatever the tuning.
+  These calls hold the 60-bit tier's tables short (`leaf_roots64`, below) whatever the tuning;
+  a `Convolution` made on lent tables keeps those, whole and in memory.
   Not on WebAssembly or big-endian targets. On an 8 GB M1 a product of 2^26 limbs an operand ran
   this way in 93 s on the CPU and 44 to 51 s on its GPU (`examples/out_of_ram.rs`).
 
@@ -169,14 +174,117 @@ The caller lends every buffer a call writes, and the plans say how long. Beside 
 keeps what it builds for the process, and nothing frees it:
 
 - **Twiddle tables**, built on demand and cached: about 80 bytes a limb of the largest operand on
-  the 30-bit tier and 96 on the 60-bit tier. `Convolution::cpu32_in` builds a plan's tables in
-  memory you lend instead. `Tuning::with_leaf_roots64(0)` keeps a 60-bit product's tables to
-  about a 64th of that, for 12 to 18% of its time.
+  the 30-bit tier and 96 on the 60-bit tier. Every plan has a form that builds its tables in
+  memory you lend instead (`Product::new_in`, `cpu32_in`, `cpu64_in`: "Static callers" below),
+  and then the cache is neither read nor grown. `Tuning::with_leaf_roots64(Some(0))` keeps a
+  60-bit product's cached tables to about a 64th of that, for 12 to 18% of its time.
 - **On a GPU**, the device's own: 8 bytes a point a prime of tables on the 30-bit tier and 16 on
   the 60-bit tier (made on the device, none on the host), and buffers as large as the largest
   product it has run. A 60-bit product too large for the device's memory is split into smaller
   pieces, down to about the square root of its length, with the rows held in the scratch the
   plan asked for.
+
+## Static callers
+
+A caller with no heap, or whose memory is sized when it is compiled, lends the twiddle tables
+too. Every level has the form, on both tiers:
+
+| Plan | On lent tables | Their length in words |
+|---|---|---|
+| `Product` | `Product::new_in(a, b, &mut tables, &tuning)` | `Product::table_len(a, b, &tuning)` |
+| `Convolution` | `cpu32_in(shape, &mut tables, &tuning)`, `cpu64_in` | `table_len32(shape)`, `table_len64(shape)` |
+| `SpectrumPlan` | `cpu32_in(len, bound, &mut tables, &tuning)`, `cpu64_in` | `table_len32(len, bound)`, `table_len64` |
+
+The plan builds its tables there when it is made and borrows them while it lives. A call on such
+a plan takes nothing from the heap where it stays on the CPU and off the pool: under
+`Tuning::preset(1)` (or `Tuning::default()`), which never touches the pool, and with
+`device_from` left at `None`, as every preset has it. `tests/no_heap.rs` counts the allocations
+of every call on every level, and there are none. A plan with lent tables that the tuning sends
+to the pool or to a GPU still runs there, as any other plan, and those allocate. Its tables are
+built on the pool too, where the tuning's floor takes the build there (below).
+
+**Every buffer is under a line in the plan's lengths**, at every length, so memory of the form
+`K N + E` holds it. With L = a + b for a product or a linear convolution, n for a cyclic one and
+the plan's length for spectra, a buffer is at most `SLOPE * L + EXTRA` words, and each line is a
+pair of constants of the plan's type:
+
+| Buffer | Constants | AArch64 | x86-64 | WebAssembly |
+|---|---|---|---|---|
+| a `Product`'s tables, its scratch | `Product::TABLE_SLOPE`, `TABLE_EXTRA`; `SCRATCH_SLOPE`, `SCRATCH_EXTRA` | 8 L + 120 | 8 L + 248 | 9 L + 39 |
+| 30-bit tables, a 30-bit convolution's scratch | `TABLE_SLOPE32`, `TABLE_EXTRA32`; `Convolution::SCRATCH_SLOPE32`, `SCRATCH_EXTRA32` | 8 L + 120 | 8 L + 248 | 9 L + 39 |
+| a 30-bit spectrum | `SpectrumPlan::SPECTRUM_SLOPE32`, `SPECTRUM_EXTRA32` | 4 L + 60 | 4 L + 124 | 5 L + 20 |
+| 60-bit tables, a 60-bit convolution's scratch | `TABLE_SLOPE64`, `TABLE_EXTRA64`; `Convolution::SCRATCH_SLOPE64`, `SCRATCH_EXTRA64` | 7 L + 6 | 7 L + 6 | 7 L + 6 |
+| the same scratch with the primes in turn | `Convolution::SCRATCH_TURN_SLOPE64`, `SCRATCH_TURN_EXTRA64` | 5 L + 4 | 5 L + 4 | 5 L + 4 |
+| a 60-bit spectrum | `SpectrumPlan::SPECTRUM_SLOPE64`, `SPECTRUM_EXTRA64` | 4 L + 3 | 4 L + 3 | 4 L + 3 |
+
+- **The 30-bit tier's numbers are the target's**, because each prime runs at the cheapest of its
+  sizes by the target's cost table, which is often not the least. They are proved against that
+  table when the crate is built: a table that breaks them does not compile. A target with no
+  table of its own takes AArch64's.
+- **The 60-bit tier's hold to 135 2^38 coefficients** (about 3.7 10^13); its sizes are further
+  apart past that.
+- **The primes run in turn**, sharing one buffer, where a call does not reach the pool
+  (`pool_from64` is `None` in `Tuning::preset(1)`) or the tuning has `turn64` at `Some(0)`.
+- **The lines are the worst case.** A plan says what it really takes (`table_len`, `scratch_len`,
+  `spectrum_len`), which is less at most lengths: about 6 words a limb of a + b on the 30-bit
+  tier. Tables, scratch and spectrum storage may be longer than asked; a product's limbs and a
+  convolution's coefficients are exactly `out_len` and `len`, so slice those.
+
+Where N is a const generic, an array's length cannot be worked out from it, but a count of rows
+that does not depend on N can be. So the constants size a buffer as `2 * SLOPE` rows of N words
+(a + b is 2 N) and `EXTRA` more:
+
+```rust
+use bigbits_ntt::{NttError, Product, Tuning};
+
+/// K rows of N words and E more, one after another: K N + E words.
+#[repr(C)]
+struct Words<const N: usize, const K: usize, const E: usize> {
+    rows: [[u64; N]; K],
+    extra: [u64; E],
+}
+
+impl<const N: usize, const K: usize, const E: usize> Words<N, K, E> {
+    const fn new() -> Self {
+        Words { rows: [[0; N]; K], extra: [0; E] }
+    }
+
+    fn words(&mut self) -> &mut [u64] {
+        // SAFETY: `repr(C)` over nothing but `u64`s, so K N + E of them with no padding.
+        unsafe { std::slice::from_raw_parts_mut((self as *mut Self).cast(), K * N + E) }
+    }
+}
+
+/// a b for two N-limb integers, with every buffer on the stack.
+fn mul<const N: usize>(a: &[u64; N], b: &[u64; N]) -> Result<[[u64; N]; 2], NttError> {
+    let mut tables = Words::<N, { 2 * Product::TABLE_SLOPE }, { Product::TABLE_EXTRA }>::new();
+    let mut scratch = Words::<N, { 2 * Product::SCRATCH_SLOPE }, { Product::SCRATCH_EXTRA }>::new();
+    let mut out = [[0u64; N]; 2];
+    let product = Product::new_in(N, N, tables.words(), &Tuning::preset(1))?;
+    product.mul(a, b, out.as_flattened_mut(), scratch.words());
+    Ok(out)
+}
+
+fn main() -> Result<(), NttError> {
+    // (2^128 - 1)^2 = 2^256 - 2^129 + 1.
+    assert_eq!(mul(&[u64::MAX; 2], &[u64::MAX; 2])?, [[1, 0], [u64::MAX - 1, u64::MAX]]);
+    Ok(())
+}
+```
+
+Building a plan's tables is part of making it. On one thread of the i7 that is 0.55 ns a point a
+prime on the 30-bit tier, 5 to 6% of a convolution there from 2^14 points, and 2.1 to 2.9 ns on
+the 60-bit tier, 6 to 10% of one; a plan kept for many calls pays it once. Under a tuning that
+uses the pool, a build over the tier's floor is spread over it as a call is, the primes side by
+side and the 60-bit tier's tables in pieces: on the i7's presets, with the calls apart, 1.15 to
+3.1 times faster on the 60-bit tier and 1.1 to 1.5 on the 30-bit tier, less once the tables are
+past the cache (1.3 to 1.8, and at most 1.15), where memory bounds a build.
+
+The pool is rayon's, and so is what it takes from the heap: its threads when it starts, and a
+1,520-byte block of its queue every 63 calls handed in from a thread outside it. From one of the
+pool's own threads a lent plan's calls took nothing (2,000 products of 2^16 limbs on each tier,
+counted over every thread, rayon 1.12). That is a measurement of rayon, not a promise of this
+crate's: a caller that must stay off the heap stays off the pool.
 
 ## The primes
 
@@ -238,10 +346,12 @@ use bigbits_ntt::{Cut, Tuning};
 
 // This pool's preset, then two fields of our own.
 let tuning = Tuning::preset(rayon::current_num_threads())
-    .with_pool_from(1 << 18)
+    .with_pool_from(Some(1 << 18))
     .with_cut_light(Cut { least: 1 << 13, count: 2 });
+// No preset sends a product to a GPU, and one thread's never touches the pool.
+assert_eq!((tuning.device_from(), Tuning::preset(1).pool_from()), (None, None));
 // By name, for a tuner or a tuning kept as text.
-let tuning = tuning.with_named("trip", 1 << 20).unwrap();
+let tuning = tuning.with_named("trip", Some(1 << 20)).unwrap();
 println!("{tuning:?}"); // the preset it comes from and the calls that change it
 ```
 
@@ -250,21 +360,26 @@ the field's range, so every tuning there can be gives the same results: the kern
 tuning do not check, and a field is not public for that reason. Each field's range is in its
 rustdoc.
 
+**A field that says from what size something is done, or the most of something, is an
+`Option<usize>`: `None` is never (or no limit), `Some(0)` always.** Eleven of the fifteen are:
+every one in the table but `cut_light`, `line`, `device_group` and `device_native64`. By name
+(`with_named`, `named`) those take and give `None` too, and a plain number refuses it.
+
 | Fields | What they are |
 |---|---|
-| `pool_from` | The work from which a call runs on rayon's pool, in the points its transforms go over (a transform of n points is n, a convolution 3 n, a square 2 n, a product its primes' convolutions together, a spectrum's term a fraction of its primes' points). `usize::MAX`, which the one-thread preset has: never. |
+| `pool_from` | The work from which a call runs on rayon's pool, in the points its transforms go over (a transform of n points is n, a convolution 3 n, a square 2 n, a product its primes' convolutions together, a spectrum's term a fraction of its primes' points, a plan's tables built in lent memory a fraction of their roots). `None`, which the one-thread preset has: never. |
 | `pool_from64` | The same for the 60-bit tier's calls, in its points. A 60-bit point is about three times the work, so this is the lower of the two. |
 | `split_from` | In a call that is on the pool, the points from which a block of one transform is split into pieces that run side by side. (Whole transforms need no number: on the pool a product's primes run side by side, and so do a convolution's two forward transforms.) |
-| `wide` | Coefficients from which a `Product` takes the 60-bit tier where the pool of 30-bit primes would also reach. Its tables are twice the pool's. |
+| `wide` | Coefficients from which a `Product` takes the 60-bit tier where the pool of 30-bit primes would also reach (`None`: only past its reach). Its tables are twice the pool's. |
 | `trip` | The least block of the 60-bit core whose pass and the passes under it are one trip over it. It pays on a wide pool, where a pass waits on memory: the x86-64 presets from four threads have it, the M1's none. |
-| `cut_light` | How a load or a pointwise product is cut into stretches for the pool (`Cut`: the points of a stretch, the fewest stretches a pass). |
-| `load_top_from` | Points from which a 30-bit convolution's load joins its first layer. |
+| `cut_light` | How a load or a pointwise product is cut into stretches for the pool (`Cut`: the points of a stretch, the fewest stretches a pass), and a 60-bit plan's tables as they are built in lent memory there. |
+| `load_top_from` | Points from which a 30-bit convolution's load joins its first layer (`None`: never). |
 | `line` | The bytes of a cache line, how far apart a spectrum's reordering into frequency order asks ahead. Only the crate's own tools reorder. |
-| `turn64` | Points a prime from which a 60-bit product's primes run in turn on the pool, sharing one buffer for the second operand: its scratch is then 4 words a point where it is 6. Off the pool they always run in turn. For a caller short of memory; never in a preset. |
-| `leaf_roots64` | Points of a 60-bit product's core from which its leaves make their own roots, so that its tables hold only the layers above them: about a 64th of their memory, for 12 to 18% of the time. For a caller short of memory; never in a preset. |
-| `device_from`, `device_group` | Built with `wgpu`: the coefficients from which a `Product` runs on a GPU (`usize::MAX`, which every preset has: never), and the threads of a workgroup of the 30-bit tier there. |
-| `device_wide`, `device_native64` | The 60-bit tier on a GPU: the coefficients from which a product on the device takes that tier where the 30-bit one also reaches (never, in every preset), and whether it holds a word as one of the device's 64-bit integers or as two 32-bit ones. |
-| `device_memory64` | The most bytes a 60-bit product may hold on a GPU: past it, one prime's tables at a time, then rows out of core in the scratch. |
+| `turn64` | Points a prime from which a 60-bit product's primes run in turn on the pool, sharing one buffer for the second operand: its scratch is then 4 words a point where it is 6. Off the pool they always run in turn. For a caller short of memory; `None` in every preset. |
+| `leaf_roots64` | Points of a 60-bit product's core from which its leaves make their own roots, so that its tables hold only the layers above them: about a 64th of their memory, for 12 to 18% of the time. For a caller short of memory; `None` in every preset. |
+| `device_from`, `device_group` | Built with `wgpu`: the coefficients from which a `Product` runs on a GPU (`None`, which every preset has: never), and the threads of a workgroup of the 30-bit tier there. |
+| `device_wide`, `device_native64` | The 60-bit tier on a GPU: the coefficients from which a product on the device takes that tier where the 30-bit one also reaches (`None` in every preset: only past its reach), and whether it holds a word as one of the device's 64-bit integers or as two 32-bit ones. |
+| `device_memory64` | The most bytes a 60-bit product may hold on a GPU: past it, one prime's tables at a time, then rows out of core in the scratch. `None`: what the device has. |
 
 Everything else the crate's speed turns on (its leaves and tiles, how its other passes are cut,
 the CRT's block, when the radix-5 stage asks ahead, the GPU's other shapes) measured the same on
@@ -343,7 +458,8 @@ how a word is brought under 2p on the 60-bit tier.
 
 Built with the `wgpu` feature, a product of either tier can run on a GPU, whole: every
 prime's convolution and the CRT on the device, through Vulkan, Metal or DX12. **You opt in,
-call by call, with `Tuning::with_device_from`**: no preset sends a product there. From that
+call by call, with `Tuning::with_device_from`**: every preset has it at `None`, never, so no
+product goes there (or allocates what a device needs) unless you say. From that
 many coefficients a `Product` takes the device, whichever tier it would take on the CPU.
 On the device it runs the pool of 30-bit primes where that has sizes, and the three 60-bit
 primes past the pool's reach (or from `with_device_wide`). Where there is no device or it fails
@@ -360,7 +476,7 @@ use bigbits_ntt::Tuning;
 
 // A caller on one thread: the device from operands of about 24,576 limbs, where an M1's GPU
 // measured faster than one of its cores.
-let tuning = Tuning::preset(1).with_device_from(49_151);
+let tuning = Tuning::preset(1).with_device_from(Some(49_151));
 ```
 
 On an M1, through Metal:
@@ -369,7 +485,7 @@ On an M1, through Metal:
   value above. From 262,144 limbs it takes about a quarter of the time: 19.5 ms for a product
   of 2^20 limbs an operand, against 86.
 - **Against all eight cores** it is faster from about 393,216 limbs an operand
-  (`with_device_from(786_431)`), taking 13 to 35% less time from there to 4M limbs; under
+  (`with_device_from(Some(786_431))`), taking 13 to 35% less time from there to 4M limbs; under
   that the cores are the faster.
 - **The 60-bit tier on the device** takes a fifth of one thread's time on that tier, and 0.63
   to 0.76 of all eight cores' from 262,144 limbs an operand.
@@ -382,7 +498,9 @@ and what it measured.
 
 - Nothing has been timed on a discrete GPU, and AVX-512 has never run.
 - On a GPU: a spectrum past the device's memory (it is a `Device` error from `device_storage`),
-  and lent tables (`cpu32_in` has no GPU form).
+  and lent tables (the device makes and keeps its own, so a GPU call allocates).
+- A short form of the 60-bit tier's lent tables (what `leaf_roots64` is to the cached ones): a
+  lent plan's are whole, 48 bytes a point.
 - A CUDA backend is planned and not built (`docs/plans/cubecl.md`, `docs/plans/cuda.md`).
 - A single-prime level (one prime's transform or convolution, on primes a caller chooses) was
   built and removed: on the crate's own primes it had little use.

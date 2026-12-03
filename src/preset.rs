@@ -1,11 +1,20 @@
-//! What has been measured, by target: `Tuning::preset`'s rows, the cost table, and how a 60-bit
-//! word is brought under 2p. `m1` is the M1's, which other targets start from.
+//! What has been measured, by target: `Tuning::preset`'s rows, the cost table (and the line its
+//! plans' points are under), and how a 60-bit word is brought under 2p. `m1` is the M1's, which
+//! other targets start from.
 use crate::field::NTT_ODD_PARTS;
 use crate::size::NTT_MAX_TWOS32;
 use crate::{Cut, Tuning};
 
 /// What a convolution costs a point at each size: at `[i][k]`, for `NTT_ODD_PARTS[i]` 2^k points.
 pub(crate) type Costs = [[u32; NTT_MAX_TWOS32 + 1]; NTT_ODD_PARTS.len()];
+
+/// The line a plan's points are under: any five or six of the pool's primes a plan takes for n
+/// coefficients, each at its cheapest size by the target's costs, have at most `.0 * n + .1` points
+/// between them. A caller with memory of fixed size holds a plan's tables, scratch and spectra by
+/// it (`Product::TABLE_SLOPE` and the rest). `size.rs` proves it when the crate is built and its
+/// tests hold `.1` to the least there is; after a change to the costs or the pool, the build says
+/// if it no longer holds and `test_plans_are_within_their_linear_bounds` what the least is.
+pub(crate) type Points = (usize, usize);
 
 /// What a spectrum's reordering counts for `placed`, in sixteenths of a transform point a word:
 /// `[32-bit words, 64-bit words]`, each `(a power of two, a mixed size)`. Its time against a
@@ -15,23 +24,23 @@ pub(crate) type ReorderWork = [(usize, usize); 2];
 // The Apple M1's (NEON; the 60-bit tier a word at a time). Other targets override what they name.
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 mod m1 {
-    use super::{Costs, Cut, ReorderWork, Tuning};
+    use super::{Costs, Cut, Points, ReorderWork, Tuning};
 
     // What no pool width changes.
     pub(crate) const BASE: Tuning = Tuning::FLOOR
         .with_leaf_log(12)
-        .with_load_top_from(512)
-        .with_prefetch_from(1 << 18)
+        .with_load_top_from(Some(512))
+        .with_prefetch_from(Some(1 << 18))
         .with_prefetch_ahead(256)
         .with_crt_block(256)
         .with_twist_run(1024)
         .with_tile_ahead(4)
-        .with_tile_ask_from(8 << 20)
+        .with_tile_ask_from(Some(8 << 20))
         .with_line(128)
         .with_leaf64(1 << 12)
         .with_tile64(1 << 9)
-        .with_top8_min(1 << 11)
-        .with_trip9(1 << 19)
+        .with_top8_min(Some(1 << 11))
+        .with_trip9(Some(1 << 19))
         .with_device_layers(3)
         .with_device_group(256)
         .with_device_columns(32)
@@ -41,20 +50,20 @@ mod m1 {
         .with_device_columns64(8)
         .with_device_native64(1)
         .with_device_trip64(27)
-        .with_device_batch64(usize::MAX)
+        .with_device_batch64(None)
         .with_cut_light(Cut { least: 1 << 15, count: 8 })
         .with_cut_stage(Cut { least: 1 << 12, count: 4 })
         .with_cut_core(Cut { least: 1 << 12, count: 1 })
         .with_cut_crt(Cut { least: 1 << 12, count: 4 })
         .with_cut_last(Cut { least: 1 << 15, count: 8 })
-        .with_split_from(1 << 12);
+        .with_split_from(Some(1 << 12));
 
     // A row per thread count; a pool takes the greatest at or under its width.
     pub(crate) const PRESETS: &[(usize, Tuning)] = &[
-        (1, BASE.with_wide(16777215)),
-        (2, BASE.with_pool_from(30720).with_pool_from64(13824).with_wide(12582911).with_cut_light(Cut { least: 1 << 10, count: 8 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 10, count: 8 })),
-        (4, BASE.with_pool_from(49152).with_pool_from64(27648).with_wide(8388607).with_cut_light(Cut { least: 1 << 12, count: 4 }).with_cut_stage(Cut { least: 1 << 12, count: 1 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 13, count: 8 })),
-        (8, BASE.with_pool_from(98304).with_pool_from64(73728).with_wide(8388607).with_cut_light(Cut { least: 1 << 13, count: 4 }).with_cut_stage(Cut { least: 1 << 12, count: 1 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 13, count: 8 })),
+        (1, BASE.with_wide(Some(16777215))),
+        (2, BASE.with_pool_from(Some(30720)).with_pool_from64(Some(13824)).with_wide(Some(12582911)).with_cut_light(Cut { least: 1 << 10, count: 8 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 10, count: 8 })),
+        (4, BASE.with_pool_from(Some(49152)).with_pool_from64(Some(27648)).with_wide(Some(8388607)).with_cut_light(Cut { least: 1 << 12, count: 4 }).with_cut_stage(Cut { least: 1 << 12, count: 1 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 13, count: 8 })),
+        (8, BASE.with_pool_from(Some(98304)).with_pool_from64(Some(73728)).with_wide(Some(8388607)).with_cut_light(Cut { least: 1 << 13, count: 4 }).with_cut_stage(Cut { least: 1 << 12, count: 1 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 13, count: 8 })),
     ];
 
     // A convolution's cost a point by size (1024 = 1x at 2^10 points), and the pool search's figures
@@ -73,6 +82,10 @@ mod m1 {
     #[cfg(test)]
     pub(crate) const POOL_SIX_PRIME_LENGTHS: usize = 5;
 
+    // Under this table any plan of the pool's for n coefficients has at most 8 n + 120 points: the
+    // six cheapest primes come to 8 n just past 15 2^20, and at 65 coefficients to 120 over.
+    pub(crate) const POINTS32: Points = (8, 120);
+
     // 3/8 of a point a word for a power of two, 3/4 for a mixed size, whatever the word.
     pub(crate) const REORDER_WORK: ReorderWork = [(6, 12), (6, 12)];
 
@@ -88,13 +101,13 @@ pub(crate) use m1::*;
 // AVX2's four lanes.
 #[cfg(target_arch = "x86_64")]
 mod x86_64 {
-    use super::{Costs, Cut, ReorderWork, Tuning};
+    use super::{Costs, Cut, Points, ReorderWork, Tuning};
 
     // The M1's but where the i7 measured otherwise: where the load joins the first layer, the
     // reordering's line (64 bytes, as its cache's), and on its GPU (an Intel UHD Graphics 630) a
     // 30-bit workgroup of 128 threads and a 60-bit word as two 32-bit ones.
     pub(crate) const BASE: Tuning = super::m1::BASE
-        .with_load_top_from(1 << 10)
+        .with_load_top_from(Some(1 << 10))
         .with_line(64)
         .with_device_group(128)
         .with_device_native64(0);
@@ -112,10 +125,10 @@ mod x86_64 {
     // limbs).
     pub(crate) const PRESETS: &[(usize, Tuning)] = &[
         (1, BASE),
-        (2, BASE.with_pool_from(110592).with_pool_from64(32256).with_wide(16777215).with_cut_light(Cut { least: 1 << 10, count: 8 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 10, count: 8 })),
-        (4, CUTS.with_pool_from(82944).with_pool_from64(30720).with_wide(8388607).with_trip(1 << 20)),
-        (6, CUTS.with_pool_from(82944).with_pool_from64(32256).with_wide(4194303).with_trip(1 << 20)),
-        (12, CUTS.with_pool_from(98304).with_pool_from64(46080).with_wide(4194303).with_trip(1 << 20).with_split_from(1 << 13)),
+        (2, BASE.with_pool_from(Some(110592)).with_pool_from64(Some(32256)).with_wide(Some(16777215)).with_cut_light(Cut { least: 1 << 10, count: 8 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 10, count: 8 })),
+        (4, CUTS.with_pool_from(Some(82944)).with_pool_from64(Some(30720)).with_wide(Some(8388607)).with_trip(Some(1 << 20))),
+        (6, CUTS.with_pool_from(Some(82944)).with_pool_from64(Some(32256)).with_wide(Some(4194303)).with_trip(Some(1 << 20))),
+        (12, CUTS.with_pool_from(Some(98304)).with_pool_from64(Some(46080)).with_wide(Some(4194303)).with_trip(Some(1 << 20)).with_split_from(Some(1 << 13))),
     ];
 
     // The least of five runs of `profile_costs`.
@@ -133,6 +146,10 @@ mod x86_64 {
     #[cfg(test)]
     pub(crate) const POOL_SIX_PRIME_LENGTHS: usize = 5;
 
+    // The same line as the M1's and further over it at its worst: six primes at 128 points for 65
+    // coefficients.
+    pub(crate) const POINTS32: Points = (8, 248);
+
     // Under the M1's count a reordering went to the pool where it lost to one thread with the calls
     // apart: 9 to 41% at 147,456 to 262,144 32-bit words, 14 to 19% at 262,144 64-bit words on six
     // and twelve threads. On the pool it gains from about 245,760 words (a mixed size) and 2^19.
@@ -146,7 +163,7 @@ pub(crate) use x86_64::*;
 #[cfg(target_arch = "wasm32")]
 mod wasm32 {
     pub(crate) use super::m1::*;
-    use super::{Costs, Tuning};
+    use super::{Costs, Points, Tuning};
 
     pub(crate) const PRESETS: &[(usize, Tuning)] = &[(1, BASE)];
 
@@ -159,6 +176,9 @@ mod wasm32 {
         // Not measured: dear enough that no 27 size is chosen.
         [1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000, 1000000], // 27 2^k
     ];
+    // With no 27 size the six cheapest primes come to 8.4 n (just past 5 2^21), so the line is 9 n.
+    pub(crate) const POINTS32: Points = (9, 39);
+
     #[cfg(test)]
     pub(crate) const POOL_COST_BOUND: (u64, u64) = (13, 10);
     #[cfg(test)]
@@ -180,7 +200,7 @@ pub(crate) use other::*;
 
 const _: () = {
     assert!(!PRESETS.is_empty() && PRESETS[0].0 == 1);
-    assert!(PRESETS[0].1.pool_from == usize::MAX && PRESETS[0].1.pool_from64 == usize::MAX);
+    assert!(PRESETS[0].1.pool_from.is_none() && PRESETS[0].1.pool_from64.is_none());
     let mut at = 1;
     while at < PRESETS.len() {
         assert!(PRESETS[at - 1].0 < PRESETS[at].0);

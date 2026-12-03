@@ -4,10 +4,11 @@
 use super::field::{
     as_points, by_arch, factor, mod_mul32, mod_mul64, mul_shoup, mul_shoup64, ntt_pool, ntt_primes64, root64, rounded_from,
     shoup_of64, shoup_pre, shoup_under, size_parts, size_parts64, with_ntt_prime, Lanes, Montgomery, NTTPrime32,
-    NTTPrime64, NTTPrimeFn, Red, Reduce, NTT_ODD_PARTS,
+    NTTPrime64, NTTPrimeFn, Red, Reduce, NTT_ODD_PARTS, Q1, Q2, Q3,
 };
 use super::size::{NttSizes, NTT_MAX_PRIMES};
 use super::transform::{frequency, ntt_radix, under};
+use super::{join, join_if, Tuning};
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::sync::{Arc, RwLock};
@@ -259,16 +260,33 @@ pub(crate) struct LentTables32<'t> {
     core: (usize, usize),
 }
 
-pub(crate) fn lend32<'t>(sizes: &NttSizes, tables: &'t mut [u64]) -> [LentTables32<'t>; NTT_MAX_PRIMES] {
+// A plan's pool primes' tables, built in `tables`: a prime after another where it is, side by side on
+// the pool (`tuning.on_pool`, as `placed` hands it).
+pub(crate) fn lend32<'t>(sizes: &NttSizes, tables: &'t mut [u64], tuning: &Tuning) -> [LentTables32<'t>; NTT_MAX_PRIMES] {
     assert!(tables.len() >= sizes.points(), "a plan's tables take {} words and were lent {}", sizes.points(), tables.len());
     let mut lent = [LentTables32 { tw: &[], outer: [(0, 0, 0); MAX_STAGES32], core: (0, 0) }; NTT_MAX_PRIMES];
-    let mut rest = tables;
-    for (at, (&prime, &n)) in sizes.primes().iter().zip(sizes.sizes()).enumerate() {
-        let (buf, more) = rest.split_at_mut(n);
-        lent[at] = with_ntt_prime(prime, Build { buf });
-        rest = more;
-    }
+    build32(sizes.primes(), sizes.sizes(), &mut tables[..sizes.points()], &mut lent[..sizes.cnt], tuning.on_pool);
     lent
+}
+
+// These primes' tables one after another in `tables`, into `lent`: in turn, or each half on the pool.
+fn build32<'t>(primes: &[usize], sizes: &[usize], tables: &'t mut [u64], lent: &mut [LentTables32<'t>], par: bool) {
+    if let ([prime], [slot]) = (primes, &mut *lent) {
+        *slot = with_ntt_prime(*prime, Build { buf: tables });
+        return;
+    }
+    #[cfg(test)]
+    if par {
+        joined(0);
+    }
+    let half = primes.len() / 2;
+    let (first, last) = tables.split_at_mut(sizes[..half].iter().sum());
+    let (lent_first, lent_last) = lent.split_at_mut(half);
+    join_if(
+        par,
+        move || build32(&primes[..half], &sizes[..half], first, lent_first, par),
+        move || build32(&primes[half..], &sizes[half..], last, lent_last, par),
+    );
 }
 
 struct Build<'t> {
@@ -299,20 +317,77 @@ macro_rules! with_tables32 {
 }
 pub(crate) use with_tables32;
 
-// `body` with `tw` a 60-bit prime's tables: short ones from `leaf_roots64`, or the process's.
+// `body` with `tw` a 60-bit prime's tables: lent ones (whole, whatever `leaf_roots64`), short ones from
+// `leaf_roots64`, or the process's.
 macro_rules! with_tables64 {
-    ($q:ty, $n:expr, $t:expr, |$tw:ident| $body:expr) => {{
+    ($q:ty, $lent:expr, $n:expr, $t:expr, |$tw:ident| $body:expr) => {{
         let (n, t): (usize, &$crate::Tuning) = ($n, $t);
-        if 1 << n.trailing_zeros() >= t.leaf_roots64 {
-            let $tw = &$crate::twiddles::short_ntt_table64::<$q>(n, t.leaf64);
-            $body
-        } else {
-            let $tw = &$crate::twiddles::dyn_ntt_table64::<$q>(n);
-            $body
+        match $lent {
+            Some(lent) => {
+                let $tw = &$crate::twiddles::SliceNTTTwidles64::<$q>::typed(lent);
+                $body
+            }
+            None if $crate::reaches(t.leaf_roots64, 1 << n.trailing_zeros()) => {
+                let $tw = &$crate::twiddles::short_ntt_table64::<$q>(n, t.leaf64);
+                $body
+            }
+            None => {
+                let $tw = &$crate::twiddles::dyn_ntt_table64::<$q>(n);
+                $body
+            }
         }
     }};
 }
 pub(crate) use with_tables64;
+
+// A plan's lent tables, of its tier. The pool's are the larger (a prime's stages each have a table);
+// a box for them would be an allocation, which lent tables are there to do without.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Lent<'t> {
+    Pool([LentTables32<'t>; NTT_MAX_PRIMES]),
+    Wide([LentTables64<'t>; 3]),
+}
+
+impl<'t> Lent<'t> {
+    // The pool's primes' tables; a 60-bit plan has none of these.
+    pub(crate) fn pool(&self) -> &[LentTables32<'t>] {
+        match self {
+            Lent::Pool(tables) => tables,
+            Lent::Wide(_) => unreachable!("a plan on the pool's primes was lent the 60-bit tier's tables"),
+        }
+    }
+
+    // The j-th 60-bit prime's tables.
+    pub(crate) fn wide(&self, j: usize) -> LentTables64<'t> {
+        match self {
+            Lent::Wide(tables) => tables[j],
+            Lent::Pool(_) => unreachable!("a plan on the 60-bit primes was lent the pool's tables"),
+        }
+    }
+}
+
+// How often this thread has taken tables from the process's caches: a plan on lent tables never does.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CACHE_FETCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// The joins this thread has made building lent tables: between primes, between a prime's blocks, and
+// inside a block's table.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TABLE_JOINS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+#[cfg(test)]
+fn joined(kind: usize) {
+    TABLE_JOINS.with(|joins| {
+        let mut made = joins.get();
+        made[kind] += 1;
+        joins.set(made);
+    });
+}
 
 impl std::fmt::Debug for LentTables32<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -440,6 +515,8 @@ ntt_pool!(pool_caches);
 // A transform's tables from the prime's cache; what is missing is built under the write lock. No lock
 // is held while a transform runs.
 pub fn dyn_ntt_table32<P: NTTPrime32>(n: usize) -> DynNTTTwidles32<P> {
+    #[cfg(test)]
+    CACHE_FETCHES.with(|fetches| fetches.set(fetches.get() + 1));
     let (outer, core) = stages(n);
     // A poisoned lock guards tables that are whole or absent.
     let found = P::cache().read().unwrap_or_else(|e| e.into_inner()).handles(outer, core);
@@ -505,14 +582,19 @@ pub(crate) fn core_kind(odd: usize, freq: usize) -> (u64, u64) {
 
 // Each layer's first root, a 2^(d + 1)-th root of the twist: the deepest worked out, each above it its
 // square.
-pub(crate) fn layer_roots64<Q: NTTPrime64>((num, den): (u64, u64), layers: u32) -> Vec<u64> {
+pub(crate) fn layer_roots64<Q: NTTPrime64>(kind: (u64, u64), layers: u32) -> Vec<u64> {
     let mut roots = vec![0; layers as usize];
-    let mut w = root64::<Q>(num, den << layers);
+    layer_roots64_into::<Q>(kind, &mut roots);
+    roots
+}
+
+// The same into `roots`, a layer each: no allocation, for tables built in lent memory.
+fn layer_roots64_into<Q: NTTPrime64>((num, den): (u64, u64), roots: &mut [u64]) {
+    let mut w = root64::<Q>(num, den << roots.len());
     for root in roots.iter_mut().rev() {
         *root = w;
         w = mod_mul64(w, w, Q::P);
     }
-    roots
 }
 
 // The step of index bit t: the primitive 2^(t + 2)-th root.
@@ -534,23 +616,158 @@ pub(crate) fn times_steps64<Q: NTTPrime64>(mut w: u64, i: usize, steps: &[[u64; 
 // A core table past its first `have` entries, for blocks twisted by w_den^num, roots in bit-reversed
 // order.
 pub(crate) fn fill_core64<Q: NTTPrime64>(kind: (u64, u64), have: usize, table: &mut [[u64; 2]]) {
+    fill_core64_cut::<Q>(kind, have, table, usize::MAX)
+}
+
+// The same on the pool: a table over `grain` roots has its top layer, half of it, made beside the
+// layers under it (`usize::MAX`: a layer after another, where it is).
+fn fill_core64_cut<Q: NTTPrime64>(kind: (u64, u64), have: usize, table: &mut [[u64; 2]], grain: usize) {
     let len = table.len();
     debug_assert!(len.is_power_of_two() && (have == 0 || have.is_power_of_two()));
-    let (firsts, steps) = (layer_roots64::<Q>(kind, len.trailing_zeros()), core_steps64::<Q>(len.trailing_zeros().saturating_sub(1)));
-    let mut m = have.max(1);
-    while m < len {
-        table[m] = shoup_of64::<Q>(firsts[m.trailing_zeros() as usize]);
-        let mut l = 1;
-        while l < m {
-            let step = steps[l.trailing_zeros() as usize];
-            let (done, rest) = table[m..2 * m].split_at_mut(l);
-            for (next, &[root, _]) in rest[..l].iter_mut().zip(done.iter()) {
-                *next = shoup_of64::<Q>(under(mul_shoup64(root, step, Q::P), Q::P));
-            }
-            l *= 2;
-        }
+    // A root a layer and a step a bit, on the stack: a table has under 64 layers.
+    let (layers, bits) = (len.trailing_zeros() as usize, len.trailing_zeros().saturating_sub(1) as usize);
+    let (mut firsts, mut units, mut steps) = ([0u64; usize::BITS as usize], [0u64; usize::BITS as usize], [[0u64; 2]; usize::BITS as usize]);
+    layer_roots64_into::<Q>(kind, &mut firsts[..layers]);
+    layer_roots64_into::<Q>((1, 2), &mut units[..bits]);
+    for (step, &unit) in steps.iter_mut().zip(&units[..bits]) {
+        *step = shoup_of64::<Q>(unit);
+    }
+    let from = have.max(1);
+    if len > grain && from <= len / 2 {
+        #[cfg(test)]
+        joined(2);
+        // The two are the same work: the layers under the top one are as many roots as it is.
+        let (under_it, top) = table.split_at_mut(len / 2);
+        join(|| fill_layer64::<Q>(firsts[top.len().trailing_zeros() as usize], &steps, top), || fill_layers64::<Q>(&firsts, &steps, from, under_it));
+    } else {
+        fill_layers64::<Q>(&firsts, &steps, from, table);
+    }
+}
+
+// Layers `[m, 2m)` of a core table from m = `from` to its length, each from its first root.
+#[inline]
+fn fill_layers64<Q: NTTPrime64>(firsts: &[u64], steps: &[[u64; 2]], from: usize, table: &mut [[u64; 2]]) {
+    let mut m = from;
+    while m < table.len() {
+        fill_layer64::<Q>(firsts[m.trailing_zeros() as usize], steps, &mut table[m..2 * m]);
         m *= 2;
     }
+}
+
+// A layer from its first root: each half is the one before it times a step.
+#[inline]
+fn fill_layer64<Q: NTTPrime64>(first: u64, steps: &[[u64; 2]], layer: &mut [[u64; 2]]) {
+    layer[0] = shoup_of64::<Q>(first);
+    let mut l = 1;
+    while l < layer.len() {
+        let step = steps[l.trailing_zeros() as usize];
+        let (done, rest) = layer.split_at_mut(l);
+        for (next, &[root, _]) in rest[..l].iter_mut().zip(done.iter()) {
+            *next = shoup_of64::<Q>(under(mul_shoup64(root, step, Q::P), Q::P));
+        }
+        l *= 2;
+    }
+}
+
+/// A 60-bit prime's tables for one transform, built in memory the caller lends: a table a block of
+/// the core, each `core` roots, one after another (a transform of n points has n / core blocks, each
+/// of its own twist, so n roots: two words a point).
+pub struct SliceNTTTwidles64<'t, Q: NTTPrime64> {
+    tw: &'t [[u64; 2]],
+    core: usize,
+    _phantom: PhantomData<Q>,
+}
+
+impl<'t, Q: NTTPrime64> SliceNTTTwidles64<'t, Q> {
+    /// `buf` is two words a point of the transform.
+    pub fn build(buf: &'t mut [u64]) -> Self {
+        Self::build_cut(buf, usize::MAX)
+    }
+
+    // The same with its blocks' tables side by side on the pool, cut while a run of them is over
+    // `grain` roots (`usize::MAX`: a block after another, where it is).
+    pub(crate) fn build_cut(buf: &'t mut [u64], grain: usize) -> Self {
+        let (tw, odd_word) = buf.as_chunks_mut::<2>();
+        let n = tw.len();
+        debug_assert!(odd_word.is_empty() && size_parts64(n.max(1)).is_some(), "{n} points are no transform's");
+        let core = 1usize << n.max(1).trailing_zeros();
+        fill_blocks64::<Q>(n / core, 0, core, tw, grain);
+        Self { tw, core, _phantom: PhantomData }
+    }
+
+    pub(crate) fn untyped(&self) -> LentTables64<'t> {
+        LentTables64 { tw: self.tw, core: self.core }
+    }
+
+    pub(crate) fn typed(lent: LentTables64<'t>) -> Self {
+        SliceNTTTwidles64 { tw: lent.tw, core: lent.core, _phantom: PhantomData }
+    }
+}
+
+impl<Q: NTTPrime64> NTTTwidles64<Q> for SliceNTTTwidles64<'_, Q> {}
+
+impl<Q: NTTPrime64> Tables64<Q> for SliceNTTTwidles64<'_, Q> {
+    fn core(&self, block: usize) -> &[[u64; 2]] {
+        &self.tw[block * self.core..][..self.core]
+    }
+}
+
+// A 60-bit prime's lent tables without its type.
+#[derive(Clone, Copy)]
+pub(crate) struct LentTables64<'t> {
+    tw: &'t [[u64; 2]],
+    core: usize,
+}
+
+impl std::fmt::Debug for LentTables64<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LentTables64 {{ {} words }}", 2 * self.tw.len())
+    }
+}
+
+// Blocks `from..` of a transform of `odd` blocks, a table of `core` roots each, one after another in
+// `tables`: in turn, or each half on the pool while they are over `grain` roots, and then a table
+// over `grain` roots in two (`fill_core64_cut`).
+fn fill_blocks64<Q: NTTPrime64>(odd: usize, from: usize, core: usize, tables: &mut [[u64; 2]], grain: usize) {
+    let blocks = tables.len() / core;
+    if blocks > 1 && tables.len() > grain {
+        #[cfg(test)]
+        joined(1);
+        let half = blocks / 2;
+        let (first, last) = tables.split_at_mut(half * core);
+        join(|| fill_blocks64::<Q>(odd, from, core, first, grain), || fill_blocks64::<Q>(odd, from + half, core, last, grain));
+        return;
+    }
+    for (block, table) in tables.chunks_exact_mut(core).enumerate() {
+        // No pass reads the first entry (a root is at `[m + i]`, m at least 1): zero, as the cache's.
+        table[0] = [0, 0];
+        fill_core64_cut::<Q>(core_kind(odd, frequency(odd, from + block)), 0, table, grain);
+    }
+}
+
+// The three primes' tables for a transform of n points, built in `tables`, two words a point a prime: a
+// prime after another where it is, side by side on the pool (`tuning.on_pool`, as `placed` hands it),
+// and there each prime's blocks side by side too and a block's table in two, cut as a light pass is.
+pub(crate) fn lend64<'t>(n: usize, tables: &'t mut [u64], tuning: &Tuning) -> [LentTables64<'t>; 3] {
+    assert!(tables.len() / 6 >= n, "a plan's tables take {} words and were lent {}", 6 * n, tables.len());
+    let (t1, rest) = tables.split_at_mut(2 * n);
+    let (t2, rest) = rest.split_at_mut(2 * n);
+    let t3 = &mut rest[..2 * n];
+    if !tuning.on_pool {
+        return [
+            SliceNTTTwidles64::<Q1>::build(t1).untyped(),
+            SliceNTTTwidles64::<Q2>::build(t2).untyped(),
+            SliceNTTTwidles64::<Q3>::build(t3).untyped(),
+        ];
+    }
+    #[cfg(test)]
+    joined(0);
+    let grain = tuning.cut_light.grain(n, true);
+    let (l1, (l2, l3)) = join(
+        || SliceNTTTwidles64::<Q1>::build_cut(t1, grain).untyped(),
+        || join(|| SliceNTTTwidles64::<Q2>::build_cut(t2, grain).untyped(), || SliceNTTTwidles64::<Q3>::build_cut(t3, grain).untyped()),
+    );
+    [l1, l2, l3]
 }
 
 pub struct DynNTTTables64<Q: NTTPrime64> {
@@ -651,6 +868,8 @@ pub(crate) fn short_ntt_table64<Q: NTTPrime64>(n: usize, leaf: usize) -> ShortNT
 /// The 60-bit tier's tables for a transform of n points, from the prime's cache, as handles.
 pub fn dyn_ntt_table64<Q: NTTPrime64>(n: usize) -> DynNTTTwidles64<Q> {
     debug_assert!(size_parts64(n.max(1)).is_some(), "{n} points are no transform's");
+    #[cfg(test)]
+    CACHE_FETCHES.with(|fetches| fetches.set(fetches.get() + 1));
     let core = 1 << n.max(1).trailing_zeros();
     let odd = n.max(1) / core;
     let found = Q::cache().read().unwrap_or_else(|e| e.into_inner()).handles(odd, core);

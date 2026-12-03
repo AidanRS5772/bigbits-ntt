@@ -17,8 +17,8 @@ was built or worked out, measured, and dropped. How each part works now is in `c
   depends on whether the pool is awake, which only the caller knows (`cpu.md` 5).
 - **Every number that changes speed and nothing else is a field of `Tuning`**, with presets by
   target and thread count. The crate keeps no knob of its own.
-- **The caller lends all memory**: scratch, spectrum storage, the 32-bit tables of `cpu32_in`,
-  scratch files.
+- **The caller lends all memory**: scratch, spectrum storage, scratch files, and the twiddle
+  tables where it asks, on every level and both tiers (2026-12-02, below).
 - **The lanes are the build's.** A run-time lane cap and a lanes field in `Tuning` were removed;
   only a generic x86-64 build asks the CPU.
 - **Flags are types**, turned from values once by `typed!`: a 30-bit spectrum's terms ran 1.15
@@ -51,6 +51,60 @@ was built or worked out, measured, and dropped. How each part works now is in `c
   `device_trip64`, `device_chunk64` (rows 59 to 73% slower than one buffer) and `device_batch64`
   (a pass of 8,192 columns 2.3 times every column's time). `cut_light` and `split_from` differ only
   on twelve threads, each by under 1%. Raw output at `.prof-opt/2026-12-01-universal/` on the i7.
+- **2026-12-02: every level and both tiers take lent tables, and every buffer has a linear
+  bound** (the user's decisions, widening the API frozen on 2026-11-30). `Product` always took
+  its tables from the process's caches and the 60-bit tier had no lent form, so a caller with
+  only the stack could not use the crate: BigBits' static integers, N limbs by N, whose memory is
+  `K N + E` words for const generics and literals. Nor could such a caller size a buffer: stable
+  Rust takes no `const fn` of a generic N as an array's length. So `Product::new_in`,
+  `Convolution::cpu64_in` and `SpectrumPlan::cpu64_in` joined the two `cpu32_in`s, and each
+  buffer's line in the plan's lengths is a pair of flat named constants (`TABLE_SLOPE32`,
+  `SCRATCH_EXTRA`, ...). Settled with it:
+  - **The bounds hold at every length**, not from some least N, and are **constants, not a
+    function**: a count of rows that does not depend on N is what an array of `[u64; N]` can
+    take.
+  - **The 30-bit slope is the target's**: 8 on AArch64 and x86-64, 9 on WebAssembly, each with
+    the least extra its cost table takes, proved when the crate is built (`cpu.md` 2.2). One
+    slope of 9 everywhere was the other choice. A figure of 8.13 worked out by hand before the
+    proof existed was wrong; the proof has the last word.
+  - **Not keyed by thread count** (asked, as a `THREAD1` set). Only the 60-bit scratch differs
+    with it, 4 words a point with the primes in turn against 6 side by side, and that got a pair
+    of its own (`SCRATCH_TURN_SLOPE64`).
+  - **A 60-bit lent table is whole**: `leaf_roots64` is the cached tables' switch, and a lent
+    plan ignores it.
+  - **The GPU may allocate.** A lent `Product` goes to the device where `device_from` says, as
+    any other, on the device's own tables; static code stays on the CPU by leaving it at `None`.
+- **2026-12-02: a threshold that can be off is an `Option`** (the user's rule: `usize::MAX` for
+  "never" read as a number). 17 of `Tuning`'s 40 fields, 11 of them public: `None` is never, or
+  no limit, by name too (`with_named(name, None)`, which a plain field refuses) and as `never`
+  in `NTT_TUNE` and the tuner's text. They are read only through `reaches` and `capped`. `Tuning`
+  grew by 136 bytes and no figure moved, in pairs over both of `scripts/ab.py`'s matrices on the
+  i7 (the two rows that read 1.8 and 2.0% slower in seven pairs read as the same build against
+  itself in fifteen).
+- **2026-12-02: a plan's lent tables are built on the pool** where the tuning takes the build
+  there (asked for by the user the day the lent forms went in; they had been built where the
+  plan was made, a prime after another). `placed` weighs the build as it does a call, its roots
+  over `TABLES32` (5) or `TABLES64` (4) against the tier's floor, so `Tuning::preset(1)` still
+  builds where it is and takes nothing from the heap. On the pool the 30-bit primes are built
+  side by side; the 60-bit primes too, each prime's blocks side by side and a block's table in
+  two. On the i7 with the calls apart, each preset against the pool unused: the 60-bit build is
+  1.15 to 3.1 times faster from its floor (1.3 to 1.8 past the cache, where the build is bound
+  by memory at about 10 GB/s written), the 30-bit build 1.1 to 1.5 times from 98,304 to 262,144
+  points a prime and level to 1.15 past the cache. Two threads give the 30-bit build nothing
+  just past its floor (level within 7%) and a tenth from 196,608 points. From one of the pool's
+  own threads, with nothing to hand over, both gain more (1.4 to 2.0 and 1.6 to 3.4 in the
+  cache), and no size on any row is slower any of the four ways. Settled with it:
+  - **A block's table is cut once**, its top layer beside the layers under it, which are as many
+    roots. Without it a power of two's three tables gained 1.0 to 1.7 from 65,536 to 262,144
+    points where a composite size's gained 2 to 3, and lost 4% on two threads at 65,536; with it
+    they gain 1.4 to 1.9.
+    Cutting the layers under the top one again gave nothing in the cache (the top layer bounds
+    the time) and 5 to 10% less past it.
+  - **The counts are the i7's.** The M1's are not measured (`plans/open.md`).
+  - **A caller that must stay off the heap stays off the pool**, which is rayon's to allocate
+    for: counted over every thread, 2,000 lent products from a thread outside the pool took 63
+    blocks of 1,520 bytes (rayon's queue of work handed in, a block every 63 entries, two entries
+    a product), and from one of the pool's own threads none.
 - **2026-11-30: x86-64 has its own presets and cost table**, measured on an Intel Core i7-8750H
   (AVX2; six cores, twelve threads; Linux) and kept at `.prof-opt/2026-11-30-x86-presets/` there.
   Asking ahead got an x86 form (`prefetcht0`), which pays (`cpu.md` 2.4), and the 60-bit tier kept
@@ -120,6 +174,16 @@ Each lost its measurement. Don't bring one back without a new reason.
   bus alone (`gpu.md` 7).
 - **Pairing the 60-bit tier's forward passes**, as the 30-bit tier pairs a product's operands:
   nothing to share.
+- **The host's tables built on the device** (asked on 2026-12-02, for lent and cached tables
+  alike). Timed with what exists, the device's own 60-bit table made and read back
+  (`gpu::table64`) against one thread's build on the i7's UHD 630: 0.49 ms against 0.036 at 2^14
+  points, 1.0 against 0.15 at 2^16, 4.0 against 0.56 at 2^18, 15 against 3.9 at 2^20, 95 against
+  10 at 2^22, so 4 to 13 times slower, on shared memory where reading back costs least. No
+  device could win much: the table ends in a copy into the host's memory, which is itself a
+  third to a half of one thread's build (1.1 ms of 3.9 at 2^20, 4.8 of 10 at 2^22), and the
+  pool's build is already bound by memory. Nothing was built. The device's own tables are
+  another matter: the 60-bit tier's are made there already (`gpu.md` 4), and the 30-bit tier's
+  are the host's cache's, sent once a size (`gpu.md` 3, `plans/open.md`).
 
 **The API**
 

@@ -10,7 +10,11 @@
 //!
 //! Each is a plan made for a shape, which says at once what it cannot do ([`NttError`]) and how
 //! long every buffer is; the caller lends every buffer and passes a [`Tuning`]. The twiddle tables
-//! are the process's (or, on the 32-bit primes, built in memory the caller lends). Built with the
+//! are the process's, or built in memory the caller lends ([`Product::new_in`], and `cpu32_in` and
+//! `cpu64_in` of the other two): a call on such a plan that stays on the CPU and off the pool
+//! takes nothing from the heap. Every buffer is under a line in the plan's lengths, which each
+//! plan's `SLOPE` and `EXTRA` constants give ([`Product::TABLE_SLOPE`]), for a caller whose memory
+//! is sized when it is compiled. Built with the
 //! `wgpu` feature the GPU runs what a plan sends it, and a GPU's spectra live in a
 //! [`DeviceStorage`] the caller holds; with `files`, a product or a convolution runs from files past
 //! memory.
@@ -111,19 +115,47 @@ const fn cut(c: Cut) -> Cut {
     Cut { least: within(c.least, 1, usize::MAX), count: within(c.count, 1, usize::MAX) }
 }
 
-// A field's value by the rest of its name: nothing, or a cut's `.least` and `.count`.
+// Whether `n` is at or past a threshold; `None` is never.
+#[inline(always)]
+pub(crate) const fn reaches(from: Option<usize>, n: usize) -> bool {
+    match from {
+        Some(from) => n >= from,
+        None => false,
+    }
+}
+
+// `n`, and no more than a limit; `None` is no limit.
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) const fn capped(n: usize, most: Option<usize>) -> usize {
+    match most {
+        Some(most) if most < n => most,
+        _ => n,
+    }
+}
+
+// A threshold or a limit no less than `least`; `None` stays.
+const fn at_least(v: Option<usize>, least: usize) -> Option<usize> {
+    match v {
+        Some(v) => Some(within(v, least, usize::MAX)),
+        None => None,
+    }
+}
+
+// A field's value by the rest of its name: nothing, or a cut's `.least` and `.count`. Only a field
+// that can be `None` takes or gives one.
 trait Knob: Sized {
-    fn part(&self, part: &str) -> Option<usize>;
-    fn with_part(self, part: &str, value: usize) -> Option<Self>;
+    fn part(&self, part: &str) -> Option<Option<usize>>;
+    fn with_part(self, part: &str, value: Option<usize>) -> Option<Self>;
     fn source(&self) -> String;
 }
 
 impl Knob for usize {
-    fn part(&self, part: &str) -> Option<usize> {
-        part.is_empty().then_some(*self)
+    fn part(&self, part: &str) -> Option<Option<usize>> {
+        part.is_empty().then_some(Some(*self))
     }
-    fn with_part(self, part: &str, value: usize) -> Option<Self> {
-        part.is_empty().then_some(value)
+    fn with_part(self, part: &str, value: Option<usize>) -> Option<Self> {
+        value.filter(|_| part.is_empty())
     }
     fn source(&self) -> String {
         if *self == usize::MAX {
@@ -134,12 +166,27 @@ impl Knob for usize {
     }
 }
 
-impl Knob for u32 {
-    fn part(&self, part: &str) -> Option<usize> {
-        part.is_empty().then_some(*self as usize)
+impl Knob for Option<usize> {
+    fn part(&self, part: &str) -> Option<Option<usize>> {
+        part.is_empty().then_some(*self)
     }
-    fn with_part(self, part: &str, value: usize) -> Option<Self> {
-        part.is_empty().then_some(value.min(u32::MAX as usize) as u32)
+    fn with_part(self, part: &str, value: Option<usize>) -> Option<Self> {
+        part.is_empty().then_some(value)
+    }
+    fn source(&self) -> String {
+        match self {
+            Some(value) => format!("Some({})", value.source()),
+            None => "None".to_string(),
+        }
+    }
+}
+
+impl Knob for u32 {
+    fn part(&self, part: &str) -> Option<Option<usize>> {
+        part.is_empty().then_some(Some(*self as usize))
+    }
+    fn with_part(self, part: &str, value: Option<usize>) -> Option<Self> {
+        value.filter(|_| part.is_empty()).map(|value| value.min(u32::MAX as usize) as u32)
     }
     fn source(&self) -> String {
         self.to_string()
@@ -147,17 +194,17 @@ impl Knob for u32 {
 }
 
 impl Knob for Cut {
-    fn part(&self, part: &str) -> Option<usize> {
+    fn part(&self, part: &str) -> Option<Option<usize>> {
         match part {
-            ".least" => Some(self.least),
-            ".count" => Some(self.count),
+            ".least" => Some(Some(self.least)),
+            ".count" => Some(Some(self.count)),
             _ => None,
         }
     }
-    fn with_part(self, part: &str, value: usize) -> Option<Self> {
+    fn with_part(self, part: &str, value: Option<usize>) -> Option<Self> {
         match part {
-            ".least" => Some(Cut { least: value, ..self }),
-            ".count" => Some(Cut { count: value, ..self }),
+            ".least" => Some(Cut { least: value?, ..self }),
+            ".count" => Some(Cut { count: value?, ..self }),
             _ => None,
         }
     }
@@ -179,14 +226,18 @@ macro_rules! tuning {
         /// results; the setters are the only way to change one. Numbers that measured the same on
         /// every machine timed are the crate's own and not fields here.
         ///
+        /// A field that says from what size something is done, or the most of something, is an
+        /// `Option<usize>`: `None` is never (or no limit), `Some(0)` always.
+        ///
         /// ```
         /// use bigbits_ntt::Tuning;
         /// // The preset for a pool of eight threads, its 30-bit tier kept off the pool under
         /// // more work.
-        /// let tuning = Tuning::preset(8).with_pool_from(1 << 18);
-        /// assert_eq!(tuning.pool_from(), 1 << 18);
-        /// // One thread's preset never touches the pool.
-        /// assert_eq!(Tuning::preset(1).pool_from(), usize::MAX);
+        /// let tuning = Tuning::preset(8).with_pool_from(Some(1 << 18));
+        /// assert_eq!(tuning.pool_from(), Some(1 << 18));
+        /// // One thread's preset never touches the pool, and no preset a GPU.
+        /// assert_eq!(Tuning::preset(1).pool_from(), None);
+        /// assert_eq!(tuning.device_from(), None);
         /// ```
         #[derive(Clone, Copy, PartialEq, Eq)]
         pub struct Tuning {
@@ -236,9 +287,11 @@ macro_rules! tuning {
             /// and `<field>.count`.
             pub const NAMES: &'static [&'static str] = &[$(stringify!($field),)*];
 
-            /// This tuning with the named field set through its setter; `None` for no such name.
+            /// This tuning with the named field set through its setter; `None` for no such name,
+            /// and for `None` given to a field that is a plain number (which is how to tell the
+            /// two kinds of field apart by name).
             #[must_use]
-            pub fn with_named(self, name: &str, value: usize) -> Option<Self> {
+            pub fn with_named(self, name: &str, value: Option<usize>) -> Option<Self> {
                 $(
                     if let Some(part) = name.strip_prefix(stringify!($field)) {
                         if part.is_empty() || part.starts_with('.') {
@@ -249,8 +302,8 @@ macro_rules! tuning {
                 None
             }
 
-            /// The named field's value; `None` for no such name.
-            pub fn named(&self, name: &str) -> Option<usize> {
+            /// The named field's value, a plain number's as `Some` of it; `None` for no such name.
+            pub fn named(&self, name: &str) -> Option<Option<usize>> {
                 $(
                     if let Some(part) = name.strip_prefix(stringify!($field)) {
                         if part.is_empty() || part.starts_with('.') {
@@ -267,7 +320,7 @@ macro_rules! tuning {
 
             // `with_named` over every field, the crate's own too.
             #[allow(dead_code)]
-            pub(crate) fn with_any_named(self, name: &str, value: usize) -> Option<Self> {
+            pub(crate) fn with_any_named(self, name: &str, value: Option<usize>) -> Option<Self> {
                 if let Some(set) = self.with_named(name, value) {
                     return Some(set);
                 }
@@ -283,7 +336,7 @@ macro_rules! tuning {
 
             // `named` over every field, the crate's own too.
             #[allow(dead_code)]
-            pub(crate) fn any_named(&self, name: &str) -> Option<usize> {
+            pub(crate) fn any_named(&self, name: &str) -> Option<Option<usize>> {
                 if let Some(value) = self.named(name) {
                     return Some(value);
                 }
@@ -338,36 +391,38 @@ tuning! {
         /// The work from which a call of the 30-bit tier runs on rayon's pool, in the points its
         /// transforms go over: a spectrum's forward transform its primes' points, a convolution 3 n a
         /// prime, a square 2 n, a [`Product`] its primes' convolutions together, and a spectrum's term
-        /// or pointwise product a fraction of its primes' points (what it costs against a transform).
-        /// `usize::MAX`: never, as in every one-thread preset.
+        /// or pointwise product a fraction of its primes' points (what it costs against a transform),
+        /// as building a plan's tables in lent memory is a fraction of their roots.
+        /// `None`: never, as in every one-thread preset.
         ///
         /// Under it a call never touches the pool. Over it, a call from outside the pool is taken there
         /// whole; from one of the pool's threads it runs where it is.
-        pool_from, with_pool_from: usize = |v| v;
+        pool_from, with_pool_from: Option<usize> = |v| v;
         /// [`pool_from`](Self::pool_from) for the 60-bit tier's calls (a 64-bit convolution or
         /// spectrum, a product on that tier), in its points (each about three times the work).
-        pool_from64, with_pool_from64: usize = |v| v;
+        pool_from64, with_pool_from64: Option<usize> = |v| v;
         /// On the pool, the points from which a block of one transform splits into pieces run side by
-        /// side (never a core under 256 points). `usize::MAX`: no transform splits. Whole transforms
+        /// side (never a core under 256 points). `None`: no transform splits. Whole transforms
         /// always run side by side there.
-        split_from, with_split_from: usize = |v| v;
+        split_from, with_split_from: Option<usize> = |v| v;
         /// Coefficients from which a [`Product`] takes the 60-bit tier where the 30-bit one also
-        /// reaches (a [`Convolution`] or a [`SpectrumPlan`] names its own). `usize::MAX`: only past its
+        /// reaches (a [`Convolution`] or a [`SpectrumPlan`] names its own). `None`: only past its
         /// reach.
-        wide, with_wide: usize = |v| v;
+        wide, with_wide: Option<usize> = |v| v;
         /// The least block of the 60-bit core whose two-layer pass and its quarters' passes share one
-        /// trip where the core splits. `usize::MAX`: never. At least 16.
-        trip, with_trip: usize = |v| within(v, 16, usize::MAX);
+        /// trip where the core splits. `None`: never. At least 16.
+        trip, with_trip: Option<usize> = |v| at_least(v, 16);
         /// Points a prime from which a 60-bit product's three primes run in turn on the pool, each
         /// convolution splitting on its own, sharing one buffer for the second operand's points: there
         /// [`Product::scratch_len`] and [`Convolution::scratch_len`] ask 4 words a point, not 6. Off
-        /// the pool they always run in turn. `usize::MAX`: side by side on the pool at every size.
-        turn64, with_turn64: usize = |v| v;
-        /// How a load or a pointwise product is cut for the pool.
+        /// the pool they always run in turn. `None`: side by side on the pool at every size.
+        turn64, with_turn64: Option<usize> = |v| v;
+        /// How a load or a pointwise product is cut for the pool, and a 60-bit plan's tables as they
+        /// are built in lent memory there.
         cut_light, with_cut_light: Cut = |v| cut(v);
         /// Points from which a 30-bit convolution loads an operand and runs its widest layer in one
-        /// pass.
-        load_top_from, with_load_top_from: usize = |v| within(v, 2, usize::MAX);
+        /// pass. `None`: never. At least 2.
+        load_top_from, with_load_top_from: Option<usize> = |v| at_least(v, 2);
         /// The bytes of a cache line, how far apart a spectrum's reordering into frequency order asks
         /// for its runs ahead: 8 to 4,096. Only the crate's own tools reorder a spectrum; no plan reads
         /// this.
@@ -375,30 +430,31 @@ tuning! {
         /// Points of a 60-bit product's core from which its leaves make their own roots, of a leaf's
         /// table and a root a layer, and its tables hold only what the passes above them read (a 64th of
         /// a leaf from the top): of the tables' 16 bytes a point a prime, and their reads, nearly
-        /// nothing, for the arithmetic of the leaves' roots. The same words. `usize::MAX`: never.
-        leaf_roots64, with_leaf_roots64: usize = |v| v;
+        /// nothing, for the arithmetic of the leaves' roots. The same words. `None`: never. A plan on
+        /// lent tables (`cpu64_in`, [`Product::new_in`]) holds whole tables and does not read this.
+        leaf_roots64, with_leaf_roots64: Option<usize> = |v| v;
         /// Coefficients from which a [`Product`] runs on a GPU (built with the `wgpu` feature),
         /// whichever tier it would take on the CPU: there on the 30-bit tier where that has sizes and
         /// the product is under [`device_wide`](Self::device_wide), and on the 60-bit tier otherwise.
-        /// `usize::MAX`: never, as in every preset. Without the feature, with no device, or where the
+        /// `None`: never, as in every preset. Without the feature, with no device, or where the
         /// device declines a product (its limits, its memory, an error), the product runs on the CPU.
         /// A [`Convolution`] made by `gpu32` or `gpu64` runs there at every size.
-        device_from, with_device_from: usize = |v| v;
+        device_from, with_device_from: Option<usize> = |v| v;
         /// The threads a workgroup on the GPU in the 30-bit tier: a power of two from 1 to 256. A
         /// workgroup's tile in workgroup memory is the points its threads hold, and the core's passes
         /// take a tile at a time where a block holds one (and the device's workgroup memory does).
         device_group, with_device_group: u32 = |v| 1 << (usize::BITS - 1 - within(v as usize, 1, 256).leading_zeros());
         /// Coefficients from which a product on a GPU runs on the 60-bit tier where the 30-bit tier also
-        /// has sizes for it. `usize::MAX`: only past the 30-bit tier's reach, where the device always
+        /// has sizes for it. `None`: only past the 30-bit tier's reach, where the device always
         /// runs the 60-bit tier.
-        device_wide, with_device_wide: usize = |v| v;
+        device_wide, with_device_wide: Option<usize> = |v| v;
         /// Whether the 60-bit tier's GPU kernels hold a word as one of the device's 64-bit integers,
         /// where it has them, rather than as two 32-bit ones: 0 or 1. The words are the same.
         device_native64, with_device_native64: u32 = |v| within(v as usize, 0, 1) as u32;
         /// The most bytes a 60-bit product holds on the GPU, the tables kept for the process among them.
         /// Past it a product holds one prime's tables at a time, and past that it runs out of core,
-        /// through the scratch. `usize::MAX`: what the device has.
-        device_memory64, with_device_memory64: usize = |v| v;
+        /// through the scratch. `None`: what the device has.
+        device_memory64, with_device_memory64: Option<usize> = |v| v;
     }
     crate {
         /// The layers such a trip takes: the block's pass and the passes under it, as many as this (and
@@ -406,9 +462,9 @@ tuning! {
         /// or 6. The same words at either.
         trip_layers, with_trip_layers: u32 = |v| (within(v as usize, 4, 6) & !1) as u32;
         /// The least block of the 60-bit tier whose radix-3 stage and its thirds' share one trip over
-        /// it, a tile at a time (a radix-9 trip: the same steps as a trip each). `usize::MAX`: never.
+        /// it, a tile at a time (a radix-9 trip: the same steps as a trip each). `None`: never.
         /// At least 9.
-        trip9, with_trip9: usize = |v| within(v, 9, usize::MAX);
+        trip9, with_trip9: Option<usize> = |v| at_least(v, 9);
         /// How a radix stage's butterflies are cut for the pool.
         cut_stage, with_cut_stage: Cut = |v| cut(v);
         /// How a pass of the core is cut for the pool, wherever the core splits.
@@ -422,7 +478,8 @@ tuning! {
         /// to 30.
         leaf_log, with_leaf_log: u32 = |v| within(v as usize, 6, 30) as u32;
         /// The legs, in points, from which the 30-bit radix-5 stage asks for its streams ahead.
-        prefetch_from, with_prefetch_from: usize = |v| v;
+        /// `None`: never.
+        prefetch_from, with_prefetch_from: Option<usize> = |v| v;
         /// How many points ahead it asks. At most 2^20.
         prefetch_ahead, with_prefetch_ahead: usize = |v| within(v, 0, 1 << 20);
         /// The coefficients the 30-bit CRT works on at a time: a power of two from 64 to 1,024.
@@ -433,8 +490,8 @@ tuning! {
         /// The runs ahead that a spectrum's reordering into frequency order asks for. At most 64. Only
         /// the crate's own tools reorder a spectrum: no plan reads this or the next two.
         tile_ahead, with_tile_ahead: usize = |v| within(v, 0, 64);
-        /// The bytes of a buffer from which a reordering asks ahead at all.
-        tile_ask_from, with_tile_ask_from: usize = |v| v;
+        /// The bytes of a buffer from which a reordering asks ahead at all. `None`: never.
+        tile_ask_from, with_tile_ask_from: Option<usize> = |v| v;
         /// The 60-bit tier's leaf, in points: the largest block done a pass at a time. A power of four,
         /// at least 4.
         leaf64, with_leaf64: usize = |v| 1 << ((usize::BITS - 1 - within(v, 4, usize::MAX).leading_zeros()) & !1);
@@ -442,8 +499,8 @@ tuning! {
         /// least 1.
         tile64, with_tile64: usize = |v| within(v, 1, usize::MAX);
         /// Points from which a 60-bit power-of-two transform with an odd count of layers runs its top
-        /// three in one trip. At least 8.
-        top8_min, with_top8_min: usize = |v| within(v, 8, usize::MAX);
+        /// three in one trip. `None`: never. At least 8.
+        top8_min, with_top8_min: Option<usize> = |v| at_least(v, 8);
         /// The layers of the core a GPU thread holds in registers at once, in a pass of its own or
         /// between two exchanges of a tile in workgroup memory: 1 to 4.
         device_layers, with_device_layers: u32 = |v| within(v as usize, 1, 4) as u32;
@@ -468,12 +525,12 @@ tuning! {
         /// run in trips of as many whole stages as that holds, outermost first. 7 to 135.
         device_trip64, with_device_trip64: usize = |v| within(v, 7, 135);
         /// The most points of a 60-bit array the GPU holds in one buffer: past it, or past what the
-        /// device's buffers hold, an array is held as rows, the blocks its first levels leave. At least
-        /// 16.
-        device_chunk64, with_device_chunk64: usize = |v| within(v, 16, usize::MAX);
+        /// device's buffers hold, an array is held as rows, the blocks its first levels leave. `None`:
+        /// what the device's buffers hold. At least 16.
+        device_chunk64, with_device_chunk64: Option<usize> = |v| at_least(v, 16);
         /// The columns of every row that a GPU pass over rows takes at once, where an array is held as
-        /// rows or a product runs out of core. At least 1.
-        device_batch64, with_device_batch64: usize = |v| within(v, 1, usize::MAX);
+        /// rows or a product runs out of core. `None`: every column. At least 1.
+        device_batch64, with_device_batch64: Option<usize> = |v| at_least(v, 1);
     }
 }
 
@@ -516,51 +573,51 @@ impl Tuning {
 
     #[inline(always)]
     pub(crate) const fn splits(&self, n: usize) -> bool {
-        self.on_pool && n >= self.split_from
+        self.on_pool && reaches(self.split_from, n)
     }
 
     // Every field at its least, the pool unused: presets build on it.
     pub(crate) const FLOOR: Tuning = Tuning {
-        pool_from: usize::MAX,
-        pool_from64: usize::MAX,
-        split_from: usize::MAX,
-        wide: usize::MAX,
-        trip: usize::MAX,
+        pool_from: None,
+        pool_from64: None,
+        split_from: None,
+        wide: None,
+        trip: None,
         trip_layers: 4,
-        trip9: usize::MAX,
-        turn64: usize::MAX,
+        trip9: None,
+        turn64: None,
         cut_light: Cut { least: 1, count: 1 },
         cut_stage: Cut { least: 1, count: 1 },
         cut_core: Cut { least: 1, count: 1 },
         cut_crt: Cut { least: 1, count: 1 },
         cut_last: Cut { least: 1, count: 1 },
         leaf_log: 6,
-        load_top_from: 2,
-        prefetch_from: usize::MAX,
+        load_top_from: Some(2),
+        prefetch_from: None,
         prefetch_ahead: 0,
         crt_block: 64,
         twist_run: 16,
         tile_ahead: 0,
-        tile_ask_from: usize::MAX,
+        tile_ask_from: None,
         line: 8,
         leaf64: 4,
-        leaf_roots64: usize::MAX,
+        leaf_roots64: None,
         tile64: 1,
-        top8_min: 8,
-        device_from: usize::MAX,
+        top8_min: Some(8),
+        device_from: None,
         device_layers: 1,
         device_group: 1,
         device_columns: 1,
         device_int64: 0,
-        device_wide: usize::MAX,
+        device_wide: None,
         device_layers64: 2,
         device_group64: 1,
         device_columns64: 1,
         device_native64: 0,
         device_trip64: 7,
-        device_chunk64: usize::MAX,
-        device_batch64: 1,
-        device_memory64: usize::MAX,
+        device_chunk64: None,
+        device_batch64: Some(1),
+        device_memory64: None,
         on_pool: false,
     };
 }
@@ -568,8 +625,8 @@ impl Tuning {
 // Under `floor` the call runs where it is, unsplit; over it, split, on the pool (taken there once from
 // outside it).
 #[inline(always)]
-pub(crate) fn placed<R: Send>(floor: usize, work: usize, tuning: &Tuning, call: impl FnOnce(&Tuning) -> R + Send) -> R {
-    if work < floor {
+pub(crate) fn placed<R: Send>(floor: Option<usize>, work: usize, tuning: &Tuning, call: impl FnOnce(&Tuning) -> R + Send) -> R {
+    if !reaches(floor, work) {
         return call(tuning);
     }
     placed_past(tuning, call)

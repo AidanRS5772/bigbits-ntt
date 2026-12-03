@@ -12,7 +12,7 @@ use super::field::{shoup_of64, shoup_pre, with_ntt_prime, Lazy, Montgomery, NTTP
 use super::size::{NttSizes, NTT_MAX_PRIMES};
 use super::transform::{frequency, loaded_under, stage_twists64, steps64, Step64};
 use super::twiddles::{core_kind, core_steps64, dyn_ntt_table32, factors, layer_roots64, legs, stages, times_steps64, Tables32};
-use super::Tuning;
+use super::{capped, Tuning};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::num::NonZeroU64;
@@ -2489,8 +2489,10 @@ fn read(staging: &wgpu::Buffer, bytes: u64, f: impl FnOnce(&[u8])) -> Result<(),
 #[cfg(test)]
 thread_local! {
     // Test hooks: decline this thread's products; find no device; run out of memory on the next ways of
-    // holding a 60-bit product; and record the ways, mode and piece a 60-bit product took.
+    // holding a 60-bit product; and record the ways, mode and piece a 60-bit product took, and how many
+    // of a caller's products the device ran.
     pub(crate) static DECLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static PRODUCTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static NO_DEVICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static OOM64: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static REACHED64: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -2599,8 +2601,8 @@ pub(crate) fn product64(n: usize, a: &[u64], b: Option<&[u64]>, mut limbs: Out<'
     let len = limbs.coefficients();
     debug_assert!(len <= n && a.len() <= n && b.is_none_or(|b| b.len() <= n));
     let (la, lb) = (a.len(), b.map_or(0, |b| b.len()));
-    let most = ((gpu.most(true) / 8) as usize).min(t.device_chunk64);
-    let budget = t.device_memory64 as u64;
+    let most = capped((gpu.most(true) / 8) as usize, t.device_chunk64);
+    let budget = t.device_memory64.map_or(u64::MAX, |most| most as u64);
     let y = if b.is_some() { n } else { 0 };
     let whole = |tables: usize| 8 * (3 * n + y + la + lb + 3 * len + tables * (2 * n + 2 * 135)) as u64;
     let fits = 2 * n + 2 * 135 <= most && 3 * len <= most && la.max(lb) <= most;
@@ -2905,7 +2907,7 @@ impl Rows64 {
     fn new(n: usize, t: &Tuning, cap: usize) -> Rows64 {
         let (forward, back) = (steps64(n, loaded_under(n), false, t), steps64(n, 4, true, t));
         let split = split64(&forward, n, cap);
-        let most = (1usize << split.len.trailing_zeros()).min(t.device_batch64).min((cap / split.rows).max(1));
+        let most = capped(1usize << split.len.trailing_zeros(), t.device_batch64).min((cap / split.rows).max(1));
         let batch = 1usize << (usize::BITS - 1 - most.max(1).leading_zeros());
         Rows64 { t: *t, n, split, batch, forward, back }
     }
