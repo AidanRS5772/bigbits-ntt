@@ -23,7 +23,6 @@ code, and points here for the detail.
 
 - `open.md`: the gaps with no plan of their own.
 - `bigbits.md`: moving BigBits, the crate's one user, onto this crate.
-- `tuning-x86.md`: the run that would give x86-64 its own presets and cost table.
 - `cubecl.md`: the GPU kernels moved to CubeCL, which would also give CUDA.
 - `cuda.md`: a CUDA backend written by hand, never built; `cubecl.md` would replace it.
 

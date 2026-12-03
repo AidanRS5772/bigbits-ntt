@@ -1,15 +1,17 @@
 # Open work
 
-The gaps with no plan of their own. The larger pieces have theirs: `bigbits.md`,
-`tuning-x86.md`, `cubecl.md` and `cuda.md`. The root README's "Not done" is the caller's short
-form of this list. The API and the feature set are final for now (2026-11-30), so anything here
-that a caller would see waits on that.
+The gaps with no plan of their own. The larger pieces have theirs: `bigbits.md`, `cubecl.md`
+and `cuda.md`. The root README's "Not done" is the caller's short form of this list. The API and
+the feature set are final for now (2026-11-30), so anything here that a caller would see waits
+on that.
 
 ## Targets
 
-- **Nothing on x86-64 has been timed**: AVX2 runs under Rosetta for correctness only, AVX-512 has
-  never run, and x86-64 uses the M1's cost table and presets. `tuning-x86.md` is the run that
-  would give it its own.
+- **AVX-512 has never run**, in either tier: neither development machine has it. On the first
+  CPU with AVX-512F (and DQ) the suite checks its lanes (`guides/testing.md`), and the 30-bit
+  tier's sixteen lanes and the 60-bit tier's eight want timing against AVX2's (a build with
+  `+avx2` alone is the answer where AVX2 wins). x86-64's presets and cost table are the i7's,
+  an AVX2 machine.
 - **WebAssembly is timed only under V8 on the M1.**
 
 ## The CPU tiers

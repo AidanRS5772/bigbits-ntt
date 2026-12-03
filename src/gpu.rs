@@ -2754,10 +2754,10 @@ fn land(limbs: &[u8], out: Out<'_>) {
             let len = out.len() - 1;
             let (lo, rest) = limbs[..24 * len].split_at(8 * len);
             let (mid, hi) = rest.split_at(8 * len);
-            let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap());
+            let (lo, mid, hi) = (lo.as_chunks::<8>().0, mid.as_chunks::<8>().0, hi.as_chunks::<8>().0);
             let mut carry = Carry::default();
-            for (limb, ((lo, mid), hi)) in out.iter_mut().zip(lo.chunks_exact(8).zip(mid.chunks_exact(8)).zip(hi.chunks_exact(8))) {
-                *limb = carry.step([word(lo), word(mid), word(hi)]);
+            for (limb, ((&lo, &mid), &hi)) in out.iter_mut().zip(lo.iter().zip(mid).zip(hi)) {
+                *limb = carry.step([u64::from_le_bytes(lo), u64::from_le_bytes(mid), u64::from_le_bytes(hi)]);
             }
             out[len] = carry.top();
         }

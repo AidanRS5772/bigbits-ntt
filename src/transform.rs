@@ -7,6 +7,7 @@ use super::field::{
     MAX_LANES, Modulus, Montgomery, mul_shoup64, NTTPrime32, NTTPrime64, Red, Reduce, size_parts64, unit_root64,
     NTT_ODD_PARTS64,
 };
+use super::preset::REORDER_WORK;
 use super::twiddles::{LeafRoots64, NTTDir, NTTForward, NTTTwidles32, NTTTwidles64, MAX_STAGES32};
 use super::{join, join_if, placed, Cut, Tuning};
 
@@ -42,23 +43,25 @@ pub fn ntt32<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tw: &impl NTTTwidles32<P
 
 /// A forward transform's spectrum put in frequency order in place: slot k then holds the sum of
 /// `x[j] w^(j k)`. `ntt_transform_order` is the way back.
-/// `buf` is as long as a transform, of any word; no scratch. Its work for `Tuning::pool_from` is
-/// 3/8 of its points for a power of two, 3/4 otherwise.
+/// `buf` is as long as a transform, of any word; no scratch. Its work for `Tuning::pool_from` is a
+/// part of its points the target measured (on the M1 3/8 for a power of two, 3/4 otherwise).
 pub fn ntt_natural_order<T: Copy + Send>(buf: &mut [T], tuning: &Tuning) {
     let n = buf.len();
-    placed(tuning.pool_from, reorder_work(n), tuning, |t| reorder(buf, false, pool_grain(n, t) != usize::MAX, t))
+    placed(tuning.pool_from, reorder_work::<T>(n), tuning, |t| reorder(buf, false, pool_grain(n, t) != usize::MAX, t))
 }
 
 /// The inverse of `ntt_natural_order`: a spectrum in frequency order, put in the order a backward
 /// transform takes.
 pub fn ntt_transform_order<T: Copy + Send>(buf: &mut [T], tuning: &Tuning) {
     let n = buf.len();
-    placed(tuning.pool_from, reorder_work(n), tuning, |t| reorder(buf, true, pool_grain(n, t) != usize::MAX, t))
+    placed(tuning.pool_from, reorder_work::<T>(n), tuning, |t| reorder(buf, true, pool_grain(n, t) != usize::MAX, t))
 }
 
-// A reordering's work in transform points: 3/8 for a power of two, 3/4 for a mixed size.
-const fn reorder_work(n: usize) -> usize {
-    if n.is_power_of_two() { n / 8 * 3 } else { n / 4 * 3 }
+// A reordering's work in transform points: the target's sixteenths of a point a word, by the word's
+// size and whether n is a power of two.
+const fn reorder_work<T>(n: usize) -> usize {
+    let (two, mixed) = REORDER_WORK[(size_of::<T>() > 4) as usize];
+    n / 16 * if n.is_power_of_two() { two } else { mixed }
 }
 
 /// A forward transform's spectrum read by frequency where it lies: `spectrum[k]` is the sum of
@@ -2002,8 +2005,8 @@ unsafe fn leaf_pass<V: Lanes64, Q: NTTPrime64, B: Pass4>(x: &mut [u64], block: u
         }
         return;
     }
-    for ((x, &s), u) in x.chunks_exact_mut(block).zip(s).zip(u.chunks_exact(2)) {
-        sweep_on::<V, Q, 4>(legs64(x), B::of([s, u[0], u[1]]));
+    for ((x, &s), &[u0, u1]) in x.chunks_exact_mut(block).zip(s).zip(u.as_chunks::<2>().0) {
+        sweep_on::<V, Q, 4>(legs64(x), B::of([s, u0, u1]));
     }
 }
 

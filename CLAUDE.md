@@ -7,7 +7,8 @@ runs on a GPU (`wgpu` feature) and from files past memory (`files` feature). The
 every buffer.
 
 **The API and feature set are final for now** (the user's word, 2026-11-30): nothing a caller sees
-changes. Internals still change: kernels, backends, structure, the GPU's move to CubeCL.
+changes, but what the user changes (2026-12-01: `Tuning`'s public fields narrowed to the 15 that
+differ by machine). Internals still change: kernels, backends, structure, the GPU's move to CubeCL.
 
 ## Where the detail is
 
@@ -22,7 +23,7 @@ This file keeps each rule in a line. The why, the measurements and the procedure
 | add or change a test, or check a change on every target | `docs/guides/testing.md` |
 | time anything or compare two versions | `docs/guides/measuring.md` |
 | touch `Tuning`, a preset, the cost table or the pool | `docs/guides/tuning.md` |
-| work on something not built | `docs/plans/`: `open.md`, `bigbits.md`, `tuning-x86.md`, `cubecl.md`, `cuda.md` |
+| work on something not built | `docs/plans/`: `open.md`, `bigbits.md`, `cubecl.md`, `cuda.md` |
 | change what a caller sees | `README.md`, the calling contract (its examples are doctests) |
 
 `.prof-opt/` (git-ignored, this machine only) holds every profiling pass by date: read the
@@ -38,24 +39,29 @@ don't chase a slow 16- or 64-point call.
 ## Commands
 
 ```bash
-cargo test                                         # src/tests.rs; NEON on Apple silicon
+cargo test                                         # src/tests.rs; NEON on the M1, AVX2 (detected) on the i7
 cargo test --release                               # no debug_asserts
 cargo test --features files                        # tests::files
 cargo test --features wgpu device                  # the GPU, both tiers
 cargo test --doc                                   # rustdoc and README examples
 cargo run --example api_tour                       # every public name, used and checked
+NTT_FUZZ=3000 cargo test --release test_any_tuning # every field at random
+# on the i7: AVX2 compiled in, in a target directory of its own
+CARGO_TARGET_DIR=target/native RUSTFLAGS="-C target-cpu=native" cargo test
+# on the M1, x86-64 under Rosetta
 ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin               # AVX2, detected
 RUSTFLAGS="-C target-feature=+avx2" cargo test --target x86_64-apple-darwin   # AVX2, compiled in
 cargo test --target x86_64-apple-darwin            # x86-64, one lane
-NTT_FUZZ=3000 cargo test --release test_any_tuning # every field at random
 ```
 
 WebAssembly, the profiles, `profile_one`, A/B comparisons and the tuner are in the guides.
 
-- Rosetta is for correctness only, and reports AVX2 only with `ROSETTA_ADVERTISE_AVX=1`.
-  **AVX-512 has never run** (not on this machine). On wasm32 `usize` is 32 bits: shifts stay
-  under 32.
-- Rust 1.95, no `rust-toolchain`. **`cargo clippy` is clean on every target and feature set**
+- Two development machines: an M1 (macOS, 8 GB) and an i7-8750H (Linux, AVX2, 6 cores and 12
+  threads, 16 GB, a UHD 630 under Vulkan). Rosetta is for correctness only, and reports AVX2 only
+  with `ROSETTA_ADVERTISE_AVX=1`. **AVX-512 has never run** (neither machine has it). On wasm32
+  `usize` is 32 bits: shifts stay under 32.
+- Rust 1.95 (the i7 has 1.99, whose clippy is clean too), no `rust-toolchain`. **`cargo clippy` is
+  clean on every target and feature set**
   (aarch64 ± `files,wgpu`, x86-64, wasm32 ± `simd128`); keep it so. Where a lint's rewrite slowed a
   kernel, an `#[allow]` says what was measured. `cargo fmt` is not a gate: don't run it over the
   crate in an unrelated change.
@@ -67,7 +73,7 @@ WebAssembly, the profiles, `profile_one`, A/B comparisons and the tuner are in t
 
 | `src/` | Holds |
 |---|---|
-| `lib.rs` | the public names; `Tuning` (`tuning!`: each field's doc, range, getter, setter); `placed`; `join` |
+| `lib.rs` | the public names; `Tuning` (`tuning!`: each field's doc, range, getter, setter, `pub` or the crate's own); `placed`; `join` |
 | `field.rs` | primes (`ntt_pool!`, `P1`..`P8`, `Q1`..`Q3`) and their constants; the 30-bit policy (`Reduce`, `Lazy`, `Rounded`, `Red`); `Lanes`/`Lanes64` backends; `by_arch!`, `on_lanes64`; `Flag`/`typed!` |
 | `twiddles.rs` | tables and the process's caches |
 | `transform.rs` | `transform32`/`64`, every kernel, `stretches`, `steps64`, the tools' reduced transforms and reorderings |
@@ -75,7 +81,7 @@ WebAssembly, the profiles, `profile_one`, A/B comparisons and the tuner are in t
 | `spectrum.rs` | `SpectrumPlan`, `Spectrum`, the storage kinds, the shift's twist |
 | `size.rs` | `ntt_sizes32`, `cyclic32`/`64`, `Bound`, `NttError` |
 | `crt.rs` | `CRT32`, `CRT64`, their scaled and signed forms |
-| `preset.rs` | each target's preset rows, `NTT_COSTS`, `QUOTIENT_STEP` |
+| `preset.rs` | each target's preset rows, `NTT_COSTS`, `REORDER_WORK`, `QUOTIENT_STEP` |
 | `gpu.rs`, `*.wgsl` | the `wgpu` path; the kernels are generated here |
 | `files.rs` | the `files` feature |
 | `tests.rs`, `profile.rs` | the tests; the `#[ignore]`d timings |
@@ -176,7 +182,7 @@ never freed (80 bytes a limb of the largest operand on the 30-bit tier, 96 on th
 
 - **`placed` (`lib.rs`) alone decides where a splittable call runs**: the call's work in points
   (a transform n, a convolution 3n, a square 2n, a product its primes' convolutions, a reordering
-  `reorder_work`, a spectrum's term its points over `SHIFTED32`/`PLAIN32` or `SHIFTED64`/`PLAIN64`)
+  `reorder_work` by its target's `REORDER_WORK`, a spectrum's term its points over `SHIFTED32`/`PLAIN32` or `SHIFTED64`/`PLAIN64`)
   against its tier's floor (`pool_from`, `pool_from64`). Under it the call runs where it is and
   nothing splits; over it the call gets `Tuning::pooled` and runs on the pool.
 - **A new kind of call needs its count measured**, not assumed (`docs/guides/tuning.md`).
@@ -194,12 +200,18 @@ never freed (80 bytes a limb of the largest operand on the 30-bit tier, 96 on th
 ### Tuning, sizes and the pool (`docs/guides/tuning.md`)
 
 - **Every speed-only number is a `Tuning` field**, never a crate `const` (the user's rule); the
-  two a target fixes, `NTT_COSTS` and `QUOTIENT_STEP`, are consts in `preset.rs`.
+  three a target fixes, `NTT_COSTS`, `REORDER_WORK` and `QUOTIENT_STEP`, are consts in `preset.rs`.
+- **A field is public only if it differs by machine** (or is a caller's switch no preset turns
+  on), the user's rule of 2026-12-01: 15 are (`NAMES`). The other 25 measured the same on the M1
+  and the i7 and are the crate's own, in `tuning!`'s `crate` group: crate-private getter and
+  setter, set by the presets, varied by the tests (`ALL_NAMES`, `with_any_named`) and by
+  `NTT_TUNE`. A field moves between the groups on a measurement (`docs/guides/tuning.md`).
 - **The setters are the only way in**, each clamping to the range the kernels take.
 - **Every tuning gives the same residues and limbs**: a new field goes in
   `test_any_tuning_gives_the_same_results`'s `ends`.
-- Row 1 of a preset never touches the pool; `device_from`, `device_wide`, `trip` and
-  `leaf_roots64` are in no row. A finished row is read on every kind of work before it goes in.
+- Row 1 of a preset never touches the pool; `device_from`, `device_wide` and `leaf_roots64` are in
+  no row, and `trip` only where it was measured to pay (the i7's rows from four threads, 2026-11-30;
+  no M1 row). A finished row is read on every kind of work before it goes in.
 - Changing the pool means rerunning `pool_search` and fixing three tests' figures; the guide
   lists them. `NTT_MAX_LEN` (2^23) is the pool's reach: past it `ntt_sizes32` returns `NttTooLarge`.
   **The two tiers stay separate calls.**
@@ -224,9 +236,10 @@ big-endian targets.
 ## Measuring (`docs/guides/measuring.md`)
 
 - **Check the machine is idle first** (`ps -Ao pcpu,comm | sort -nr | head`): other sessions run
-  BigBits' tuner and tests here.
-- **Compare two versions in pairs** (`scripts/snap.sh`, `scripts/ab.py`), never one run each: this
-  fanless 8 GB M1 runs 10 to 25% slower warm, and a pool run moves 2 to 8%.
+  BigBits' tuner and tests on the M1.
+- **Compare two versions in pairs** (`scripts/snap.sh`, `scripts/ab.py`), never one run each: the
+  fanless 8 GB M1 runs 10 to 25% slower warm, and a pool run moves 2 to 8%; the i7 is a laptop
+  whose turbo moves whole runs (`docs/guides/measuring.md`).
 - A profile's figure (least of samples) and the tuner's (a mean) can disagree on placement; read a
   placement change by both. Rosetta's timings mean nothing.
 

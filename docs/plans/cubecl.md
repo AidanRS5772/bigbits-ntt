@@ -85,7 +85,8 @@ timing; the WGSL path is removed only at the end.
 2. **The arithmetic first.** Each function of the WGSL files as a `#[cube]` function, run through
    a probe kernel on the cases the device tests already use (4,096 a prime, the ends of every
    range, both forms of each word) and held to the CPU's `Lazy` steps with `==`. Nothing else
-   starts until this passes on Metal and, under Rosetta, as an x86-64 build.
+   starts until this passes on Metal and as an x86-64 build: under Rosetta on the M1, and on the
+   i7's Vulkan (an Intel UHD Graphics 630).
 3. **Kernels one kind at a time**, each behind a test-only switch that picks the old or the new,
    in this order: the load, the register passes, the strided and contiguous tile passes, the
    trips, the fused product, pointwise and square, the CRT; then the 60-bit tier's, the roots

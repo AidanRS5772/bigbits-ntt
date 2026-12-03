@@ -444,7 +444,7 @@ fn tuned(mut tuning: Tuning) -> Tuning {
     for field in std::env::var("NTT_TUNE").unwrap_or_default().split(',').filter(|field| !field.is_empty()) {
         let (name, value) = field.split_once('=').unwrap_or_else(|| panic!("NTT_TUNE: {field:?} is not name=value"));
         let value = value.parse().unwrap_or_else(|_| panic!("NTT_TUNE: {value:?} is not a number"));
-        tuning = tuning.with_named(name, value).unwrap_or_else(|| panic!("NTT_TUNE: {name:?} names no field of a tuning"));
+        tuning = tuning.with_any_named(name, value).unwrap_or_else(|| panic!("NTT_TUNE: {name:?} names no field of a tuning"));
     }
     tuning
 }

@@ -8,9 +8,15 @@ only): read the relevant one before redoing a measurement.
 
 - **Check the machine is idle** (`ps -Ao pcpu,comm | sort -nr | head`): other sessions run
   BigBits' tuner and tests on this M1.
-- **It is a fanless M1 with 8 GB.** Once warm it runs 10 to 25% slower, and on the pool a single
+- **The M1 is fanless, with 8 GB.** Once warm it runs 10 to 25% slower, and on the pool a single
   run moves 2 to 8%, so two versions are compared in pairs (below), never by one run of each. A
   60-bit product of 2^23 limbs is past what it times cleanly.
+- **The i7** (a Core i7-8750H laptop: six cores and twelve threads, 16 GB, Linux, `powersave`
+  governor with turbo) is timed on mains power with the desktop left running (its compositor
+  takes under a tenth of a core). The tuner's figures read against themselves within 0.5 to 2%
+  on one thread and 1 to 3% on a pool, but whole runs move: one of five runs of `profile_costs`
+  read 7 to 10% high on every odd row and level on 2^k. So it too is compared in pairs. Its `.prof-opt/` holds
+  only its own passes (`2026-11-30-x86-presets/`); the earlier ones are on the M1.
 - **Rosetta's timings mean nothing**: it is for correctness only. Under Node add `--no-liftoff`
   to the runner.
 
@@ -39,8 +45,8 @@ NTT_ONE=device_product NTT_N=1048576 cargo test --release --features wgpu profil
 
 - `NTT_GATES=preset` (the preset of the pool's width) or `NTT_GATED=1` (every call on the pool,
   pieces split from 2^14 points); without either, the one-thread preset.
-- `NTT_TUNE="leaf64=1024,cut_core.least=8192"`: any fields by name, so one build compares two
-  values of a field.
+- `NTT_TUNE="leaf64=1024,cut_core.least=8192"`: any fields by name, the crate's own too, so one
+  build compares two values of a field.
 - `NTT_LANES_CAP=1`: a lane (a word) at a time, so one build compares two forms.
 - The lazy networks' kinds (`forward`, `backward` and their `64`s) are called directly from the
   test thread. `forward64` hands the network values under 16p, so a change to the stage a product

@@ -178,19 +178,26 @@ way back), in ms, against the CPU's spectra:
 
 A call's fixed cost on the device is about 240 µs where it is waited for.
 
-**The fields** (`BASE` in `src/preset.rs`, from `tune --only device`):
+**The fields** (`BASE` in `src/preset.rs`, from `tune --only device`), on the M1 and on the i7's
+Intel UHD Graphics 630 under Vulkan (2026-12-01). Only `device_group` and `device_native64`
+differ, so only they are public; the rest are the crate's own (`history.md`, 2026-12-01).
 
-| Field | Value | Against the others |
-|---|---|---|
-| `device_layers` | 3 (tiles of 2,048 points) | 4 is 60 to 65% slower, 2 within 5% |
-| `device_group` | 256 | 64 and 128 about 7% slower |
-| `device_columns` | 32 | 16 is 3 to 8% slower |
-| `device_int64` | 1 | 16-bit halves 19 to 24% slower |
-| `device_native64` | 1 | pairs of 32-bit words 57% slower |
-| `device_layers64` | 2 | 3 is 41% slower, 4 is 25% |
-| `device_group64` | 128 | 256 is 3.9% slower |
-| `device_columns64` | 8 | 1.12 to 1.16 times 16 from 2^21 limbs |
-| `device_trip64` | 27 | 15 won once and not again |
+| Field | M1 | Against the others there | UHD 630 |
+|---|---|---|---|
+| `device_layers` | 3 (tiles of 2,048 points) | 4 is 60 to 65% slower, 2 within 5% | 3 |
+| `device_group` | 256 | 64 and 128 about 7% slower | **128**: 10 to 17% faster than 256 |
+| `device_columns` | 32 | 16 is 3 to 8% slower | 32 |
+| `device_int64` | 1 | 16-bit halves 19 to 24% slower | 1 |
+| `device_native64` | 1 | pairs of 32-bit words 57% slower | **0**: 31% faster from 2^20 limbs, 22% slower at 2^18 |
+| `device_layers64` | 2 | 3 is 41% slower, 4 is 25% | 2 (3 and 4 twice the time) |
+| `device_group64` | 128 | 256 is 3.9% slower | 128 |
+| `device_columns64` | 8 | 1.12 to 1.16 times 16 from 2^21 limbs | 8 |
+| `device_trip64` | 27 | 15 won once and not again | 27 |
+| `device_chunk64` | never | | never: rows from 2^20 points 59 to 73% slower |
+| `device_batch64` | every column | | every column: 8,192 a pass 2.3 times the time |
+
+On the UHD 630 the device beats one thread's product from about 32,768 limbs an operand (by
+about half from there) and never beats twelve threads'.
 
 **Where the time goes** in a 30-bit product of 2^21 limbs: 42.6 ms of dispatches in 32, of which
 the paired forward passes are 48%, the backward 29%, the fused product passes 16% and the CRT 7%;
@@ -217,8 +224,9 @@ that it was NOT checked where there is no adapter.
   against the wrong register, a row's roots its core's first row's, and many more) each fail two
   or three tests.
 
-On an M1 the x86-64 build under Rosetta also runs Metal, and there the 30-bit tier's device is
-held to the CPU's lazy words with `==`.
+An x86-64 build holds the 30-bit tier's device to the CPU's lazy words with `==`: on an M1 under
+Rosetta on Metal, and natively on the i7's Intel UHD Graphics 630 under Mesa's Vulkan, where all
+of `tests::device` passes (2026-11-30, about 12 minutes on that device).
 
 ## 9. Rules the code keeps
 

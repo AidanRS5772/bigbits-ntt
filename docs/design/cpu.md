@@ -4,7 +4,8 @@ This is the design of the crate as it is: what each tier computes, how, and why 
 that way rather than another. The README is how to call it, `gpu.md` is the GPU path,
 `history.md` is what was decided and what was tried and dropped, and `CLAUDE.md` (with
 `docs/guides/`) is the guide to working on the code. Figures are from an Apple M1 (NEON, the
-60-bit tier a word at a time) unless they say otherwise; nothing on x86-64 has been timed.
+60-bit tier a word at a time) unless they name the i7, an Intel Core i7-8750H (AVX2 in both
+tiers; six cores, twelve threads), from which x86-64's presets and cost table come.
 
 ## 1. A product, end to end
 
@@ -89,9 +90,12 @@ That was before 27 became a size. Only `P6` and `P8` have 3^3, and with 27·2^k 
 size at some lengths, the crate's pool's worst transform is 1.26 of the least (its test bound is
 63/50). Run again (2026-11-30) the search still finds no pool of seven, and ranks another pool
 of eight first: mean work 1.0172 against the crate's 1.0176, taking 637009921 (3^5) and
-998244353. The crate's pool is unchanged. The cost table is the target's: x86-64 uses the M1's
-until its own is measured (`docs/plans/tuning-x86.md`), and WebAssembly has its own, under which the
-pool's worst transform is 1.28 of the least and no 27 size is chosen.
+998244353. The crate's pool is unchanged. The cost table is the target's, and the pool is
+everyone's. Under WebAssembly's the pool's worst transform is 1.28 of the least and no 27 size is
+chosen. Under x86-64's (the i7, 2026-11-30) it is 1.21, within the search's quarter (the test
+bound is 5/4 there), with the same five lengths on six primes. Under that table the search does
+find pools of seven within its quarter (24 of them), but the best has a mean work of 1.0249
+against the crate's 1.0200: the pool of eight does less work and was kept.
 
 **Reach.** Five primes hold balanced products to 2,359,296 limbs an operand, six from there. A
 balanced product ends at 9·2^21 coefficients, the longest size six primes have; one with few
@@ -164,7 +168,10 @@ layer's butterfly is a copy and a multiply. A convolution 1 to 7% faster.
 
 **The radix-5 stage** reads thirteen streams, more than the M1's prefetcher follows, and out of
 cache runs at a third of its in-cache speed. From legs of `prefetch_from` points (2^18) it asks
-for its streams itself: 4 to 8% of a convolution there. The core's passes, which read ten
+for its streams itself: 4 to 8% of a convolution there, and 2 to 4% on the i7 (`prefetcht0`, from
+the same 2^18; opened from 2^14 it costs 3% at 5·2^14 points). A spectrum's reordering asks for
+its runs ahead the same way past `tile_ask_from` (8 MB): 12 to 25% faster on the i7 from 2^20
+points. The core's passes, which read ten
 streams, are slower with it.
 
 ### 2.5 Tables
@@ -204,8 +211,9 @@ time: NEON on AArch64, `simd128` where the build enables it, AVX-512 or AVX2 whe
 the widest it has. Every form does the same steps on the same values, so they agree to the bit,
 lazy excess included, and the tests hold them to the one-lane form with `==`.
 
-AVX-512 has never run. It compiles, its shuffle tables are checked, and the suite checks its
-lanes on the first CPU with AVX-512F that runs it.
+AVX2 runs natively on the i7 (a Core i7-8750H), both asked of the CPU and compiled in, and agrees
+with the one-lane form there. AVX-512 has never run. It compiles, its shuffle tables are checked,
+and the suite checks its lanes on the first CPU with AVX-512F that runs it.
 
 ### 2.8 Measured
 
@@ -348,9 +356,16 @@ against padding to the sizes above it (`profile_sizes64`):
 
 `Lanes64` is the tier's vector trait: one word, WebAssembly's two, AVX2's four, AVX-512's eight
 (F and DQ). NEON has no 64-bit multiply, so AArch64 runs a word at a time. None of the vector
-sets has the high half of a 64 by 64 product, so each makes it of four 32 by 32 products; whether
-AVX2's lanes beat a word at a time on a given x86-64 CPU has not been measured. Under WebAssembly
-the two lanes are 1.2 to 1.3 times a word at a time.
+sets has the high half of a 64 by 64 product, so each makes it of four 32 by 32 products. Under
+WebAssembly the two lanes are 1.2 to 1.3 times a word at a time.
+
+On the i7 (2026-11-30) AVX2's four lanes and a word at a time are level on what a caller runs, and
+AVX2 stays the build's form. A whole 60-bit product of 32,768 to 2^21 limbs is within 1% either way
+on one thread and on two and four; a word is 1 to 2% ahead on six threads and AVX2 2 to 3% ahead on
+twelve, where two threads share a core's scalar multiplier. The pieces differ more: a word is 4 to
+5% faster on a power-of-two convolution and level at odd sizes, a forward transform is 2 to 9%
+faster in lanes and a backward one 3 to 4% slower, and the CRT is 18% faster in lanes, which pays
+for the convolutions in a product.
 
 A butterfly is written once over N legs and swept over a pass by `sweep_on` (vectors, then what a
 vector leaves, then words). Several passes share one trip over a buffer by tiles of 512 points of
@@ -373,9 +388,14 @@ for its trips over the buffer, which is what the trips above save, and why the f
 the limbs itself where it is cut for the pool (each tile loaded and then swept).
 
 A block's pass and the passes under it can also share one trip (`trip`, `trip_layers`: 4 or 6
-layers). It was 5 to 11% of a transform on eight threads from blocks of 2^22 points, nothing on
-four and 3.5 to 7% slower on two, and under the presets it reads within 1% of nothing, so no
-preset has it.
+layers). On the M1 it was 5 to 11% of a transform on eight threads from blocks of 2^22 points,
+nothing on four and 3.5 to 7% slower on two, and under the presets it reads within 1% of nothing,
+so no M1 row has it. On the i7 it pays from four threads, and its rows for four, six and twelve
+have it from blocks of 2^20 points: under them a 60-bit convolution of 2^22 points is 11, 13 and
+18% faster, one of 2^23 points 6, 10 and 16%, and a product of 2^22 limbs an operand 3, 8 and 13%;
+from 2^18 to 2^21 points it is level. On two threads it is level everywhere. The tuner's sweep, on
+convolutions from 2^20 points, chose 2^18, but a transform whose top block is 2^18 points is 10 to
+22% slower with it, so it was read again from 2^18 up.
 
 ### 3.10 Measured
 
@@ -393,6 +413,14 @@ product against the pool's: on one thread 14% faster at 2^23 and 2% slower at 2^
 level at 2^22 and faster at 3·2^21; on four and eight 13 to 22% faster at 2^22 and level at
 3·2^20. The 60-bit tier's tables are twice the pool's, so a tie goes to the pool. Smaller
 products are the pool's by far: at 65,536 limbs it takes 61 ns a limb against 110.
+
+On the i7, where the pool's tier has AVX2's eight lanes and the 60-bit tier four, the pool holds
+out longer: on one thread the two are level at 2^23 limbs (0.7%) and the pool is 18% faster at
+3·2^21, so the one-thread row never changes tier; on two threads the 60-bit tier is 12% faster at
+2^23 and 3% slower at 3·2^21. From four threads the rows have `trip` (3.9), which is the 60-bit
+tier's alone: with it, on four threads that tier is 20% faster at 2^22 and 2 to 4% at 3·2^20 and
+2^21 (under the 5% it must win by); on six and twelve 14 to 22% faster from 2^21 to 3·2^20 and
+level to 3% at 3·2^19, so those rows change tier from 2^21 limbs.
 
 ## 4. Spectra
 
@@ -448,3 +476,13 @@ On the M1, whose four slow cores hold up what waits on them, a pool of eight thr
 than a pool of four from the floor to about half a million points, and a call from outside the
 pool pays 5 to 37 microseconds to be handed over. Both are the caller's choice; the README says
 how.
+
+On the i7 (six cores, twelve threads, all alike) the floors are higher and nearly flat across
+widths: 110,592 points of work on two threads and 82,944 to 98,304 on four, six and twelve,
+against the M1's 30,720 to 98,304. With the calls apart, the M1's pool gains from about a 10,000
+to 33,000-point convolution, where the i7's needs one of 27,000 to 37,000 points, about 200 to 290
+microseconds on one thread: its sleeping threads are slower to wake. Over the floor it gains more,
+having more cores: a convolution of 262,144 points 1.7 times on two threads, 3.1 to 3.4 on four,
+3.3 to 4.0 on six and 3.8 to 4.3 on twelve (both ways of calling). Twelve threads are level with
+six or a little ahead from there, and they split blocks from 8,192 points where the others split
+from 4,096. A reordering gains less than its time says (`REORDER_WORK`, `guides/tuning.md`).

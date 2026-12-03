@@ -9,7 +9,10 @@
 //!
 //! It prints what it measured and then the tuning as the calls that make it, to paste where a
 //! `Tuning` is built. Nothing has to be tuned: `Tuning::preset(threads)` is what this target
-//! has measured, and every tuning gives the same results.
+//! has measured, and every tuning gives the same results. It measures the public fields alone:
+//! the crate's own numbers (its leaves and tiles, the other passes' cuts, the GPU's other
+//! shapes) measured the same on every machine timed, and are read again, where wanted, through
+//! the profiles' `NTT_TUNE`.
 //!
 //! A size or a cut is settled by a sweep: each of a few values against the one it holds, over
 //! a few sizes of the work the field touches. The two are timed **in turn**, pair after pair,
@@ -19,10 +22,10 @@
 //! against themselves), over all the sizes or at one of them with none slower by as much,
 //! and is then faster again on twice the pairs. A tie keeps what was there.
 //!
-//! **How a pass is cut for a pool is swept on the worse of two readings**, as the floor is
-//! settled (below): over the work each cut touches from the row's floor up, squares and a
-//! caller's own transforms among it, and a value that leaves any of it slower by that
-//! reading does not take the field.
+//! **How a load or a pointwise product is cut for a pool (`cut_light`) is swept on the worse
+//! of two readings**, as the floor is settled (below): over the work it touches from the row's
+//! floor up, squares among it, and a value that leaves any of it slower by that reading does
+//! not take the field.
 //!
 //! **A threshold is settled a size at a time instead** (a pool's two floors, and where a product
 //! changes tier): at each size of a ladder, the work with the threshold at it against the
@@ -62,7 +65,7 @@
 use bigbits_ntt::dev::{
     dyn_ntt_table32, dyn_ntt_table64, ntt32, ntt64, ntt_convolution32, ntt_convolution64, ntt_natural_order,
     ntt_product, ntt_product_scratch_len, ntt_sizes32, ntt_sqr_convolution32, ntt_sqr_convolution64, with_ntt_prime,
-    NTTBackward, NTTForward, NTTPrime32, NTTPrimeFn, CRT32, NTT_ODD_PARTS, NTT_ODD_PARTS64, NTT_POOL, NTT_PRIMES64, Q1,
+    NTTBackward, NTTForward, NTTPrime32, NTTPrimeFn, NTT_ODD_PARTS, NTT_ODD_PARTS64, NTT_POOL, NTT_PRIMES64, Q1,
 };
 use bigbits_ntt::{Bound, Sign, Spectrum, SpectrumPlan, Tuning};
 use rand::rngs::StdRng;
@@ -92,8 +95,6 @@ enum Work {
     Conv64 { a: Vec<u64>, b: Vec<u64>, res: Vec<u64>, second: Vec<u64> },
     // A whole product of two operands of as many limbs, on the tier the tuning sends it to.
     Product { a: Vec<u64>, b: Vec<u64>, out: [Vec<u64>; 3], scratch: Vec<u64> },
-    // The pool's CRT over as many coefficients.
-    Crt { res: Vec<Vec<u32>>, sizes: bigbits_ntt::dev::NttSizes, out: [Vec<u64>; 3] },
     // A spectrum of as many 64-bit words put in the frequencies' order.
     Order { buf: Vec<u64> },
     // The same of the pool's words.
@@ -225,18 +226,13 @@ impl Figure {
         if l > max_limbs {
             return None;
         }
-        // Scratch for either tier, since the tuning being tried says which.
+        // Scratch for either tier, since the tuning being tried says which, and for the 60-bit tier
+        // on the pool, whose primes side by side take 6 words a point where in turn they take 4.
         let one = Tuning::preset(1);
-        let either = [one.with_wide(0), one.with_wide(usize::MAX)].iter().filter_map(|t| ntt_product_scratch_len(l, l, t).ok()).max()?;
+        let pooled = one.with_wide(0).with_pool_from64(0);
+        let either = [one.with_wide(0), one.with_wide(usize::MAX), pooled].iter().filter_map(|t| ntt_product_scratch_len(l, l, t).ok()).max()?;
         let out = [vec![0; 2 * l - 1], vec![0; 2 * l - 1], vec![0; 2 * l - 1]];
         Self::of(format!("product, {l} limbs an operand"), Work::Product { a: limbs(l, 1), b: limbs(l, 2), out, scratch: vec![0; either] })
-    }
-
-    fn crt(len: usize) -> Option<Self> {
-        let sizes = ntt_sizes32(len, len.div_ceil(2)).ok()?;
-        let mut rng = StdRng::seed_from_u64(3);
-        let res = sizes.primes().iter().map(|&j| (0..len).map(|_| rng.gen_range(0..NTT_POOL[j])).collect()).collect();
-        Self::of(format!("the pool's CRT, {len} coefficients"), Work::Crt { res, sizes, out: [vec![0; len], vec![0; len], vec![0; len]] })
     }
 
     fn order(n: usize) -> Option<Self> {
@@ -255,10 +251,6 @@ impl Figure {
                 ntt_convolution64::<Q1>(black_box(a), b, res, &tw, second, tuning)
             }
             Work::Product { a, b, out: [lo, mid, hi], scratch } => ntt_product(black_box(a), Some(b), lo, mid, hi, scratch, tuning).unwrap(),
-            Work::Crt { res, sizes, out: [lo, mid, hi] } => {
-                let refs: Vec<&[u32]> = res.iter().map(|r| &r[..]).collect();
-                CRT32.scaled(sizes).crt(black_box(&refs), lo, mid, hi, tuning)
-            }
             Work::Order { buf } => ntt_natural_order(black_box(&mut buf[..]), tuning),
             Work::Order32 { buf } => ntt_natural_order(black_box(&mut buf[..]), tuning),
             Work::Ntt32 { prime, buf, back } => with_ntt_prime(*prime, Transform { buf: black_box(buf), back: *back, tuning }),
@@ -646,31 +638,23 @@ impl Tuner {
     fn sizes(&self, t: &mut Tuning) {
         println!("\n-- sizes (one thread)");
         let p2 = |logs: &[u32]| logs.iter().map(|&k| 1usize << k).collect::<Vec<_>>();
-        self.sweep(t, "leaf_log", &[9, 10, 11, 12, 13, 14], p2(&[14, 16, 18, 20]).into_iter().map(Figure::conv32).collect(), false);
         self.sweep(t, "load_top_from", &[2, 64, 128, 256, 512, 1024, 2048, usize::MAX], p2(&[6, 7, 8, 9, 10, 11, 12]).into_iter().map(Figure::conv32).collect(), false);
-        self.sweep(t, "prefetch_from", &[1 << 14, 1 << 16, 1 << 18, 1 << 20, usize::MAX], [5usize << 14, 5 << 16, 5 << 18, 5 << 20].into_iter().map(Figure::conv32).collect(), false);
-        self.sweep(t, "prefetch_ahead", &[64, 128, 256, 512, 1024], [5usize << 18, 5 << 20].into_iter().map(Figure::conv32).collect(), false);
-        self.sweep(t, "crt_block", &[64, 128, 256, 512, 1024], [1usize << 12, 1 << 16, 1 << 20].into_iter().map(Figure::crt).collect(), false);
-        self.sweep(t, "tile_ask_from", &[1 << 20, 4 << 20, 8 << 20, 32 << 20, usize::MAX], p2(&[16, 18, 20, 22]).into_iter().map(Figure::order).collect(), false);
-        self.sweep(t, "tile_ahead", &[1, 2, 4, 8, 16], p2(&[20, 22]).into_iter().map(Figure::order).collect(), false);
-        self.sweep(t, "leaf64", &[1 << 8, 1 << 10, 1 << 12, 1 << 14], p2(&[14, 16, 18, 20]).into_iter().map(Figure::conv64).collect(), false);
-        self.sweep(t, "top8_min", &[1 << 7, 1 << 9, 1 << 11, 1 << 13, 1 << 15], p2(&[7, 9, 11, 13, 15]).into_iter().map(Figure::conv64).collect(), false);
-        self.sweep(t, "tile64", &[64, 128, 256, 512, 1024, 2048], p2(&[13, 17, 21]).into_iter().map(Figure::conv64).collect(), false);
+        // A reordering asks ahead only past 8 MB.
+        let orders = p2(&[20, 22, 24]).into_iter().flat_map(|n| [Figure::order32(n), Figure::order(n)]).collect();
+        self.sweep(t, "line", &[32, 64, 128, 256], orders, false);
     }
 
-    // How a pass is cut for this pool. Each cut is swept over the work it touches **from the
-    // row's floor up**: a cut is first reached there, and just over the floor is where a pass
-    // is short enough for the cut to say whether it is cut at all. And each on the worse of
-    // two readings (`sweep`'s `apart`), from this thread, as the floor itself is. Squares are
-    // among a light pass's work: a square has no second forward transform to keep the pool
-    // busy around its load. The pass a caller's own transform ends in has a cut of its own
-    // (`cut_last`), swept over those transforms each way on both tiers.
+    // How a load or a pointwise product is cut for this pool (`cut_light`; the other passes' cuts
+    // measured the same on every machine timed and are the crate's). It is swept over the work it
+    // touches **from the row's floor up**: a cut is first reached there, and just over the floor is
+    // where a pass is short enough for the cut to say whether it is cut at all. And on the worse
+    // of two readings (`sweep`'s `apart`), from this thread, as the floor itself is. Squares are
+    // among its work: a square has no second forward transform to keep the pool busy around its
+    // load.
     //
     // (The cuts were first settled on convolutions from 65,536 points, back to back. On four
     // threads that left a load and a pointwise product whole under 65,536 points, where a
-    // square took 0.78 of its time on one thread and 0.37 at 65,536. And a caller's
-    // transform took a load's cut for its last pass: as fine as a convolution gains by,
-    // that pass made a transform at the floor 12 to 15% slower with the calls apart.)
+    // square took 0.78 of its time on one thread and 0.37 at 65,536.)
     fn cuts(&self, t: &mut Tuning) {
         println!("\n-- cuts ({} threads)", rayon::current_num_threads());
         let floor = t.pool_from();
@@ -678,49 +662,19 @@ impl Tuner {
             println!("    not measured: no call uses this pool, so no pass is cut on it");
             return;
         }
-        // The least size of an odd part with as many points or more, and what a
-        // convolution, a square and a transform have at the floor.
         let at = |odd: usize, points: usize| (0..usize::BITS).map(|k| odd << k).find(|&n| n >= points).unwrap_or(odd << 22);
         let (conv, square) = (floor.div_ceil(3), floor.div_ceil(2));
-        // The 60-bit tier's, from its own floor (the pool's tier's where it has none).
         let floor64 = if t.pool_from64() == usize::MAX { floor } else { t.pool_from64() };
         let (conv64, square64) = (floor64.div_ceil(3), floor64.div_ceil(2));
         let (least, count) = ([1 << 10, 1 << 12, 1 << 13, 1 << 14, 1 << 15, 1 << 16, 1 << 17], [1, 2, 4, 8, 16]);
-        // The pool's tier's convolutions, which the core's cut and the light one share.
         let convs = [at(1, conv), at(1, conv) << 1, at(1, conv) << 2, 1 << 18, 1 << 20, 1 << 22];
-        let core = || -> Vec<Option<Figure>> {
-            let wide = [at(1, conv64), at(1, conv64) << 2, 1 << 20].map(Figure::conv64);
-            let own = [at(1, floor), at(1, floor) << 2].map(|n| Figure::ntt32(n, false));
-            convs.map(Figure::conv32).into_iter().chain(wide).chain(own).collect()
-        };
         let light = || -> Vec<Option<Figure>> {
             let wide = [at(1, conv64), at(1, conv64) << 1, at(1, conv64) << 2, 1 << 20].map(Figure::conv64);
             let squares = [at(1, square), at(3, square), at(1, square) << 1, at(1, square) << 2].map(Figure::sqr32).into_iter().chain([at(1, square64), at(1, square64) << 1].map(Figure::sqr64));
             convs.map(Figure::conv32).into_iter().chain(wide).chain(squares).collect()
         };
-        let last = || -> Vec<Option<Figure>> {
-            let sizes = [at(3, floor), at(15, floor), at(1, floor), at(1, floor) << 1, at(1, floor) << 2, 1 << 20, 1 << 22];
-            let own = sizes.into_iter().flat_map(|n| [false, true].map(|back| Figure::ntt32(n, back)));
-            let own64 = [at(1, floor64), at(1, floor64) << 2, 1 << 20].into_iter().flat_map(|n| [false, true].map(|back| Figure::ntt64(n, back)));
-            own.chain(own64).collect()
-        };
-        let stage = || -> Vec<Option<Figure>> {
-            let convs = [at(3, conv), at(5, conv), at(9, conv), at(15, conv), at(3, conv) << 2, at(5, conv) << 2, 3 << 18, 5 << 18, 15 << 16].map(Figure::conv32);
-            let wide = [at(3, conv64), at(5, conv64) << 2].map(Figure::conv64);
-            let own = [at(3, floor), at(15, floor)].map(|n| Figure::ntt32(n, false));
-            convs.into_iter().chain(wide).chain(own).collect()
-        };
-        let crt = || -> Vec<Option<Figure>> {
-            let near = [conv, 4 * conv].map(|points| product_of(points, self.max_limbs));
-            near.into_iter().chain([1usize << 14, 1 << 16, 1 << 18].map(|l| Figure::product(l, self.max_limbs))).collect()
-        };
-        // Each cut's stretch and then its count, over the work that cut touches.
-        type Figures<'a> = &'a dyn Fn() -> Vec<Option<Figure>>;
-        let cuts: [(&str, Figures); 5] = [("cut_core", &core), ("cut_light", &light), ("cut_stage", &stage), ("cut_crt", &crt), ("cut_last", &last)];
-        for (cut, figures) in cuts {
-            self.sweep(t, &format!("{cut}.least"), &least, figures(), true);
-            self.sweep(t, &format!("{cut}.count"), &count, figures(), true);
-        }
+        self.sweep(t, "cut_light.least", &least, light(), true);
+        self.sweep(t, "cut_light.count", &count, light(), true);
     }
 
     // How small a block of a transform on this pool is still split (`split_from`): a stage's
@@ -781,8 +735,7 @@ impl Tuner {
         self.threshold(t, field, 2.5 * self.tie, false, ladder(limbs, |l| 2 * l - 1, move |l| Figure::product(l, max).into_iter().collect()));
     }
 
-    // Where a product changes tier, and whether the 60-bit tier's passes go two a trip (two core
-    // passes, or two radix-3 stages).
+    // Where a product changes tier, and whether the 60-bit core's passes go two a trip.
     fn tiers(&self, t: &mut Tuning) {
         println!("\n-- tiers ({} threads)", rayon::current_num_threads());
         // The 60-bit tier's tables are twice the pool's, so it takes a product only where it
@@ -791,18 +744,14 @@ impl Tuner {
         if rayon::current_num_threads() > 1 {
             let words: Vec<usize> = (20..=24).map(|k| 1usize << k).filter(|&n| n / 2 <= 2 * self.max_limbs).collect();
             self.sweep(t, "trip", &[1 << 18, 1 << 20, 1 << 22, 1 << 24, usize::MAX], words.into_iter().map(Figure::conv64).collect(), false);
-            // Two radix-3 stages a trip: the sizes that have them, as the whole transform's (9,
-            // 27) and under radix 5 (45, 135).
-            let nines: Vec<usize> = [9usize << 16, 9 << 19, 27 << 15, 45 << 14, 45 << 17, 135 << 12, 135 << 15].into_iter().filter(|&n| n / 2 <= 2 * self.max_limbs).collect();
-            self.sweep(t, "trip9", &[1 << 13, 1 << 16, 1 << 19, 1 << 22, usize::MAX], nines.into_iter().map(Figure::conv64).collect(), false);
         }
     }
 
-    // The GPU (built with the `wgpu` feature): each tier's shape on products sent there (the layers
-    // of the core a thread holds, the threads a workgroup, the columns a strided pass takes, the
-    // device's own 64-bit integers, and the 60-bit tier's trips), where the device changes tier, and
-    // the product from which the device is the faster beside this pool. No preset sends a product to the device (the caller opts in), so the
-    // crossover is printed for a caller to pass and the row keeps the field shut.
+    // The GPU (built with the `wgpu` feature): the 30-bit tier's workgroup and how the 60-bit tier
+    // holds a word, on products sent there (the rest of each tier's shape measured the same on every
+    // GPU timed and is the crate's), where the device changes tier, and the product from which the
+    // device is the faster beside this pool. No preset sends a product to the device (the caller
+    // opts in), so the crossover is printed for a caller to pass and the row keeps the field shut.
     #[cfg(feature = "wgpu")]
     fn device(&self, t: &mut Tuning) {
         let Some(name) = bigbits_ntt::dev::gpu_adapter() else {
@@ -813,29 +762,14 @@ impl Tuner {
         let max = self.max_limbs;
         let large = || [1usize << 16, 1 << 18, 1 << 20].into_iter().map(|l| Figure::product(l, max)).collect::<Vec<_>>();
         let mut on = t.with_device_from(0);
-        self.sweep(&mut on, "device_int64", &[0, 1], large(), false);
-        self.sweep(&mut on, "device_layers", &[2, 3, 4], large(), false);
         self.sweep(&mut on, "device_group", &[64, 128, 256], large(), false);
-        self.sweep(&mut on, "device_columns", &[16, 32, 64], large(), false);
-        *t = t.with_device_layers(on.device_layers()).with_device_group(on.device_group()).with_device_columns(on.device_columns()).with_device_int64(on.device_int64());
-        // The 60-bit tier's own shape, on products every one of which it takes and of the sizes it
-        // is the device's for (millions of limbs: a field that sets how many trips a transform
-        // takes reads level at 2^20 limbs and 1.13x at 2^21), the trips on sizes with odd parts;
-        // then the product from which it is the faster of the device's two tiers.
+        *t = t.with_device_group(on.device_group());
+        // The 60-bit tier's word, on products every one of which it takes and of the sizes it is
+        // the device's for; then the product from which it is the faster of the device's two tiers.
         let large64 = || [1usize << 18, 1 << 20, 1 << 21, 1 << 22].into_iter().map(|l| Figure::product(l, max)).collect::<Vec<_>>();
         let mut wide = t.with_device_from(0).with_device_wide(0);
         self.sweep(&mut wide, "device_native64", &[0, 1], large64(), false);
-        self.sweep(&mut wide, "device_layers64", &[2, 3, 4], large64(), false);
-        self.sweep(&mut wide, "device_group64", &[64, 128, 256, 512], large64(), false);
-        self.sweep(&mut wide, "device_columns64", &[8, 16, 32], large64(), false);
-        let odd = [3usize << 16, 45 << 13, 135 << 11].into_iter().map(|l| Figure::product(l, max)).collect();
-        self.sweep(&mut wide, "device_trip64", &[9, 15, 27, 45], odd, false);
-        *t = t
-            .with_device_native64(wide.device_native64())
-            .with_device_layers64(wide.device_layers64())
-            .with_device_group64(wide.device_group64())
-            .with_device_columns64(wide.device_columns64())
-            .with_device_trip64(wide.device_trip64());
+        *t = t.with_device_native64(wide.device_native64());
         let mut tiers = t.with_device_from(0);
         self.products_threshold(&mut tiers, "device_wide", 12);
         *t = t.with_device_wide(tiers.device_wide());
@@ -851,10 +785,7 @@ impl Tuner {
 const SLACK: f64 = 2.5;
 
 // The fields no pool changes, which `sizes` measures on one thread.
-const SIZES: [&str; 11] = [
-    "leaf_log", "load_top_from", "prefetch_from", "prefetch_ahead", "crt_block", "tile_ahead", "tile_ask_from", "line", "leaf64", "tile64",
-    "top8_min",
-];
+const SIZES: [&str; 2] = ["load_top_from", "line"];
 
 fn show(value: usize) -> String {
     match value {

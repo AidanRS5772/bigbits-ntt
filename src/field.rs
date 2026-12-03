@@ -294,12 +294,15 @@ pub(crate) trait Lanes: Copy {
     fn join<const H: usize>(x: Self, y: Self) -> (Self, Self);
     unsafe fn load_limbs(src: *const u64) -> (Self, Self);
     fn reverse(self) -> Self;
+    // Asks for the line at `ptr` (`ahead`): NEON, AVX2 and AVX-512 do; one lane and WebAssembly not.
     #[inline(always)]
     fn prefetch(_ptr: *const u32) {}
 }
 
 pub(crate) const MAX_LANES: usize = 16;
 
+// A hint to read the line at `ptr` into the cache: `prfm` on AArch64, `prefetcht0` on x86-64 (SSE,
+// so any x86-64 build), nothing elsewhere.
 #[inline(always)]
 pub(crate) fn ahead<T>(ptr: *const T) {
     // SAFETY: a prefetch faults on no address and writes nothing.
@@ -307,7 +310,12 @@ pub(crate) fn ahead<T>(ptr: *const T) {
     unsafe {
         core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) ptr, options(nostack, preserves_flags, readonly))
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        _mm_prefetch::<_MM_HINT_T0>(ptr as *const i8)
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let _ = ptr;
 }
 
@@ -690,6 +698,10 @@ impl Lanes for Avx2 {
         (Avx2(_mm256_permute4x64_epi64(lo, 0b11_01_10_00)), Avx2(_mm256_permute4x64_epi64(hi, 0b11_01_10_00)))
     }
     #[inline(always)]
+    fn prefetch(ptr: *const u32) {
+        ahead(ptr)
+    }
+    #[inline(always)]
     fn reverse(self) -> Self {
         use core::arch::x86_64::*;
         unsafe {
@@ -781,6 +793,10 @@ impl Lanes for Avx512 {
     #[inline(always)]
     unsafe fn load_limbs(src: *const u64) -> (Self, Self) {
         Self::split::<1>(Self::load(src as *const u32), Self::load(src.add(8) as *const u32))
+    }
+    #[inline(always)]
+    fn prefetch(ptr: *const u32) {
+        ahead(ptr)
     }
     #[inline(always)]
     fn reverse(self) -> Self {

@@ -8,29 +8,41 @@ the part a change to the crate has to keep.
 
 - **Every number that changes speed and nothing else is a field of `Tuning`** (40 of them), not
   a `const` of the crate's (the user's rule). A new speed-only number is a new field.
+- **A field is public only if it differs by machine** (the user's rule, 2026-12-01). `tuning!`
+  has two groups. `pub`: the 15 whose best value differed between the M1 and the i7, and the
+  caller's switches no preset turns on (`device_from`, `device_wide`, `turn64`, `leaf_roots64`,
+  `device_memory64`); these have public getters and setters and are in `NAMES`, `with_named` and
+  `named`. `crate`: the 25 whose best value was the same on both, with crate-private accessors.
+  The presets set them, the tests vary them (`ALL_NAMES`, `with_any_named`), and the profiles'
+  `NTT_TUNE` reaches them, but the tuner, being outside the crate, cannot. A new field starts in
+  `crate`. One moves to `pub` when a machine measures a different best value for it, which is
+  read with `scripts/ab.py` and `NTT_TUNE`. `history.md` (2026-12-01) has each field's evidence.
 - **The setters are the only way in** (`with_<field>`, `with_named`), each bringing its value
   into the range the kernels take, so no tuning can break an unchecked kernel. A field's range is
   in its doc in the `tuning!` list (`lib.rs`).
 - **Every tuning gives the same residues and limbs**, and
   `test_any_tuning_gives_the_same_results` holds the crate to it. **A new field goes in that
   test's `ends`.**
-- **Two things a target fixes are consts, not fields**, both in `preset.rs`: `NTT_COSTS` (with the
-  pool search's two figures) and `QUOTIENT_STEP` (it changes lazy words).
+- **Three things a target fixes are consts, not fields**, all in `preset.rs`: `NTT_COSTS` (with the
+  pool search's two figures), `REORDER_WORK` (what a spectrum's reordering counts for `placed`,
+  which the M1's and the i7's pools reward differently) and `QUOTIENT_STEP` (it changes lazy words).
 
 ## Presets
 
 `preset(threads)` (`preset.rs`) is the row of the greatest thread count at or under it, built
-from `Tuning::FLOOR` by the setters. `m1` holds the M1's rows (1, 2, 4, 8) over one `BASE`;
-aarch64 is `m1`, and x86-64, WebAssembly and other targets start from `m1` and shadow what they
-have measured (`plans/tuning-x86.md` is x86-64's run). Row 1 never touches the pool (asserted at
-compile time). `device_from`, `device_wide`, `trip` and `leaf_roots64` are never in any row: a
-caller opts in.
+from `Tuning::FLOOR` by the setters. `m1` holds the M1's rows (1, 2, 4, 8) over one `BASE`, and
+`x86_64` the i7's (1, 2, 4, 6, 12: its cores and its threads) over a `BASE` of its own. aarch64 is
+`m1` and x86-64 is `x86_64`; WebAssembly and other targets start from `m1` and shadow what they
+have measured. Row 1 never touches the pool (asserted at compile time). `device_from`,
+`device_wide` and `leaf_roots64` are never in any row: a caller opts in. `trip` is in a row only
+where it was measured to pay, which is the i7's rows from four threads (`design/cpu.md` 3.9) and
+no row of the M1's.
 
 ## The tuner
 
 ```bash
 cargo run --release --example tune                           # the pool's fields and the tier boundary
-cargo run --release --example tune -- --all                  # every field
+cargo run --release --example tune -- --all                  # every public field
 cargo run --release --example tune -- --all --threads 1,2,4,8 --rows   # a preset's rows
 cargo run --release --example tune -- --compare "split_from=8192" "" --threads 8   # two tunings
 cargo run --release --features wgpu --example tune -- --only device --threads 1,8  # the GPU's fields
@@ -59,15 +71,21 @@ time it on the pool against off it at every size, back to back and with `--pause
 cargo run --release --example tune -- --compare "pool_from=18446744073709551615" "pool_from=1" --work <kind>
 ```
 
+A count can be right on one target and not another. A spectrum's reordering only moves memory,
+and on the i7, whose pool is slow to wake, it lost to one thread just past the floor with the
+calls apart (9 to 41%) under the M1's count, so its count is the target's (`REORDER_WORK`): on the
+i7 a third lower, and half again for 32-bit words, with which every reordering on the pool gains.
+
 ## The cost table and the pool
 
 The 30-bit tier chooses sizes and primes by `NTT_COSTS`, a measured table per target
-(`design/cpu.md` 2.2). To measure it again: three runs of the cost profile, the table made from
-them, then the pool search, then the tests.
+(`design/cpu.md` 2.2). To measure it again: three to five runs of the cost profile (a run takes
+under a minute; on the i7 one run read 7 to 10% high on every odd row, and five moved single
+entries by 3% against three), the table made from them, then the pool search, then the tests.
 
 ```bash
-NTT_ROUNDS=30 cargo test --release profile_costs -- --ignored --nocapture > costs_1.txt   # and _2, _3
-python3 scripts/cost-table.py costs_*.txt
+NTT_ROUNDS=30 cargo test --release profile_costs -- --ignored --nocapture > costs_1.txt   # and _2 ...
+python3 scripts/cost-table.py costs_*.txt          # each entry the least of the runs
 cargo run --release --example pool_search          # `-- crate`: the crate's pool alone
 ```
 
@@ -75,6 +93,49 @@ The pool depends on the table. To change it, edit `ntt_pool!` (`field.rs`), reru
 and fix `test_ntt_sizes`, `POOL_COST_BOUND` and `POOL_SIX_PRIME_LENGTHS`. The search has the
 selection written a second time and checks it against `ntt_sizes32` each run.
 
-Since 27 became a size the search no longer picks the crate's pool (run 2026-11-30): the crate's
-worst transform is 1.26 of the least, past the search's 1.25, and another pool of eight ranks
-first by 0.04% of mean work. The test bound is 63/50 for that; the pool was kept.
+Since 27 became a size the search no longer picks the crate's pool (run 2026-11-30): under the
+M1's table the crate's worst transform is 1.26 of the least, past the search's 1.25, and another
+pool of eight ranks first by 0.04% of mean work. The test bound is 63/50 for that; the pool was
+kept. The pool is every target's and the table each target's own, so a new table is checked
+against the pool, not the other way: under the i7's the worst is 1.21 (bound 5/4), and if a
+table put the pool well past its bound that would be said, not acted on.
+
+## Measuring a target
+
+What gave AArch64 the M1's rows and x86-64 the i7's (2026-11-30). Close what else is running, plug
+the machine in, and keep every step's raw output in `.prof-opt/<date>-<target>-presets/raw/`.
+
+1. **The suite natively, every way into the kernels** (`testing.md`): a vector form's first run
+   on a target is a correctness run before it is a timing.
+2. **What the code lacks there, before any number.** The table and the rows are measured on the
+   code that ships, so a form or a hint the target has not had is settled first with
+   `scripts/ab.py`: on the i7 that was `ahead`'s `prefetcht0` (kept, `design/cpu.md` 2.4) and
+   AVX2's 64-bit lanes against a word (`NTT_LANES_CAP=1` in the test binary: kept,
+   `design/cpu.md` 3.7), judged on whole products at every width and not on one kind of call.
+3. **The cost table and the pool** (above): paste the rows as the target's `NTT_COSTS` in
+   `preset.rs`, with `POOL_COST_BOUND` and `POOL_SIX_PRIME_LENGTHS` from the search.
+4. **The rows**: `tune -- --all --thorough --rows --threads 1,2,4,<cores>,<threads> --max-limbs
+   4194304`, every width a process of its own. `--max-limbs` bounds the products it times, so the
+   tier boundary cannot be found past it; give a product twice the memory it asks for (2^23 limbs
+   takes 3 GB) or settle `wide` with `scripts/ab.py`, a process a side. `pool_from` moves a step or
+   two of its ladder between runs: run the pool's part again (`--only pool`) and take a value every
+   run was at or under. The cuts are refused on one noisy figure by design, so read each row's
+   cuts against its neighbours' with `--compare` before settling them.
+5. **The check**, against the pool unused (`M` is `usize::MAX`), four ways and through the
+   profiles. No line may read slower than the tie band (2%) in any: a row that loses to one
+   thread has its floor too low.
+
+   ```bash
+   scripts/snap.sh x86                                   # the tree with the new block
+   scripts/preset-check.sh x86 2 4 <cores> <threads>
+   # `wide`: a product under the row no slower than on the pool's tier alone
+   scripts/ab.py x86 x86 ntt_product_gated 1048576,4194304 --threads <threads> \
+       --a-env NTT_GATES=preset --a-env NTT_TUNE=wide=$M --b-env NTT_GATES=preset
+   ALL=conv,product,square,transform,back,order,spectrum
+   cargo run --release --example tune -- --threads 2,4,<cores>,<threads> --work $ALL --compare "pool_from=$M,pool_from64=$M" ""
+   # and with --pause 200, and with --pause 200 --inside
+   ```
+
+   `--work` matters: without it the spread is convolutions and products, and on the M1 rows
+   passed that while a reordering took 1.4 to 1.6 times its time on one thread.
+6. **The suite again**, then the block committed with a comment naming the machine and the date.

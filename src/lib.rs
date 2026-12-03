@@ -167,13 +167,17 @@ impl Knob for Cut {
 }
 
 macro_rules! tuning {
-    ($( $(#[$doc:meta])* $field:ident, $with:ident: $ty:ty = |$v:ident| $fix:expr; )*) => {
-        /// Every number that changes how fast the crate runs and nothing else. A caller passes one
-        /// to each call.
+    (
+        pub { $( $(#[$doc:meta])* $field:ident, $with:ident: $ty:ty = |$v:ident| $fix:expr; )* }
+        crate { $( $(#[$cdoc:meta])* $cfield:ident, $cwith:ident: $cty:ty = |$cv:ident| $cfix:expr; )* }
+    ) => {
+        /// Every number that changes how fast the crate runs and nothing else, that differs by
+        /// machine. A caller passes one to each call.
         ///
         /// [`Tuning::preset`] gives this target's measured values for a thread count. Each field's
         /// setter (`with_...`) brings its value into range, so every `Tuning` gives the same
-        /// results; the setters are the only way to change one.
+        /// results; the setters are the only way to change one. Numbers that measured the same on
+        /// every machine timed are the crate's own and not fields here.
         ///
         /// ```
         /// use bigbits_ntt::Tuning;
@@ -187,6 +191,8 @@ macro_rules! tuning {
         #[derive(Clone, Copy, PartialEq, Eq)]
         pub struct Tuning {
             $(pub(crate) $field: $ty,)*
+            // The crate's own: the same on every machine timed, set by the presets alone.
+            $(pub(crate) $cfield: $cty,)*
             // Set by `pooled` only.
             pub(crate) on_pool: bool,
         }
@@ -204,6 +210,22 @@ macro_rules! tuning {
                 #[must_use]
                 pub const fn $with(mut self, $v: $ty) -> Self {
                     self.$field = $fix;
+                    self
+                }
+            )*
+            $(
+                $(#[$cdoc])*
+                #[inline]
+                #[allow(dead_code)]
+                pub(crate) const fn $cfield(&self) -> $cty {
+                    self.$cfield
+                }
+
+                #[inline]
+                #[must_use]
+                #[allow(dead_code)]
+                pub(crate) const fn $cwith(mut self, $cv: $cty) -> Self {
+                    self.$cfield = $cfix;
                     self
                 }
             )*
@@ -238,18 +260,73 @@ macro_rules! tuning {
                 )*
                 None
             }
+
+            // Every field's name, the crate's own too: for its tests and its timings (`NTT_TUNE`).
+            #[allow(dead_code)]
+            pub(crate) const ALL_NAMES: &'static [&'static str] = &[$(stringify!($field),)* $(stringify!($cfield),)*];
+
+            // `with_named` over every field, the crate's own too.
+            #[allow(dead_code)]
+            pub(crate) fn with_any_named(self, name: &str, value: usize) -> Option<Self> {
+                if let Some(set) = self.with_named(name, value) {
+                    return Some(set);
+                }
+                $(
+                    if let Some(part) = name.strip_prefix(stringify!($cfield)) {
+                        if part.is_empty() || part.starts_with('.') {
+                            return Some(self.$cwith(Knob::with_part(self.$cfield, part, value)?));
+                        }
+                    }
+                )*
+                None
+            }
+
+            // `named` over every field, the crate's own too.
+            #[allow(dead_code)]
+            pub(crate) fn any_named(&self, name: &str) -> Option<usize> {
+                if let Some(value) = self.named(name) {
+                    return Some(value);
+                }
+                $(
+                    if let Some(part) = name.strip_prefix(stringify!($cfield)) {
+                        if part.is_empty() || part.starts_with('.') {
+                            return Knob::part(&self.$cfield, part);
+                        }
+                    }
+                )*
+                None
+            }
         }
 
-        /// As the calls that make it from the one-thread preset.
+        /// As the calls that make it: the preset it comes from, then the fields it changes.
         impl std::fmt::Debug for Tuning {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                let base = Tuning::preset(1);
-                write!(f, "Tuning::preset(1)")?;
+                // A caller's tuning is a preset with fields set, so it has the crate's own numbers of
+                // a row; of those rows, the one it changes least.
+                let mut from: Option<(usize, Tuning, usize)> = None;
+                for &(threads, row) in preset::PRESETS {
+                    if true $(&& row.$cfield == self.$cfield)* {
+                        let changes = 0 $(+ (row.$field != self.$field) as usize)*;
+                        if from.is_none_or(|(.., least)| changes < least) {
+                            from = Some((threads, row, changes));
+                        }
+                    }
+                }
+                let (threads, base) = from.map_or((1, Tuning::preset(1)), |(threads, row, _)| (threads, row));
+                write!(f, "Tuning::preset({threads})")?;
                 $(
                     if self.$field != base.$field {
                         write!(f, ".{}({})", stringify!($with), Knob::source(&self.$field))?;
                     }
                 )*
+                // Only the crate's own tunings (its tests') have numbers of no row.
+                if from.is_none() {
+                    $(
+                        if self.$cfield != base.$cfield {
+                            write!(f, " {}={}", stringify!($cfield), Knob::source(&self.$cfield))?;
+                        }
+                    )*
+                }
                 Ok(())
             }
         }
@@ -257,142 +334,147 @@ macro_rules! tuning {
 }
 
 tuning! {
-    /// The work from which a call of the 30-bit tier runs on rayon's pool, in the points its
-    /// transforms go over: a spectrum's forward transform its primes' points, a convolution 3 n a
-    /// prime, a square 2 n, a [`Product`] its primes' convolutions together, and a spectrum's term
-    /// or pointwise product a fraction of its primes' points (what it costs against a transform).
-    /// `usize::MAX`: never, as in every one-thread preset.
-    ///
-    /// Under it a call never touches the pool. Over it, a call from outside the pool is taken there
-    /// whole; from one of the pool's threads it runs where it is.
-    pool_from, with_pool_from: usize = |v| v;
-    /// [`pool_from`](Self::pool_from) for the 60-bit tier's calls (a 64-bit convolution or
-    /// spectrum, a product on that tier), in its points (each about three times the work).
-    pool_from64, with_pool_from64: usize = |v| v;
-    /// On the pool, the points from which a block of one transform splits into pieces run side by
-    /// side (never a core under 256 points). `usize::MAX`: no transform splits. Whole transforms
-    /// always run side by side there.
-    split_from, with_split_from: usize = |v| v;
-    /// Coefficients from which a [`Product`] takes the 60-bit tier where the 30-bit one also
-    /// reaches (a [`Convolution`] or a [`SpectrumPlan`] names its own). `usize::MAX`: only past its
-    /// reach.
-    wide, with_wide: usize = |v| v;
-    /// The least block of the 60-bit core whose two-layer pass and its quarters' passes share one
-    /// trip where the core splits. `usize::MAX`: never. At least 16.
-    trip, with_trip: usize = |v| within(v, 16, usize::MAX);
-    /// The layers such a trip takes: the block's pass and the passes under it, as many as this (and
-    /// the block has), a tile of each of its 2^this legs at a time. 4 (its pass and its quarters')
-    /// or 6. The same words at either.
-    trip_layers, with_trip_layers: u32 = |v| (within(v as usize, 4, 6) & !1) as u32;
-    /// The least block of the 60-bit tier whose radix-3 stage and its thirds' share one trip over
-    /// it, a tile at a time (a radix-9 trip: the same steps as a trip each). `usize::MAX`: never.
-    /// At least 9.
-    trip9, with_trip9: usize = |v| within(v, 9, usize::MAX);
-    /// Points a prime from which a 60-bit product's three primes run in turn on the pool, each
-    /// convolution splitting on its own, sharing one buffer for the second operand's points: there
-    /// [`Product::scratch_len`] and [`Convolution::scratch_len`] ask 4 words a point, not 6. Off
-    /// the pool they always run in turn. `usize::MAX`: side by side on the pool at every size.
-    turn64, with_turn64: usize = |v| v;
-    /// How a load or a pointwise product is cut for the pool.
-    cut_light, with_cut_light: Cut = |v| cut(v);
-    /// How a radix stage's butterflies are cut for the pool.
-    cut_stage, with_cut_stage: Cut = |v| cut(v);
-    /// How a pass of the core is cut for the pool, wherever the core splits.
-    cut_core, with_cut_core: Cut = |v| cut(v);
-    /// How a product's or a spectrum's CRT is cut for the pool.
-    cut_crt, with_cut_crt: Cut = |v| cut(v);
-    /// How the last pass of a reduced transform is cut for the pool (nothing follows it in the
-    /// call). Only the crate's own tools run one: no plan reads this.
-    cut_last, with_cut_last: Cut = |v| cut(v);
-    /// The 30-bit tier's leaf, as a power of two of points: the largest core done layer by layer. 6
-    /// to 30.
-    leaf_log, with_leaf_log: u32 = |v| within(v as usize, 6, 30) as u32;
-    /// Points from which a 30-bit convolution loads an operand and runs its widest layer in one
-    /// pass.
-    load_top_from, with_load_top_from: usize = |v| within(v, 2, usize::MAX);
-    /// The legs, in points, from which the 30-bit radix-5 stage asks for its streams ahead.
-    prefetch_from, with_prefetch_from: usize = |v| v;
-    /// How many points ahead it asks. At most 2^20.
-    prefetch_ahead, with_prefetch_ahead: usize = |v| within(v, 0, 1 << 20);
-    /// The coefficients the 30-bit CRT works on at a time: a power of two from 64 to 1,024.
-    crt_block, with_crt_block: usize = |v| 1 << (usize::BITS - 1 - within(v, 64, 1024).leading_zeros());
-    /// The points a spectrum's shifted term goes over on one table of its twist, and so one
-    /// constant: a power of two from 16 to 1,024 (a table that long a prime is on the stack).
-    twist_run, with_twist_run: usize = |v| 1 << (usize::BITS - 1 - within(v, 16, 1024).leading_zeros());
-    /// The runs ahead that a spectrum's reordering into frequency order asks for. At most 64. Only
-    /// the crate's own tools reorder a spectrum: no plan reads this or the next two.
-    tile_ahead, with_tile_ahead: usize = |v| within(v, 0, 64);
-    /// The bytes of a buffer from which a reordering asks ahead at all.
-    tile_ask_from, with_tile_ask_from: usize = |v| v;
-    /// The bytes of a cache line, which is how far apart it asks. 8 to 4,096.
-    line, with_line: usize = |v| within(v, 8, 1 << 12);
-    /// The 60-bit tier's leaf, in points: the largest block done a pass at a time. A power of four,
-    /// at least 4.
-    leaf64, with_leaf64: usize = |v| 1 << ((usize::BITS - 1 - within(v, 4, usize::MAX).leading_zeros()) & !1);
-    /// Points of a 60-bit product's core from which its leaves make their own roots, of a leaf's
-    /// table and a root a layer, and its tables hold only what the passes above them read (a 64th of
-    /// a leaf from the top): of the tables' 16 bytes a point a prime, and their reads, nearly
-    /// nothing, for the arithmetic of the leaves' roots. The same words. `usize::MAX`: never.
-    leaf_roots64, with_leaf_roots64: usize = |v| v;
-    /// The points of each leg in a tile where the 60-bit tier makes several passes in one trip. At
-    /// least 1.
-    tile64, with_tile64: usize = |v| within(v, 1, usize::MAX);
-    /// Points from which a 60-bit power-of-two transform with an odd count of layers runs its top
-    /// three in one trip. At least 8.
-    top8_min, with_top8_min: usize = |v| within(v, 8, usize::MAX);
-    /// Coefficients from which a [`Product`] runs on a GPU (built with the `wgpu` feature),
-    /// whichever tier it would take on the CPU: there on the 30-bit tier where that has sizes and
-    /// the product is under [`device_wide`](Self::device_wide), and on the 60-bit tier otherwise.
-    /// `usize::MAX`: never, as in every preset. Without the feature, with no device, or where the
-    /// device declines a product (its limits, its memory, an error), the product runs on the CPU.
-    /// A [`Convolution`] made by `gpu32` or `gpu64` runs there at every size.
-    device_from, with_device_from: usize = |v| v;
-    /// The layers of the core a GPU thread holds in registers at once, in a pass of its own or
-    /// between two exchanges of a tile in workgroup memory: 1 to 4.
-    device_layers, with_device_layers: u32 = |v| within(v as usize, 1, 4) as u32;
-    /// The threads a workgroup on the GPU: a power of two from 1 to 256. A workgroup's tile in
-    /// workgroup memory is the points its threads hold, `device_group` times 2^`device_layers`, and
-    /// the core's passes take a tile at a time where a block holds one (and the device's workgroup
-    /// memory does).
-    device_group, with_device_group: u32 = |v| 1 << (usize::BITS - 1 - within(v as usize, 1, 256).leading_zeros());
-    /// The least columns of a tile a core pass on the GPU strides over, which a row of the tile has
-    /// adjacent: a power of two from 1 to 256. A pass but the last takes up to the tile's layers
-    /// less their log.
-    device_columns, with_device_columns: u32 = |v| 1 << (usize::BITS - 1 - within(v as usize, 1, 256).leading_zeros());
-    /// Whether the GPU's kernels make a product's high half of one 64-bit product, where the device
-    /// has 64-bit integers, rather than of four 16-bit ones: 0 or 1. The words are the same.
-    device_int64, with_device_int64: u32 = |v| within(v as usize, 0, 1) as u32;
-    /// Coefficients from which a product on a GPU runs on the 60-bit tier where the 30-bit tier also
-    /// has sizes for it. `usize::MAX`: only past the 30-bit tier's reach, where the device always
-    /// runs the 60-bit tier.
-    device_wide, with_device_wide: usize = |v| v;
-    /// The layers of the 60-bit core a GPU thread holds in registers between two exchanges of a
-    /// tile: 2 to 4. A thread holds 2^`device_layers64` points, and runs whole two-layer passes on
-    /// them.
-    device_layers64, with_device_layers64: u32 = |v| within(v as usize, 2, 4) as u32;
-    /// The threads a workgroup on the GPU in the 60-bit tier: a power of two from 1 to 1,024, and no
-    /// more than the device takes.
-    device_group64, with_device_group64: u32 = |v| 1 << (usize::BITS - 1 - within(v as usize, 1, 1024).leading_zeros());
-    /// The least columns of a tile a 60-bit core pass on the GPU strides over: a power of two from 1
-    /// to 256.
-    device_columns64, with_device_columns64: u32 = |v| 1 << (usize::BITS - 1 - within(v as usize, 1, 256).leading_zeros());
-    /// Whether the 60-bit tier's GPU kernels hold a word as one of the device's 64-bit integers,
-    /// where it has them, rather than as two 32-bit ones: 0 or 1. The words are the same.
-    device_native64, with_device_native64: u32 = |v| within(v as usize, 0, 1) as u32;
-    /// The most points a GPU thread holds in one trip over a 60-bit transform's outer stages: they
-    /// run in trips of as many whole stages as that holds, outermost first. 7 to 135.
-    device_trip64, with_device_trip64: usize = |v| within(v, 7, 135);
-    /// The most points of a 60-bit array the GPU holds in one buffer: past it, or past what the
-    /// device's buffers hold, an array is held as rows, the blocks its first levels leave. At least
-    /// 16.
-    device_chunk64, with_device_chunk64: usize = |v| within(v, 16, usize::MAX);
-    /// The columns of every row that a GPU pass over rows takes at once, where an array is held as
-    /// rows or a product runs out of core. At least 1.
-    device_batch64, with_device_batch64: usize = |v| within(v, 1, usize::MAX);
-    /// The most bytes a 60-bit product holds on the GPU, the tables kept for the process among them.
-    /// Past it a product holds one prime's tables at a time, and past that it runs out of core,
-    /// through the scratch. `usize::MAX`: what the device has.
-    device_memory64, with_device_memory64: usize = |v| v;
+    pub {
+        /// The work from which a call of the 30-bit tier runs on rayon's pool, in the points its
+        /// transforms go over: a spectrum's forward transform its primes' points, a convolution 3 n a
+        /// prime, a square 2 n, a [`Product`] its primes' convolutions together, and a spectrum's term
+        /// or pointwise product a fraction of its primes' points (what it costs against a transform).
+        /// `usize::MAX`: never, as in every one-thread preset.
+        ///
+        /// Under it a call never touches the pool. Over it, a call from outside the pool is taken there
+        /// whole; from one of the pool's threads it runs where it is.
+        pool_from, with_pool_from: usize = |v| v;
+        /// [`pool_from`](Self::pool_from) for the 60-bit tier's calls (a 64-bit convolution or
+        /// spectrum, a product on that tier), in its points (each about three times the work).
+        pool_from64, with_pool_from64: usize = |v| v;
+        /// On the pool, the points from which a block of one transform splits into pieces run side by
+        /// side (never a core under 256 points). `usize::MAX`: no transform splits. Whole transforms
+        /// always run side by side there.
+        split_from, with_split_from: usize = |v| v;
+        /// Coefficients from which a [`Product`] takes the 60-bit tier where the 30-bit one also
+        /// reaches (a [`Convolution`] or a [`SpectrumPlan`] names its own). `usize::MAX`: only past its
+        /// reach.
+        wide, with_wide: usize = |v| v;
+        /// The least block of the 60-bit core whose two-layer pass and its quarters' passes share one
+        /// trip where the core splits. `usize::MAX`: never. At least 16.
+        trip, with_trip: usize = |v| within(v, 16, usize::MAX);
+        /// Points a prime from which a 60-bit product's three primes run in turn on the pool, each
+        /// convolution splitting on its own, sharing one buffer for the second operand's points: there
+        /// [`Product::scratch_len`] and [`Convolution::scratch_len`] ask 4 words a point, not 6. Off
+        /// the pool they always run in turn. `usize::MAX`: side by side on the pool at every size.
+        turn64, with_turn64: usize = |v| v;
+        /// How a load or a pointwise product is cut for the pool.
+        cut_light, with_cut_light: Cut = |v| cut(v);
+        /// Points from which a 30-bit convolution loads an operand and runs its widest layer in one
+        /// pass.
+        load_top_from, with_load_top_from: usize = |v| within(v, 2, usize::MAX);
+        /// The bytes of a cache line, how far apart a spectrum's reordering into frequency order asks
+        /// for its runs ahead: 8 to 4,096. Only the crate's own tools reorder a spectrum; no plan reads
+        /// this.
+        line, with_line: usize = |v| within(v, 8, 1 << 12);
+        /// Points of a 60-bit product's core from which its leaves make their own roots, of a leaf's
+        /// table and a root a layer, and its tables hold only what the passes above them read (a 64th of
+        /// a leaf from the top): of the tables' 16 bytes a point a prime, and their reads, nearly
+        /// nothing, for the arithmetic of the leaves' roots. The same words. `usize::MAX`: never.
+        leaf_roots64, with_leaf_roots64: usize = |v| v;
+        /// Coefficients from which a [`Product`] runs on a GPU (built with the `wgpu` feature),
+        /// whichever tier it would take on the CPU: there on the 30-bit tier where that has sizes and
+        /// the product is under [`device_wide`](Self::device_wide), and on the 60-bit tier otherwise.
+        /// `usize::MAX`: never, as in every preset. Without the feature, with no device, or where the
+        /// device declines a product (its limits, its memory, an error), the product runs on the CPU.
+        /// A [`Convolution`] made by `gpu32` or `gpu64` runs there at every size.
+        device_from, with_device_from: usize = |v| v;
+        /// The threads a workgroup on the GPU in the 30-bit tier: a power of two from 1 to 256. A
+        /// workgroup's tile in workgroup memory is the points its threads hold, and the core's passes
+        /// take a tile at a time where a block holds one (and the device's workgroup memory does).
+        device_group, with_device_group: u32 = |v| 1 << (usize::BITS - 1 - within(v as usize, 1, 256).leading_zeros());
+        /// Coefficients from which a product on a GPU runs on the 60-bit tier where the 30-bit tier also
+        /// has sizes for it. `usize::MAX`: only past the 30-bit tier's reach, where the device always
+        /// runs the 60-bit tier.
+        device_wide, with_device_wide: usize = |v| v;
+        /// Whether the 60-bit tier's GPU kernels hold a word as one of the device's 64-bit integers,
+        /// where it has them, rather than as two 32-bit ones: 0 or 1. The words are the same.
+        device_native64, with_device_native64: u32 = |v| within(v as usize, 0, 1) as u32;
+        /// The most bytes a 60-bit product holds on the GPU, the tables kept for the process among them.
+        /// Past it a product holds one prime's tables at a time, and past that it runs out of core,
+        /// through the scratch. `usize::MAX`: what the device has.
+        device_memory64, with_device_memory64: usize = |v| v;
+    }
+    crate {
+        /// The layers such a trip takes: the block's pass and the passes under it, as many as this (and
+        /// the block has), a tile of each of its 2^this legs at a time. 4 (its pass and its quarters')
+        /// or 6. The same words at either.
+        trip_layers, with_trip_layers: u32 = |v| (within(v as usize, 4, 6) & !1) as u32;
+        /// The least block of the 60-bit tier whose radix-3 stage and its thirds' share one trip over
+        /// it, a tile at a time (a radix-9 trip: the same steps as a trip each). `usize::MAX`: never.
+        /// At least 9.
+        trip9, with_trip9: usize = |v| within(v, 9, usize::MAX);
+        /// How a radix stage's butterflies are cut for the pool.
+        cut_stage, with_cut_stage: Cut = |v| cut(v);
+        /// How a pass of the core is cut for the pool, wherever the core splits.
+        cut_core, with_cut_core: Cut = |v| cut(v);
+        /// How a product's or a spectrum's CRT is cut for the pool.
+        cut_crt, with_cut_crt: Cut = |v| cut(v);
+        /// How the last pass of a reduced transform is cut for the pool (nothing follows it in the
+        /// call). Only the crate's own tools run one: no plan reads this.
+        cut_last, with_cut_last: Cut = |v| cut(v);
+        /// The 30-bit tier's leaf, as a power of two of points: the largest core done layer by layer. 6
+        /// to 30.
+        leaf_log, with_leaf_log: u32 = |v| within(v as usize, 6, 30) as u32;
+        /// The legs, in points, from which the 30-bit radix-5 stage asks for its streams ahead.
+        prefetch_from, with_prefetch_from: usize = |v| v;
+        /// How many points ahead it asks. At most 2^20.
+        prefetch_ahead, with_prefetch_ahead: usize = |v| within(v, 0, 1 << 20);
+        /// The coefficients the 30-bit CRT works on at a time: a power of two from 64 to 1,024.
+        crt_block, with_crt_block: usize = |v| 1 << (usize::BITS - 1 - within(v, 64, 1024).leading_zeros());
+        /// The points a spectrum's shifted term goes over on one table of its twist, and so one
+        /// constant: a power of two from 16 to 1,024 (a table that long a prime is on the stack).
+        twist_run, with_twist_run: usize = |v| 1 << (usize::BITS - 1 - within(v, 16, 1024).leading_zeros());
+        /// The runs ahead that a spectrum's reordering into frequency order asks for. At most 64. Only
+        /// the crate's own tools reorder a spectrum: no plan reads this or the next two.
+        tile_ahead, with_tile_ahead: usize = |v| within(v, 0, 64);
+        /// The bytes of a buffer from which a reordering asks ahead at all.
+        tile_ask_from, with_tile_ask_from: usize = |v| v;
+        /// The 60-bit tier's leaf, in points: the largest block done a pass at a time. A power of four,
+        /// at least 4.
+        leaf64, with_leaf64: usize = |v| 1 << ((usize::BITS - 1 - within(v, 4, usize::MAX).leading_zeros()) & !1);
+        /// The points of each leg in a tile where the 60-bit tier makes several passes in one trip. At
+        /// least 1.
+        tile64, with_tile64: usize = |v| within(v, 1, usize::MAX);
+        /// Points from which a 60-bit power-of-two transform with an odd count of layers runs its top
+        /// three in one trip. At least 8.
+        top8_min, with_top8_min: usize = |v| within(v, 8, usize::MAX);
+        /// The layers of the core a GPU thread holds in registers at once, in a pass of its own or
+        /// between two exchanges of a tile in workgroup memory: 1 to 4.
+        device_layers, with_device_layers: u32 = |v| within(v as usize, 1, 4) as u32;
+        /// The least columns of a tile a core pass on the GPU strides over, which a row of the tile has
+        /// adjacent: a power of two from 1 to 256. A pass but the last takes up to the tile's layers
+        /// less their log.
+        device_columns, with_device_columns: u32 = |v| 1 << (usize::BITS - 1 - within(v as usize, 1, 256).leading_zeros());
+        /// Whether the GPU's kernels make a product's high half of one 64-bit product, where the device
+        /// has 64-bit integers, rather than of four 16-bit ones: 0 or 1. The words are the same.
+        device_int64, with_device_int64: u32 = |v| within(v as usize, 0, 1) as u32;
+        /// The layers of the 60-bit core a GPU thread holds in registers between two exchanges of a
+        /// tile: 2 to 4. A thread holds 2^`device_layers64` points, and runs whole two-layer passes on
+        /// them.
+        device_layers64, with_device_layers64: u32 = |v| within(v as usize, 2, 4) as u32;
+        /// The threads a workgroup on the GPU in the 60-bit tier: a power of two from 1 to 1,024, and no
+        /// more than the device takes.
+        device_group64, with_device_group64: u32 = |v| 1 << (usize::BITS - 1 - within(v as usize, 1, 1024).leading_zeros());
+        /// The least columns of a tile a 60-bit core pass on the GPU strides over: a power of two from 1
+        /// to 256.
+        device_columns64, with_device_columns64: u32 = |v| 1 << (usize::BITS - 1 - within(v as usize, 1, 256).leading_zeros());
+        /// The most points a GPU thread holds in one trip over a 60-bit transform's outer stages: they
+        /// run in trips of as many whole stages as that holds, outermost first. 7 to 135.
+        device_trip64, with_device_trip64: usize = |v| within(v, 7, 135);
+        /// The most points of a 60-bit array the GPU holds in one buffer: past it, or past what the
+        /// device's buffers hold, an array is held as rows, the blocks its first levels leave. At least
+        /// 16.
+        device_chunk64, with_device_chunk64: usize = |v| within(v, 16, usize::MAX);
+        /// The columns of every row that a GPU pass over rows takes at once, where an array is held as
+        /// rows or a product runs out of core. At least 1.
+        device_batch64, with_device_batch64: usize = |v| within(v, 1, usize::MAX);
+    }
 }
 
 /// The one-thread preset, [`Tuning::preset(1)`](Tuning::preset): the pool is never touched.
@@ -404,7 +486,8 @@ impl Default for Tuning {
 
 impl Tuning {
     /// This target's measured values for a pool of `threads` threads: the row of the greatest
-    /// thread count at or under it (so far an Apple M1's, which other targets take until measured).
+    /// thread count at or under it (an Apple M1's on AArch64, an Intel Core i7-8750H's on x86-64;
+    /// other targets take the M1's).
     ///
     /// `preset(1)` never touches the pool: pass it where the caller's own threads are at work. A
     /// wider preset uses the pool from [`pool_from`](Self::pool_from) of work.

@@ -205,8 +205,10 @@ The primes are the crate's own: a caller never names one, and none is exported.
   - Their sizes are 1, 3, 5, 7, 9, 15, 21, 25, 27, 45 or 135 times a power of two, to 135 2^41
     points.
   - It is slower than the pool up to a few million limbs an operand and faster at the top of the
-    pool's reach. On an M1 they cross near 2^23 limbs on one thread and near 2^22 on eight, and
-    `Tuning::wide` is where a product changes tier.
+    pool's reach. On an M1 they cross near 2^23 limbs on one thread and near 2^22 on eight; on
+    the i7 they are level at 2^23 on one thread, and the 60-bit tier takes a product from 2^23
+    limbs on two threads, 2^22 on four and 2^21 on six and twelve. `Tuning::wide` is where a
+    product changes tier.
 
 `docs/design/cpu.md` is how both tiers work and why they were built that way.
 
@@ -219,14 +221,14 @@ generic x86-64 build asks the CPU and takes the widest it has; one lane at a tim
 60-bit tier runs a word at a time on AArch64 (NEON has no 64-bit multiply) and in 64-bit lanes on
 x86-64 and WebAssembly.
 
-Only the M1 has been timed. AVX2 has run under Rosetta, for correctness only, and AVX-512 has not
-run at all; x86-64 takes the M1's presets and cost table until it is measured
-(`docs/plans/tuning-x86.md` is how).
+Two machines have been timed: an Apple M1, whose presets and cost table AArch64 takes, and an
+Intel Core i7-8750H (AVX2, six cores and twelve threads), whose x86-64 takes. AVX-512 has not run
+at all; an AVX-512 machine runs the i7's presets, in its wider lanes.
 
 ## Tuning
 
-Every number in the crate that changes speed and nothing else is a field of `Tuning`, which
-each call takes. Nothing has to be set: `Tuning::preset(threads)` is what this target has
+Every number in the crate that changes speed and nothing else, and that differs from one
+machine to another, is a field of `Tuning`, which each call takes. Nothing has to be set: `Tuning::preset(threads)` is what this target has
 measured for a pool of that many threads, the row for the greatest thread count measured at
 or under the one asked for. A preset is right on any machine and tuned on the one it was
 measured on.
@@ -237,10 +239,10 @@ use bigbits_ntt::{Cut, Tuning};
 // This pool's preset, then two fields of our own.
 let tuning = Tuning::preset(rayon::current_num_threads())
     .with_pool_from(1 << 18)
-    .with_cut_core(Cut { least: 1 << 13, count: 2 });
+    .with_cut_light(Cut { least: 1 << 13, count: 2 });
 // By name, for a tuner or a tuning kept as text.
-let tuning = tuning.with_named("leaf64", 1 << 10).unwrap();
-println!("{tuning:?}"); // the calls that make it, from the one-thread preset
+let tuning = tuning.with_named("trip", 1 << 20).unwrap();
+println!("{tuning:?}"); // the preset it comes from and the calls that change it
 ```
 
 A field is changed through its setter (`with_<field>`), which brings what it is given into
@@ -254,18 +256,20 @@ rustdoc.
 | `pool_from64` | The same for the 60-bit tier's calls, in its points. A 60-bit point is about three times the work, so this is the lower of the two. |
 | `split_from` | In a call that is on the pool, the points from which a block of one transform is split into pieces that run side by side. (Whole transforms need no number: on the pool a product's primes run side by side, and so do a convolution's two forward transforms.) |
 | `wide` | Coefficients from which a `Product` takes the 60-bit tier where the pool of 30-bit primes would also reach. Its tables are twice the pool's. |
-| `trip`, `trip_layers` | The least block of the 60-bit core whose pass and the passes under it are one trip over it, and how many layers that trip takes (4 or 6). It pays on a wide pool, where a pass waits on memory; no preset has it. |
-| `trip9` | The least block of the 60-bit tier whose radix-3 stage and its thirds' share one trip over it. |
-| `turn64` | Points a prime from which a 60-bit product's primes run in turn on the pool, sharing one buffer for the second operand: its scratch is then 4 words a point where it is 6. Off the pool they always run in turn. |
-| `cut_light`, `cut_stage`, `cut_core`, `cut_crt`, `cut_last` | How a pass is cut into stretches for the pool (`Cut`: the points of a stretch, the fewest stretches a pass): a load or a pointwise product, a radix stage, the core's widest layers, the CRT, and the last pass of a reduced transform (which only the crate's own tools run). |
-| `leaf_log`, `load_top_from`, `prefetch_from`, `prefetch_ahead`, `crt_block` | The 30-bit tier's sizes: its leaf, where the load joins the first layer, when and how far the radix-5 stage asks ahead, the CRT's block. |
-| `twist_run` | The points a spectrum's shifted term goes over on one table of its twist. |
-| `leaf64`, `tile64`, `top8_min` | The 60-bit tier's: its leaf, a tile's points where several passes share a trip, and where an odd count of layers takes its top three in one. |
+| `trip` | The least block of the 60-bit core whose pass and the passes under it are one trip over it. It pays on a wide pool, where a pass waits on memory: the x86-64 presets from four threads have it, the M1's none. |
+| `cut_light` | How a load or a pointwise product is cut into stretches for the pool (`Cut`: the points of a stretch, the fewest stretches a pass). |
+| `load_top_from` | Points from which a 30-bit convolution's load joins its first layer. |
+| `line` | The bytes of a cache line, how far apart a spectrum's reordering into frequency order asks ahead. Only the crate's own tools reorder. |
+| `turn64` | Points a prime from which a 60-bit product's primes run in turn on the pool, sharing one buffer for the second operand: its scratch is then 4 words a point where it is 6. Off the pool they always run in turn. For a caller short of memory; never in a preset. |
 | `leaf_roots64` | Points of a 60-bit product's core from which its leaves make their own roots, so that its tables hold only the layers above them: about a 64th of their memory, for 12 to 18% of the time. For a caller short of memory; never in a preset. |
-| `tile_ahead`, `tile_ask_from`, `line` | A spectrum's reordering into frequency order, which only the crate's own tools run. |
-| `device_from`, `device_layers`, `device_group`, `device_columns`, `device_int64` | Built with `wgpu`: the coefficients from which a `Product` runs on a GPU (`usize::MAX`, which every preset has: never), and the 30-bit tier's shape there: the core's layers a thread holds, the threads a workgroup, the least columns of a strided tile, whether products are 64-bit where the device has 64-bit integers. |
-| `device_wide`, `device_layers64`, `device_group64`, `device_columns64`, `device_native64`, `device_trip64` | The 60-bit tier on a GPU: the coefficients from which a product on the device takes that tier where the 30-bit one also reaches (never, in every preset), and its own shape. |
-| `device_chunk64`, `device_batch64`, `device_memory64` | How the 60-bit tier holds a product on a GPU: the most points of an array in one buffer (past it, rows), the columns of every row a pass over rows takes, and the most bytes a product may hold there (past it, one prime's tables at a time, then rows out of core in the scratch). |
+| `device_from`, `device_group` | Built with `wgpu`: the coefficients from which a `Product` runs on a GPU (`usize::MAX`, which every preset has: never), and the threads of a workgroup of the 30-bit tier there. |
+| `device_wide`, `device_native64` | The 60-bit tier on a GPU: the coefficients from which a product on the device takes that tier where the 30-bit one also reaches (never, in every preset), and whether it holds a word as one of the device's 64-bit integers or as two 32-bit ones. |
+| `device_memory64` | The most bytes a 60-bit product may hold on a GPU: past it, one prime's tables at a time, then rows out of core in the scratch. |
+
+Everything else the crate's speed turns on (its leaves and tiles, how its other passes are cut,
+the CRT's block, when the radix-5 stage asks ahead, the GPU's other shapes) measured the same on
+both machines timed, an Apple M1 and an Intel i7, and is the crate's own: no setter, the same in
+every preset of a width.
 
 **The crate is on one thread unless you say otherwise, call by call.** `Tuning::preset(1)`
 never touches rayon's pool. A wider preset uses it for a call with at least `pool_from` of
@@ -313,6 +317,13 @@ takes 0.75 to 0.78 of its time on one thread with the calls back to back and 0.8
 200 microseconds between them; from 262,144 points it gains 1.8 to 1.9 times on two threads,
 3.2 to 3.5 on four and 3.2 to 3.8 on eight, and a product of 32,768 limbs an operand 1.9, 3.3
 and 3.3 times. Nothing a plan does reads slower than on one thread in any way of calling.
+
+The i7's rows (x86-64) put it higher: at a convolution of 36,864 points on two threads, 27,648 on
+four and six and 32,768 on twelve (about 290, 210 and 250 microseconds on one thread). Just over
+that floor a convolution takes 0.36 to 0.69 of its time on one thread with the calls back to back
+and 0.75 to 0.87 with 200 microseconds between them; from 262,144 points it gains 1.7 times on
+two threads, 3.1 to 3.4 on four, 3.3 to 4.0 on six and 3.8 to 4.3 on twelve, and a product of
+32,768 limbs an operand 1.8, 2.9 to 3.3, 3.5 to 3.9 and 3.7 to 4.2 times.
 
 To measure a machine, the tuner times each field's values in pairs taken in turn and prints
 the tuning as the calls that make it:
@@ -369,7 +380,7 @@ and what it measured.
 
 ## Not done
 
-- Nothing has been timed on x86-64 or on a discrete GPU, and AVX-512 has never run.
+- Nothing has been timed on a discrete GPU, and AVX-512 has never run.
 - On a GPU: a spectrum past the device's memory (it is a `Device` error from `device_storage`),
   and lent tables (`cpu32_in` has no GPU form).
 - A CUDA backend is planned and not built (`docs/plans/cubecl.md`, `docs/plans/cuda.md`).

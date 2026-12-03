@@ -75,7 +75,9 @@ fn test_montgomery_public_arithmetic_paths() {
     let two = Montgomery::<P1>::to(2);
     let three = Montgomery::<P1>::to(3);
 
-    assert!(Clone::clone(&two) == two && two != three);
+    #[allow(clippy::clone_on_copy)] // `Clone` itself is what is checked
+    let cloned = two.clone();
+    assert!(cloned == two && two != three);
     assert_eq!(two.pow(10).from(), 1024);
     assert_eq!(three.pow(P1::P as u64 - 1).from(), 1);
     assert_eq!(Montgomery::<P1>::to(u64::MAX).from() as u64, u64::MAX % P1::P as u64);
@@ -2700,7 +2702,7 @@ fn works(t: &Tuning, seed: u64) -> Vec<Vec<u64>> {
 }
 
 fn field_parts(name: &str) -> Vec<String> {
-    if SERIAL.named(name).is_some() { vec![name.to_string()] } else { vec![format!("{name}.least"), format!("{name}.count")] }
+    if SERIAL.any_named(name).is_some() { vec![name.to_string()] } else { vec![format!("{name}.least"), format!("{name}.count")] }
 }
 
 // Every value a setter leaves gives the same results: each field at its ends and outside them, on and
@@ -2786,7 +2788,7 @@ fn test_any_tuning_gives_the_same_results() {
                 if cfg!(debug_assertions) && round % 2 != which {
                     continue;
                 }
-                let mut t = base.with_named(name, value).unwrap();
+                let mut t = base.with_any_named(name, value).unwrap();
                 if name.starts_with("device_") && *name != "device_from" {
                     t = t.with_device_from(0);
                 }
@@ -2808,7 +2810,7 @@ fn test_any_tuning_gives_the_same_results() {
     let mut rng = StdRng::seed_from_u64(super::profile::env_or("NTT_SEED", 0x7a12));
     for _ in 0..super::profile::env_or("NTT_FUZZ", if cfg!(debug_assertions) { 16 } else { 96 }) {
         let mut t = if rng.gen() { SERIAL } else { ON_POOL };
-        for name in Tuning::NAMES {
+        for name in Tuning::ALL_NAMES {
             for name in field_parts(name) {
                 let value = match rng.gen_range(0..6) {
                     0 => 0,
@@ -2817,7 +2819,7 @@ fn test_any_tuning_gives_the_same_results() {
                     3 => 1usize << rng.gen_range(0..24),
                     _ => continue,
                 };
-                t = t.with_named(&name, value).unwrap();
+                t = t.with_any_named(&name, value).unwrap();
             }
         }
         if rng.gen() {
@@ -2907,16 +2909,21 @@ fn test_presets_names_and_ranges() {
     let one = Tuning::preset(1);
     assert!(one.pool_from() == usize::MAX && one.pool_from64() == usize::MAX && rows.iter().all(|(_, row)| !row.on_pool));
 
-    for name in Tuning::NAMES {
+    for name in Tuning::ALL_NAMES {
         for part in field_parts(name) {
-            let had = one.named(&part).unwrap_or_else(|| panic!("{part} names no field"));
-            let set = one.with_named(&part, had).unwrap();
+            let had = one.any_named(&part).unwrap_or_else(|| panic!("{part} names no field"));
+            let set = one.with_any_named(&part, had).unwrap();
             assert!(set == one, "{part} set to what it held");
-            let moved = one.with_named(&part, 1 << 10).unwrap();
-            assert!(Tuning::NAMES.iter().all(|other| part.starts_with(other) || moved.named(other) == one.named(other)), "{part} moved another field");
+            let moved = one.with_any_named(&part, 1 << 10).unwrap();
+            assert!(Tuning::ALL_NAMES.iter().all(|other| part.starts_with(other) || moved.any_named(other) == one.any_named(other)), "{part} moved another field");
+            // A caller names the public fields alone.
+            let public = Tuning::NAMES.contains(name);
+            assert!(one.named(&part).is_some() == public && one.with_named(&part, had).is_some() == public, "{part} by name");
         }
     }
-    assert!(one.with_named("leaf", 1).is_none() && one.with_named("pool_from.least", 1).is_none() && one.named("cut_core").is_none());
+    assert!(Tuning::NAMES.len() == 15 && Tuning::ALL_NAMES.len() == 40 && Tuning::NAMES.iter().all(|name| Tuning::ALL_NAMES.contains(name)));
+    assert!(one.with_named("leaf", 1).is_none() && one.with_named("pool_from.least", 1).is_none() && one.named("cut_light").is_none());
+    assert!(one.with_named("leaf64", 1).is_none() && one.with_any_named("leaf64", 1).is_some());
 
     assert_eq!([one.with_leaf64(0).leaf64(), one.with_leaf64(5000).leaf64(), one.with_leaf64(usize::MAX).leaf64()], [4, 4096, 1 << (usize::BITS - 2)]);
     assert_eq!([one.with_crt_block(0).crt_block(), one.with_crt_block(300).crt_block(), one.with_crt_block(usize::MAX).crt_block()], [64, 256, 1024]);
@@ -2925,9 +2932,16 @@ fn test_presets_names_and_ranges() {
     assert_eq!([one.with_line(0).line(), one.with_tile_ahead(1000).tile_ahead(), one.with_prefetch_ahead(usize::MAX).prefetch_ahead(), one.with_tile64(0).tile64()], [8, 64, 1 << 20, 1]);
     assert_eq!(one.with_cut_core(Cut { least: 0, count: 0 }).cut_core(), Cut { least: 1, count: 1 });
 
+    // A tuning prints as the preset whose row it comes from and the public calls that change it; the
+    // crate's own tunings, from no row, list the crate's numbers that differ.
     assert_eq!(format!("{one:?}"), "Tuning::preset(1)");
+    for &(threads, row) in rows {
+        assert_eq!(format!("{row:?}"), format!("Tuning::preset({threads})"));
+    }
+    let (widest, row) = rows[rows.len() - 1];
+    assert_eq!(format!("{:?}", row.with_pool_from(7)), format!("Tuning::preset({widest}).with_pool_from(7)"));
     let made = one.with_pool_from(7).with_cut_core(Cut { least: 99, count: 2 }).with_leaf64(64);
-    assert_eq!(format!("{made:?}"), "Tuning::preset(1).with_pool_from(7).with_cut_core(Cut { least: 99, count: 2 }).with_leaf64(64)");
+    assert_eq!(format!("{made:?}"), "Tuning::preset(1).with_pool_from(7) cut_core=Cut { least: 99, count: 2 } leaf64=64");
 }
 
 // The tier boundary is `wide`.
@@ -3717,10 +3731,10 @@ mod device {
             assert!(got == want, "{what}: the device's words are not the CPU's, {primes:?} at {sizes:?}");
             return;
         }
-        let (mut got, mut want) = (got.chunks_exact(4), want.chunks_exact(4));
+        let (mut got, mut want) = (got.as_chunks::<4>().0.iter(), want.as_chunks::<4>().0.iter());
         for (&p, &n) in primes.iter().zip(&sizes) {
-            for (g, w) in got.by_ref().take(n).zip(want.by_ref().take(n)) {
-                let (g, w) = (u32::from_le_bytes(g.try_into().unwrap()) as u64, u32::from_le_bytes(w.try_into().unwrap()) as u64);
+            for (&g, &w) in got.by_ref().take(n).zip(want.by_ref().take(n)) {
+                let (g, w) = (u32::from_le_bytes(g) as u64, u32::from_le_bytes(w) as u64);
                 assert!(g < 2 * p && w < 2 * p && g % p == w % p, "{what}: {g} on the device and {w} on the CPU mod {p}");
             }
         }
@@ -3999,7 +4013,7 @@ mod files {
     }
 
     fn get(path: &Path) -> Vec<u64> {
-        std::fs::read(path).unwrap().chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect()
+        std::fs::read(path).unwrap().as_chunks::<8>().0.iter().map(|&b| u64::from_le_bytes(b)).collect()
     }
 
     #[test]

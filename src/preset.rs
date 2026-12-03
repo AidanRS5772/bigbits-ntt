@@ -7,10 +7,15 @@ use crate::{Cut, Tuning};
 /// What a convolution costs a point at each size: at `[i][k]`, for `NTT_ODD_PARTS[i]` 2^k points.
 pub(crate) type Costs = [[u32; NTT_MAX_TWOS32 + 1]; NTT_ODD_PARTS.len()];
 
+/// What a spectrum's reordering counts for `placed`, in sixteenths of a transform point a word:
+/// `[32-bit words, 64-bit words]`, each `(a power of two, a mixed size)`. Its time against a
+/// transform's, read where the pool gains on it and where it loses.
+pub(crate) type ReorderWork = [(usize, usize); 2];
+
 // The Apple M1's (NEON; the 60-bit tier a word at a time). Other targets override what they name.
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 mod m1 {
-    use super::{Costs, Cut, Tuning};
+    use super::{Costs, Cut, ReorderWork, Tuning};
 
     // What no pool width changes.
     pub(crate) const BASE: Tuning = Tuning::FLOOR
@@ -68,6 +73,9 @@ mod m1 {
     #[cfg(test)]
     pub(crate) const POOL_SIX_PRIME_LENGTHS: usize = 5;
 
+    // 3/8 of a point a word for a power of two, 3/4 for a mixed size, whatever the word.
+    pub(crate) const REORDER_WORK: ReorderWork = [(6, 12), (6, 12)];
+
     // A 60-bit word brought under 2p by one quotient step, or by conditional subtracts. Lazy words
     // differ, residues do not.
     pub(crate) const QUOTIENT_STEP: bool = true;
@@ -76,9 +84,59 @@ mod m1 {
 #[cfg(target_arch = "aarch64")]
 pub(crate) use m1::*;
 
+// An Intel Core i7-8750H (AVX2; six cores, twelve threads; Linux), 2026-11-30. The 60-bit tier is in
+// AVX2's four lanes.
 #[cfg(target_arch = "x86_64")]
 mod x86_64 {
-    pub(crate) use super::m1::*;
+    use super::{Costs, Cut, ReorderWork, Tuning};
+
+    // The M1's but where the i7 measured otherwise: where the load joins the first layer, the
+    // reordering's line (64 bytes, as its cache's), and on its GPU (an Intel UHD Graphics 630) a
+    // 30-bit workgroup of 128 threads and a 60-bit word as two 32-bit ones.
+    pub(crate) const BASE: Tuning = super::m1::BASE
+        .with_load_top_from(1 << 10)
+        .with_line(64)
+        .with_device_group(128)
+        .with_device_native64(0);
+
+    // The cuts of four, six and twelve threads.
+    const CUTS: Tuning = BASE
+        .with_cut_light(Cut { least: 1 << 12, count: 4 })
+        .with_cut_stage(Cut { least: 1 << 12, count: 1 })
+        .with_cut_crt(Cut { least: 1 << 10, count: 4 })
+        .with_cut_last(Cut { least: 1 << 13, count: 8 });
+
+    // Each floor is the highest of three or four readings. `trip` pays from four threads here, from
+    // blocks of 2^20 points (`docs/design/cpu.md` 3.9); on the M1 nowhere. `wide` is the 60-bit tier,
+    // with that trip, where it wins by 5%: on one thread at no size the pool reaches (level at 2^23
+    // limbs).
+    pub(crate) const PRESETS: &[(usize, Tuning)] = &[
+        (1, BASE),
+        (2, BASE.with_pool_from(110592).with_pool_from64(32256).with_wide(16777215).with_cut_light(Cut { least: 1 << 10, count: 8 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 10, count: 8 })),
+        (4, CUTS.with_pool_from(82944).with_pool_from64(30720).with_wide(8388607).with_trip(1 << 20)),
+        (6, CUTS.with_pool_from(82944).with_pool_from64(32256).with_wide(4194303).with_trip(1 << 20)),
+        (12, CUTS.with_pool_from(98304).with_pool_from64(46080).with_wide(4194303).with_trip(1 << 20).with_split_from(1 << 13)),
+    ];
+
+    // The least of five runs of `profile_costs`.
+    pub(crate) const NTT_COSTS: Costs = [
+        [6297, 6297, 4925, 3405, 1692, 1143, 945, 899, 891, 975, 1024, 1119, 1188, 1301, 1406, 1517, 1622, 1732, 1845, 2013, 2240, 2485, 2723, 2941, 3164], // 1 2^k
+        [10124, 7992, 5088, 2599, 1579, 1231, 1034, 1008, 1029, 1115, 1163, 1268, 1369, 1470, 1597, 1694, 1798, 1975, 2147, 2364, 2620, 2812, 3019, 3236, 3455], // 3 2^k
+        [9359, 6671, 4073, 2065, 1518, 1256, 1110, 1109, 1161, 1238, 1331, 1410, 1518, 1635, 1771, 1895, 1994, 2224, 2351, 2627, 2799, 2982, 3168, 3357, 3538], // 5 2^k
+        [7024, 4586, 2897, 1616, 1326, 1175, 1087, 1136, 1196, 1268, 1355, 1453, 1554, 1646, 1763, 1933, 2059, 2285, 2516, 2704, 2887, 3079, 3263, 3450, 3636], // 9 2^k
+        [6209, 4812, 2879, 1447, 1320, 1213, 1174, 1243, 1304, 1417, 1511, 1591, 1692, 1792, 1938, 2099, 2288, 2492, 2796, 2999, 3223, 3440, 3665, 3879, 4099], // 15 2^k
+        [4351, 3346, 2376, 1291, 1281, 1242, 1222, 1284, 1368, 1448, 1540, 1621, 1747, 1865, 1997, 2144, 2363, 2644, 2839, 3042, 3259, 3469, 3675, 3884, 4094], // 27 2^k
+    ];
+    // Under this table the pool's worst transform is 1.21 of the least (the M1's is 1.26).
+    #[cfg(test)]
+    pub(crate) const POOL_COST_BOUND: (u64, u64) = (5, 4);
+    #[cfg(test)]
+    pub(crate) const POOL_SIX_PRIME_LENGTHS: usize = 5;
+
+    // Under the M1's count a reordering went to the pool where it lost to one thread with the calls
+    // apart: 9 to 41% at 147,456 to 262,144 32-bit words, 14 to 19% at 262,144 64-bit words on six
+    // and twelve threads. On the pool it gains from about 245,760 words (a mixed size) and 2^19.
+    pub(crate) const REORDER_WORK: ReorderWork = [(4, 6), (4, 9)];
 
     pub(crate) const QUOTIENT_STEP: bool = false;
 }

@@ -8,7 +8,7 @@ crate, so this file carries the whole weight.
 ## What to run
 
 ```bash
-cargo test                                         # NEON on Apple silicon
+cargo test                                         # NEON on the M1; AVX2, asked of the CPU, on the i7
 cargo test test_ntt_crt_returns_the_coefficient    # one test (tests::<name>)
 cargo test --release                               # no debug_asserts
 cargo test --features files                        # the calls on files (tests::files)
@@ -17,7 +17,12 @@ cargo test --doc                                   # the plans' rustdoc examples
 cargo run --example api_tour                       # every public name used once and checked
 NTT_FUZZ=3000 cargo test --release test_any_tuning # every field of a tuning at random
 
-# x86-64 under Rosetta: three ways into the kernels
+# x86-64 on the i7 (Linux): the plain commands above ask the CPU (AVX2); then compiled in, in
+# a target directory of its own so the two builds do not displace each other
+CARGO_TARGET_DIR=target/native RUSTFLAGS="-C target-cpu=native" cargo test           # and --release
+CARGO_TARGET_DIR=target/avx2 RUSTFLAGS="-C target-feature=+avx2" cargo test --release
+
+# x86-64 under Rosetta on the M1: three ways into the kernels
 ROSETTA_ADVERTISE_AVX=1 cargo test --target x86_64-apple-darwin               # AVX2, asked of the CPU
 RUSTFLAGS="-C target-feature=+avx2" cargo test --target x86_64-apple-darwin   # AVX2, compiled in
 cargo test --target x86_64-apple-darwin                                       # one lane
@@ -31,16 +36,23 @@ RUSTFLAGS="-C target-feature=+simd128" cargo test --release --target wasm32-wasi
 A change to a kernel is judged in a debug build first (its preconditions and lazy ranges are
 `debug_assert!`s, which release does not check), then in release and the x86-64 configurations.
 
+- **The i7** (a Core i7-8750H: AVX2, no AVX-512) runs the AVX2 kernels of both tiers natively,
+  both ways into them: a generic build asks the CPU, and a build with `+avx2` or
+  `target-cpu=native` has them compiled in. Both are needed. The whole suite a lane at a time is
+  Rosetta's (below) or WebAssembly's without `simd128`; here the one-lane form is held to the
+  vector forms by `test_kernels_agree_with_one_lane` and `test_vector_lanes_agree_with_one`. Its
+  GPU is an Intel UHD Graphics 630 under Mesa's Vulkan, where the 30-bit device is held to the
+  CPU's Shoup words with `==`. `files` runs there on Linux's `posix_fallocate`.
 - **Rosetta** runs AVX2 but reports it only with `ROSETTA_ADVERTISE_AVX=1`. Without it a generic
   x86-64 build takes the one-lane fallback, and `test_vector_lanes_agree_with_one` prints that
-  the AVX2 lanes were not checked. Both AVX2 forms are needed: they are two ways into the kernels.
-  Rosetta also has Metal, and there the 30-bit device is held to the CPU's Shoup words with `==`.
-- **AVX-512 cannot run on this machine** and has never run, in either tier. Its kernels are the
-  generic ones, the x86-64 build compiles them, and `test_shuffle_tables` checks the tables its
-  shuffles go by. Everything else about it is first exercised on a CPU with AVX-512F (and DQ for
-  the 60-bit lanes).
-- **WebAssembly** needs `rustup target add wasm32-wasip1`. Node's and wasmtime's WASI run the
-  suite; Bun's crashes partway. `usize` is 32 bits there: a shift on a `usize` stays under 32.
+  the AVX2 lanes were not checked. Rosetta also has Metal, and there the 30-bit device is held to
+  the CPU's Shoup words with `==`.
+- **AVX-512 has never run**, in either tier: neither machine has it. Its kernels are the generic
+  ones, the x86-64 build compiles them, and `test_shuffle_tables` checks the tables its shuffles
+  go by. Everything else about it is first exercised on a CPU with AVX-512F (and DQ for the 60-bit
+  lanes), where `test_vector_lanes_agree_with_one` should print nothing "NOT checked".
+- **WebAssembly** needs `rustup target add wasm32-wasip1`. Node's (18 and later) and wasmtime's
+  WASI run the suite; Bun's crashes partway. `usize` is 32 bits there: a shift on a `usize` stays under 32.
 
 ## The rules the suite keeps
 

@@ -41,13 +41,13 @@ fn tunings() {
     // What this target measured for a pool this wide: a call with enough work goes to rayon's pool.
     let pooled = Tuning::preset(rayon::current_num_threads());
     println!("preset({}) = {pooled:?}", rayon::current_num_threads());
-    let mine = Tuning::default().with_crt_block(100).with_named("leaf64", 1 << 10).unwrap();
-    assert_eq!((mine.crt_block(), mine.leaf64()), (64, 1 << 10));
+    let mine = Tuning::default().with_load_top_from(1).with_named("trip", 1 << 20).unwrap();
+    assert_eq!((mine.load_top_from(), mine.trip()), (2, 1 << 20));
     // A cut: how a pass is cut into stretches across the pool (stretches of `least` points, and
     // only where that makes `count` of them). Every field by name, for a tuner.
     let cut = Cut { least: 1 << 13, count: 2 };
-    let mine = mine.with_cut_core(cut);
-    assert_eq!((mine.cut_core(), mine.named("cut_core.least")), (cut, Some(1 << 13)));
+    let mine = mine.with_cut_light(cut);
+    assert_eq!((mine.cut_light(), mine.named("cut_light.least")), (cut, Some(1 << 13)));
     assert!(Tuning::NAMES.iter().all(|name| mine.named(name).is_some() || mine.named(&format!("{name}.least")).is_some()));
 }
 
@@ -264,7 +264,7 @@ fn files(a: &[u64], b: &[u64]) -> Result<(), NttError> {
     std::fs::create_dir_all(&dir)?;
     let write = |path: &Path, words: &[u64]| std::fs::write(path, words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
     let read = |path: &Path| -> std::io::Result<Vec<u64>> {
-        Ok(std::fs::read(path)?.chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap())).collect())
+        Ok(std::fs::read(path)?.as_chunks::<8>().0.iter().map(|&word| u64::from_le_bytes(word)).collect())
     };
     let (pa, pb, out, scratch) = (dir.join("a"), dir.join("b"), dir.join("out"), dir.join("scratch"));
     write(&pa, a)?;
