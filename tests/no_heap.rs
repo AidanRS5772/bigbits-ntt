@@ -222,10 +222,11 @@ impl<const N: usize, const K: usize, const E: usize> Words<N, K, E> {
 }
 
 // The product of two N-limb integers with everything on the stack, sized by `Product`'s constants
-// (`a + b` is 2 N): its limbs, and how often it asked for memory.
+// (a slope is the rows of N words: it counts a limb of each operand): its limbs, and how often it
+// asked for memory.
 fn product_on_the_stack<const N: usize>(a: &[u64; N], b: &[u64; N], tuning: &Tuning) -> ([[u64; N]; 2], usize) {
-    let mut tables = Words::<N, { 2 * Product::TABLE_SLOPE }, { Product::TABLE_EXTRA }>::new();
-    let mut scratch = Words::<N, { 2 * Product::SCRATCH_SLOPE }, { Product::SCRATCH_EXTRA }>::new();
+    let mut tables = Words::<N, { Product::TABLE_SLOPE }, { Product::TABLE_EXTRA }>::new();
+    let mut scratch = Words::<N, { Product::SCRATCH_SLOPE }, { Product::SCRATCH_EXTRA }>::new();
     let mut out = [[DIRTY; N]; 2];
     let made = allocations(|| {
         let product = Product::new_in(N, N, tables.words(), tuning).unwrap();
@@ -236,8 +237,8 @@ fn product_on_the_stack<const N: usize>(a: &[u64; N], b: &[u64; N], tuning: &Tun
 
 // The same through a `Convolution` of the pool's primes: the coefficients' low words.
 fn convolution_on_the_stack<const N: usize>(x: &[u64; N], y: &[u64; N], tuning: &Tuning) -> ([[u64; N]; 2], usize) {
-    let mut tables = Words::<N, { 2 * Convolution::TABLE_SLOPE32 }, { Convolution::TABLE_EXTRA32 }>::new();
-    let mut scratch = Words::<N, { 2 * Convolution::SCRATCH_SLOPE32 }, { Convolution::SCRATCH_EXTRA32 }>::new();
+    let mut tables = Words::<N, { Convolution::TABLE_SLOPE32 }, { Convolution::TABLE_EXTRA32 }>::new();
+    let mut scratch = Words::<N, { Convolution::SCRATCH_SLOPE32 }, { Convolution::SCRATCH_EXTRA32 }>::new();
     let (mut lo, mut mid, mut hi) = ([[DIRTY; N]; 2], [[DIRTY; N]; 2], [[DIRTY; N]; 2]);
     let made = allocations(|| {
         let conv = Convolution::cpu32_in(Shape::Linear { a: N, b: N }, tables.words(), tuning).unwrap();
@@ -249,9 +250,9 @@ fn convolution_on_the_stack<const N: usize>(x: &[u64; N], y: &[u64; N], tuning: 
 
 // And through spectra of the 60-bit primes, of 2 N coefficients, with the primes in turn.
 fn spectra_on_the_stack<const N: usize>(x: &[u64; N], y: &[u64; N], tuning: &Tuning) -> ([[u64; N]; 2], usize) {
-    let mut tables = Words::<N, { 2 * SpectrumPlan::TABLE_SLOPE64 }, { SpectrumPlan::TABLE_EXTRA64 }>::new();
-    let mut of_x = Words::<N, { 2 * SpectrumPlan::SPECTRUM_SLOPE64 }, { SpectrumPlan::SPECTRUM_EXTRA64 }>::new();
-    let mut of_y = Words::<N, { 2 * SpectrumPlan::SPECTRUM_SLOPE64 }, { SpectrumPlan::SPECTRUM_EXTRA64 }>::new();
+    let mut tables = Words::<N, { SpectrumPlan::TABLE_SLOPE64 }, { SpectrumPlan::TABLE_EXTRA64 }>::new();
+    let mut of_x = Words::<N, { SpectrumPlan::SPECTRUM_SLOPE64 }, { SpectrumPlan::SPECTRUM_EXTRA64 }>::new();
+    let mut of_y = Words::<N, { SpectrumPlan::SPECTRUM_SLOPE64 }, { SpectrumPlan::SPECTRUM_EXTRA64 }>::new();
     let (mut lo, mut mid, mut hi) = ([[DIRTY; N]; 2], [[DIRTY; N]; 2], [[DIRTY; N]; 2]);
     let made = allocations(|| {
         let plan = SpectrumPlan::cpu64_in(2 * N, Bound::Terms(N as u64), tables.words(), tuning).unwrap();

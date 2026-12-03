@@ -121,7 +121,10 @@ proves it when the crate is built:
 
 A cost table that breaks its constants does not compile. Tables and scratch are a word a point
 and a spectrum half, which is what the public constants say (`TABLE_SLOPE32`, `SCRATCH_SLOPE32`,
-`SPECTRUM_SLOPE32`); `test_plans_are_within_their_linear_bounds` holds the plans' real lengths
+`SPECTRUM_SLOPE32`), with the slope doubled: **a public slope counts a limb of each of two
+operands** (the user's choice, 2026-12-03), so operands of N limbs, whose n is 2 N, take
+`SLOPE * N + EXTRA` words (16 N + 248 for the i7's tables) and a slope is the rows of N words a
+static caller declares. `test_plans_are_within_their_linear_bounds` holds the plans' real lengths
 to them. Most plans are well under: over every N by N product to 2^22 limbs under the i7's
 table the tables take at most 7.25 words a limb of a + b, and 5.95 on average.
 
@@ -404,7 +407,8 @@ tier's buffers are under lines too, the same on every target: for n coefficients
 scratch side by side (6 words a point) under 7n + 6, scratch with the primes in turn (4) under
 5n + 4, a spectrum (3) under 4n + 3. They hold to 135·2^38 coefficients, where the sizes thin
 out (the primes share only 2^41, and the next size is 21·2^41), and are proved when the crate is
-built as the pool's are (`size.rs`, `POINTS64_REACH`).
+built as the pool's are (`size.rs`, `POINTS64_REACH`). The public slopes are twice these, a limb
+of each of two operands as the pool's are: 14, 10 and 8.
 
 Each odd part beyond 1, 3, 5, 9 and 15 was built and timed against padding to the sizes above it
 (`profile_sizes64`):

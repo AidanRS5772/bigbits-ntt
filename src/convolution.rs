@@ -504,18 +504,19 @@ impl Product<'static> {
     }
 
     /// With [`TABLE_EXTRA`](Self::TABLE_EXTRA), the line every product's tables are under:
-    /// [`table_len`](Self::table_len) is at most `TABLE_SLOPE * (len_a + len_b) + TABLE_EXTRA`
-    /// words, whatever the tuning. So `2 * TABLE_SLOPE * N + TABLE_EXTRA` words hold the tables of
-    /// any product of operands of at most N limbs, which is how a caller whose memory is sized when
-    /// it is compiled lends them:
+    /// `TABLE_SLOPE * N + TABLE_EXTRA` words hold the tables of any product of operands of at most
+    /// N limbs each, whatever the tuning. A slope counts the words a limb of each of the two
+    /// operands, and is even: [`table_len`](Self::table_len) is at most `TABLE_SLOPE *
+    /// (len_a + len_b) / 2 + TABLE_EXTRA`. That is how a caller whose memory is sized when it is
+    /// compiled lends them:
     ///
     /// ```
     /// use bigbits_ntt::{Product, Tuning};
     ///
     /// // A product of two N-limb integers with everything it takes on the stack.
     /// const N: usize = 64;
-    /// let mut tables = [0u64; 2 * Product::TABLE_SLOPE * N + Product::TABLE_EXTRA];
-    /// let mut scratch = [0u64; 2 * Product::SCRATCH_SLOPE * N + Product::SCRATCH_EXTRA];
+    /// let mut tables = [0u64; Product::TABLE_SLOPE * N + Product::TABLE_EXTRA];
+    /// let mut scratch = [0u64; Product::SCRATCH_SLOPE * N + Product::SCRATCH_EXTRA];
     /// let mut out = [0u64; 2 * N];
     ///
     /// // One thread's preset: the pool is never touched, and no preset sends a product to a GPU,
@@ -528,19 +529,20 @@ impl Product<'static> {
     /// ```
     ///
     /// Where N is a const generic an array's length cannot be worked out from it, and the same
-    /// numbers size a block of `2 * TABLE_SLOPE` rows of N words with `TABLE_EXTRA` more.
+    /// numbers size a block of `TABLE_SLOPE` rows of N words with `TABLE_EXTRA` more.
     ///
     /// The numbers are this target's (the 30-bit tier's come from its cost table, proved against
-    /// it when the crate is built): a slope of 8 on AArch64 and x86-64, of 9 on WebAssembly. They
-    /// hold at every length the 30-bit tier takes, and on the 60-bit tier to 135 2^38
+    /// it when the crate is built): a slope of 16 on AArch64 and x86-64, of 18 on WebAssembly.
+    /// They hold at every length the 30-bit tier takes, and on the 60-bit tier to 135 2^38
     /// coefficients (about 3.7 10^13), past which its sizes are further apart.
-    pub const TABLE_SLOPE: usize = most(POINTS32.0, TABLE_POINTS64.0);
+    pub const TABLE_SLOPE: usize = 2 * most(POINTS32.0, TABLE_POINTS64.0);
     /// See [`TABLE_SLOPE`](Self::TABLE_SLOPE).
     pub const TABLE_EXTRA: usize = most(POINTS32.1, TABLE_POINTS64.1);
     /// With [`SCRATCH_EXTRA`](Self::SCRATCH_EXTRA), the line every product's scratch is under:
-    /// [`scratch_len`](Self::scratch_len) is at most `SCRATCH_SLOPE * (len_a + len_b) +
-    /// SCRATCH_EXTRA` words, whatever the tuning. As [`TABLE_SLOPE`](Self::TABLE_SLOPE).
-    pub const SCRATCH_SLOPE: usize = most(POINTS32.0, TABLE_POINTS64.0);
+    /// `SCRATCH_SLOPE * N + SCRATCH_EXTRA` words hold it for operands of at most N limbs each
+    /// ([`scratch_len`](Self::scratch_len) is at most `SCRATCH_SLOPE * (len_a + len_b) / 2 +
+    /// SCRATCH_EXTRA`), whatever the tuning. As [`TABLE_SLOPE`](Self::TABLE_SLOPE).
+    pub const SCRATCH_SLOPE: usize = 2 * most(POINTS32.0, TABLE_POINTS64.0);
     /// See [`SCRATCH_SLOPE`](Self::SCRATCH_SLOPE).
     pub const SCRATCH_EXTRA: usize = most(POINTS32.1, TABLE_POINTS64.1);
 }
@@ -574,7 +576,7 @@ impl<'t> Product<'t> {
     }
 
     /// The limbs of scratch a call takes: the same whether it runs on the CPU or on a GPU, and at
-    /// most `SCRATCH_SLOPE * (len_a + len_b) + SCRATCH_EXTRA`
+    /// most `SCRATCH_SLOPE * N + SCRATCH_EXTRA` for operands of at most N limbs each
     /// ([`SCRATCH_SLOPE`](Product::SCRATCH_SLOPE)).
     pub fn scratch_len(&self) -> usize {
         self.plan.map_or(0, |plan| plan.scratch_len(&self.tuning))
@@ -716,39 +718,41 @@ impl Convolution<'static> {
     }
 
     /// With [`TABLE_EXTRA32`](Self::TABLE_EXTRA32), the line a 30-bit plan's tables are under:
-    /// [`table_len32`](Self::table_len32) is at most `TABLE_SLOPE32 * L + TABLE_EXTRA32` words, for
-    /// L = a + b of a linear shape and n of a cyclic one, at every length the tier takes. For a
-    /// caller whose memory is sized when it is compiled ([`Product::TABLE_SLOPE`] shows how). This
-    /// target's, from its cost table and proved against it when the crate is built: a slope of 8
-    /// on AArch64 and x86-64, of 9 on WebAssembly.
-    pub const TABLE_SLOPE32: usize = POINTS32.0;
+    /// [`table_len32`](Self::table_len32) is at most `TABLE_SLOPE32 * L / 2 + TABLE_EXTRA32` words,
+    /// for L = a + b of a linear shape and n of a cyclic one, at every length the tier takes. So
+    /// `TABLE_SLOPE32 * N + TABLE_EXTRA32` words hold them for operands of at most N limbs each
+    /// (or 2 N points of a cyclic shape): a slope counts the words a limb of each of the two
+    /// operands, and is even. For a caller whose memory is sized when it is compiled
+    /// ([`Product::TABLE_SLOPE`] shows how). This target's, from its cost table and proved against
+    /// it when the crate is built: a slope of 16 on AArch64 and x86-64, of 18 on WebAssembly.
+    pub const TABLE_SLOPE32: usize = 2 * POINTS32.0;
     /// See [`TABLE_SLOPE32`](Self::TABLE_SLOPE32).
     pub const TABLE_EXTRA32: usize = POINTS32.1;
     /// With [`SCRATCH_EXTRA32`](Self::SCRATCH_EXTRA32), the line a 30-bit plan's scratch is under:
-    /// [`scratch_len`](Self::scratch_len) is at most `SCRATCH_SLOPE32 * L + SCRATCH_EXTRA32` words,
-    /// as [`TABLE_SLOPE32`](Self::TABLE_SLOPE32).
-    pub const SCRATCH_SLOPE32: usize = POINTS32.0;
+    /// [`scratch_len`](Self::scratch_len) is at most `SCRATCH_SLOPE32 * L / 2 + SCRATCH_EXTRA32`
+    /// words, as [`TABLE_SLOPE32`](Self::TABLE_SLOPE32).
+    pub const SCRATCH_SLOPE32: usize = 2 * POINTS32.0;
     /// See [`SCRATCH_SLOPE32`](Self::SCRATCH_SLOPE32).
     pub const SCRATCH_EXTRA32: usize = POINTS32.1;
     /// With [`TABLE_EXTRA64`](Self::TABLE_EXTRA64), the line a 60-bit plan's tables are under:
-    /// [`table_len64`](Self::table_len64) is at most `TABLE_SLOPE64 * L + TABLE_EXTRA64` words, L
-    /// as for [`TABLE_SLOPE32`](Self::TABLE_SLOPE32), to 135 2^38 coefficients (about 3.7 10^13;
-    /// the tier's sizes are further apart past that). The same on every target: 7 and 6.
-    pub const TABLE_SLOPE64: usize = TABLE_POINTS64.0;
+    /// [`table_len64`](Self::table_len64) is at most `TABLE_SLOPE64 * L / 2 + TABLE_EXTRA64` words,
+    /// L as for [`TABLE_SLOPE32`](Self::TABLE_SLOPE32), to 135 2^38 coefficients (about 3.7 10^13;
+    /// the tier's sizes are further apart past that). The same on every target: 14 and 6.
+    pub const TABLE_SLOPE64: usize = 2 * TABLE_POINTS64.0;
     /// See [`TABLE_SLOPE64`](Self::TABLE_SLOPE64).
     pub const TABLE_EXTRA64: usize = TABLE_POINTS64.1;
     /// With [`SCRATCH_EXTRA64`](Self::SCRATCH_EXTRA64), the line a 60-bit plan's scratch is under
-    /// whatever the tuning: [`scratch_len`](Self::scratch_len) is at most `SCRATCH_SLOPE64 * L +
-    /// SCRATCH_EXTRA64` words, as [`TABLE_SLOPE64`](Self::TABLE_SLOPE64). 7 and 6.
-    pub const SCRATCH_SLOPE64: usize = TABLE_POINTS64.0;
+    /// whatever the tuning: [`scratch_len`](Self::scratch_len) is at most `SCRATCH_SLOPE64 * L /
+    /// 2 + SCRATCH_EXTRA64` words, as [`TABLE_SLOPE64`](Self::TABLE_SLOPE64). 14 and 6.
+    pub const SCRATCH_SLOPE64: usize = 2 * TABLE_POINTS64.0;
     /// See [`SCRATCH_SLOPE64`](Self::SCRATCH_SLOPE64).
     pub const SCRATCH_EXTRA64: usize = TABLE_POINTS64.1;
     /// With [`SCRATCH_TURN_EXTRA64`](Self::SCRATCH_TURN_EXTRA64), the lower line a 60-bit plan's
     /// scratch is under where its primes run in turn, sharing one buffer: under a tuning that
     /// never takes the pool ([`pool_from64`](Tuning::pool_from64) `None`, as in
     /// [`Tuning::preset(1)`](Tuning::preset)) or that has [`turn64`](Tuning::turn64) at
-    /// `Some(0)`. 5 and 4.
-    pub const SCRATCH_TURN_SLOPE64: usize = TURN_POINTS64.0;
+    /// `Some(0)`. 10 and 4.
+    pub const SCRATCH_TURN_SLOPE64: usize = 2 * TURN_POINTS64.0;
     /// See [`SCRATCH_TURN_SLOPE64`](Self::SCRATCH_TURN_SLOPE64).
     pub const SCRATCH_TURN_EXTRA64: usize = TURN_POINTS64.1;
 

@@ -110,7 +110,7 @@ A change to a kernel is judged in a debug build first (its preconditions and laz
   (`test_plans_are_within_their_linear_bounds`): at each size, either side of it and at none,
   under every kind of bound, on and off the pool. The build proves the lines against the size
   choice (`design/cpu.md` 2.2); this holds the lengths the plans report to them, and asserts each
-  target's extra is the least its slope takes.
+  target's extra is the least its slope takes and each public slope twice its line's.
 - **The GPU's tests** print "NOT checked" with no adapter, never pass in silence. What they cover
   is `design/gpu.md` 8. A product on a plan with lent tables must reach the device
   (`gpu::PRODUCTS` counts) and, declined, run on its lent tables.

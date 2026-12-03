@@ -11,7 +11,8 @@ pub(crate) type Costs = [[u32; NTT_MAX_TWOS32 + 1]; NTT_ODD_PARTS.len()];
 /// The line a plan's points are under: any five or six of the pool's primes a plan takes for n
 /// coefficients, each at its cheapest size by the target's costs, have at most `.0 * n + .1` points
 /// between them. A caller with memory of fixed size holds a plan's tables, scratch and spectra by
-/// it (`Product::TABLE_SLOPE` and the rest). `size.rs` proves it when the crate is built and its
+/// it (`Product::TABLE_SLOPE` and the rest, whose slopes are twice this one: they count a limb of
+/// each of two operands, where n is both's). `size.rs` proves it when the crate is built and its
 /// tests hold `.1` to the least there is; after a change to the costs or the pool, the build says
 /// if it no longer holds and `test_plans_are_within_their_linear_bounds` what the least is.
 pub(crate) type Points = (usize, usize);

@@ -114,32 +114,35 @@ impl SpectrumPlan<'static> {
     }
 
     /// With [`TABLE_EXTRA32`](Self::TABLE_EXTRA32), the line a 30-bit plan's tables are under:
-    /// [`table_len32`](Self::table_len32) is at most `TABLE_SLOPE32 * min_len + TABLE_EXTRA32`
-    /// words, whatever the bound, at every length the tier takes. For a caller whose memory is
-    /// sized when it is compiled ([`Product::TABLE_SLOPE`](crate::Product::TABLE_SLOPE) shows
-    /// how). This target's, from its cost table and proved against it when the crate is built: a
-    /// slope of 8 on AArch64 and x86-64, of 9 on WebAssembly.
-    pub const TABLE_SLOPE32: usize = POINTS32.0;
+    /// [`table_len32`](Self::table_len32) is at most `TABLE_SLOPE32 * min_len / 2 +
+    /// TABLE_EXTRA32` words, whatever the bound, at every length the tier takes. So
+    /// `TABLE_SLOPE32 * N + TABLE_EXTRA32` words hold them for a plan of 2 N coefficients, the
+    /// product of two operands of N limbs: a slope counts the words a limb of each of the two,
+    /// and is even. For a caller whose memory is sized when it is compiled
+    /// ([`Product::TABLE_SLOPE`](crate::Product::TABLE_SLOPE) shows how). This target's, from its
+    /// cost table and proved against it when the crate is built: a slope of 16 on AArch64 and
+    /// x86-64, of 18 on WebAssembly.
+    pub const TABLE_SLOPE32: usize = 2 * POINTS32.0;
     /// See [`TABLE_SLOPE32`](Self::TABLE_SLOPE32).
     pub const TABLE_EXTRA32: usize = POINTS32.1;
     /// With [`SPECTRUM_EXTRA32`](Self::SPECTRUM_EXTRA32), the line a 30-bit plan's spectrum is
-    /// under: [`spectrum_len`](Self::spectrum_len) is at most `SPECTRUM_SLOPE32 * min_len +
-    /// SPECTRUM_EXTRA32` words (half the tables': a point is half a word). 4 on AArch64 and
-    /// x86-64, 5 on WebAssembly.
-    pub const SPECTRUM_SLOPE32: usize = POINTS32.0.div_ceil(2);
+    /// under: [`spectrum_len`](Self::spectrum_len) is at most `SPECTRUM_SLOPE32 * min_len / 2 +
+    /// SPECTRUM_EXTRA32` words (half the tables': a point is half a word). 8 on AArch64 and
+    /// x86-64, 10 on WebAssembly.
+    pub const SPECTRUM_SLOPE32: usize = 2 * POINTS32.0.div_ceil(2);
     /// See [`SPECTRUM_SLOPE32`](Self::SPECTRUM_SLOPE32).
     pub const SPECTRUM_EXTRA32: usize = POINTS32.1.div_ceil(2);
     /// With [`TABLE_EXTRA64`](Self::TABLE_EXTRA64), the line a 60-bit plan's tables are under:
-    /// [`table_len64`](Self::table_len64) is at most `TABLE_SLOPE64 * min_len + TABLE_EXTRA64`
-    /// words, to 135 2^38 coefficients (about 3.7 10^13; the tier's sizes are further apart past
-    /// that). The same on every target: 7 and 6.
-    pub const TABLE_SLOPE64: usize = TABLE_POINTS64.0;
+    /// [`table_len64`](Self::table_len64) is at most `TABLE_SLOPE64 * min_len / 2 +
+    /// TABLE_EXTRA64` words, to 135 2^38 coefficients (about 3.7 10^13; the tier's sizes are
+    /// further apart past that). The same on every target: 14 and 6.
+    pub const TABLE_SLOPE64: usize = 2 * TABLE_POINTS64.0;
     /// See [`TABLE_SLOPE64`](Self::TABLE_SLOPE64).
     pub const TABLE_EXTRA64: usize = TABLE_POINTS64.1;
     /// With [`SPECTRUM_EXTRA64`](Self::SPECTRUM_EXTRA64), the line a 60-bit plan's spectrum is
-    /// under: [`spectrum_len`](Self::spectrum_len) is at most `SPECTRUM_SLOPE64 * min_len +
-    /// SPECTRUM_EXTRA64` words, as [`TABLE_SLOPE64`](Self::TABLE_SLOPE64). 4 and 3.
-    pub const SPECTRUM_SLOPE64: usize = SPECTRUM_POINTS64.0;
+    /// under: [`spectrum_len`](Self::spectrum_len) is at most `SPECTRUM_SLOPE64 * min_len / 2 +
+    /// SPECTRUM_EXTRA64` words, as [`TABLE_SLOPE64`](Self::TABLE_SLOPE64). 8 and 3.
+    pub const SPECTRUM_SLOPE64: usize = 2 * SPECTRUM_POINTS64.0;
     /// See [`SPECTRUM_SLOPE64`](Self::SPECTRUM_SLOPE64).
     pub const SPECTRUM_EXTRA64: usize = SPECTRUM_POINTS64.1;
 }

@@ -9,7 +9,8 @@ every buffer.
 **The API and feature set are final for now** (the user's word, 2026-11-30): nothing a caller sees
 changes, but what the user changes (2026-12-01: `Tuning`'s public fields narrowed to the 15 that
 differ by machine; 2026-12-02: lent tables on every level and tier, every buffer's linear bound
-as constants, `Option` thresholds). Internals still change: kernels, backends, structure, the
+as constants, `Option` thresholds; 2026-12-03: the public slopes doubled, a limb of each of two
+operands). Internals still change: kernels, backends, structure, the
 GPU's move to CubeCL.
 
 ## Where the detail is
@@ -123,7 +124,10 @@ both carries none (`Product`); a name one tier alone has keeps its own (`NttSize
   across the pool over it (primes, the 60-bit blocks, a block's table in two).
 - **Every buffer a public call takes is under a line in the plan's lengths, at every length**,
   published as `*_SLOPE`/`*_EXTRA` associated constants (flat names, the user's choice), so
-  `K N + E` words hold it. The 30-bit tier's are the target's (`POINTS32` beside its `NTT_COSTS`:
+  `K N + E` words hold it. **A public slope counts a limb of each of two operands** (the user's
+  choice, 2026-12-03): `SLOPE * N + EXTRA` words for operands of N limbs, so every public slope is
+  twice its line's in L = a + b (n of a cyclic shape, a spectrum plan's length), and even. The
+  lines: the 30-bit tier's are the target's (`POINTS32` beside its `NTT_COSTS`:
   8 L + 120 on AArch64, 8 L + 248 on x86-64, 9 L + 39 on wasm32), the 60-bit tier's every
   target's (7 L + 6, 5 L + 4 in turn, 4 L + 3 a spectrum, to 135 2^38 coefficients). **They are
   proved when the crate is built** (`size.rs`'s `const` blocks, on the `const fn`s the size choice

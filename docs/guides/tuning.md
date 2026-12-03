@@ -111,7 +111,7 @@ selection written a second time and checks it against `ntt_sizes32` each run.
 
 **`POINTS32` goes with the table.** It is the line a plan's points are under (slope, extra),
 beside each target's `NTT_COSTS`, and the public bounds a caller sizes memory by are made from
-it (`design/cpu.md` 2.2). The build proves it against the table and the pool, so a new table or
+it, with twice its slope (`design/cpu.md` 2.2). The build proves it against the table and the pool, so a new table or
 pool that breaks it fails to compile on that target (`cargo check --target
 aarch64-unknown-linux-gnu` proves the M1's from the i7). Then set it to the least that passes:
 keep the slope where one lower would take an extra of millions of words, and take the extra

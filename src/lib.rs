@@ -13,8 +13,8 @@
 //! are the process's, or built in memory the caller lends ([`Product::new_in`], and `cpu32_in` and
 //! `cpu64_in` of the other two): a call on such a plan that stays on the CPU and off the pool
 //! takes nothing from the heap. Every buffer is under a line in the plan's lengths, which each
-//! plan's `SLOPE` and `EXTRA` constants give ([`Product::TABLE_SLOPE`]), for a caller whose memory
-//! is sized when it is compiled. Built with the
+//! plan's `SLOPE` and `EXTRA` constants give ([`Product::TABLE_SLOPE`]: `SLOPE * N + EXTRA` words
+//! for operands of N limbs), for a caller whose memory is sized when it is compiled. Built with the
 //! `wgpu` feature the GPU runs what a plan sends it, and a GPU's spectra live in a
 //! [`DeviceStorage`] the caller holds; with `files`, a product or a convolution runs from files past
 //! memory.

@@ -204,18 +204,20 @@ to the pool or to a GPU still runs there, as any other plan, and those allocate.
 built on the pool too, where the tuning's floor takes the build there (below).
 
 **Every buffer is under a line in the plan's lengths**, at every length, so memory of the form
-`K N + E` holds it. With L = a + b for a product or a linear convolution, n for a cyclic one and
-the plan's length for spectra, a buffer is at most `SLOPE * L + EXTRA` words, and each line is a
-pair of constants of the plan's type:
+`K N + E` holds it. A slope counts the words a limb of each of two operands: for operands of at
+most N limbs each, a buffer is at most `SLOPE * N + EXTRA` words, and each line is a pair of
+constants of the plan's type. (Whatever the lengths, it is at most `SLOPE * L / 2 + EXTRA`, every
+slope being even, with L = a + b for a product or a linear convolution, n for a cyclic one and
+the plan's length for spectra: 2 N for a product of N-limb operands.)
 
 | Buffer | Constants | AArch64 | x86-64 | WebAssembly |
 |---|---|---|---|---|
-| a `Product`'s tables, its scratch | `Product::TABLE_SLOPE`, `TABLE_EXTRA`; `SCRATCH_SLOPE`, `SCRATCH_EXTRA` | 8 L + 120 | 8 L + 248 | 9 L + 39 |
-| 30-bit tables, a 30-bit convolution's scratch | `TABLE_SLOPE32`, `TABLE_EXTRA32`; `Convolution::SCRATCH_SLOPE32`, `SCRATCH_EXTRA32` | 8 L + 120 | 8 L + 248 | 9 L + 39 |
-| a 30-bit spectrum | `SpectrumPlan::SPECTRUM_SLOPE32`, `SPECTRUM_EXTRA32` | 4 L + 60 | 4 L + 124 | 5 L + 20 |
-| 60-bit tables, a 60-bit convolution's scratch | `TABLE_SLOPE64`, `TABLE_EXTRA64`; `Convolution::SCRATCH_SLOPE64`, `SCRATCH_EXTRA64` | 7 L + 6 | 7 L + 6 | 7 L + 6 |
-| the same scratch with the primes in turn | `Convolution::SCRATCH_TURN_SLOPE64`, `SCRATCH_TURN_EXTRA64` | 5 L + 4 | 5 L + 4 | 5 L + 4 |
-| a 60-bit spectrum | `SpectrumPlan::SPECTRUM_SLOPE64`, `SPECTRUM_EXTRA64` | 4 L + 3 | 4 L + 3 | 4 L + 3 |
+| a `Product`'s tables, its scratch | `Product::TABLE_SLOPE`, `TABLE_EXTRA`; `SCRATCH_SLOPE`, `SCRATCH_EXTRA` | 16 N + 120 | 16 N + 248 | 18 N + 39 |
+| 30-bit tables, a 30-bit convolution's scratch | `TABLE_SLOPE32`, `TABLE_EXTRA32`; `Convolution::SCRATCH_SLOPE32`, `SCRATCH_EXTRA32` | 16 N + 120 | 16 N + 248 | 18 N + 39 |
+| a 30-bit spectrum | `SpectrumPlan::SPECTRUM_SLOPE32`, `SPECTRUM_EXTRA32` | 8 N + 60 | 8 N + 124 | 10 N + 20 |
+| 60-bit tables, a 60-bit convolution's scratch | `TABLE_SLOPE64`, `TABLE_EXTRA64`; `Convolution::SCRATCH_SLOPE64`, `SCRATCH_EXTRA64` | 14 N + 6 | 14 N + 6 | 14 N + 6 |
+| the same scratch with the primes in turn | `Convolution::SCRATCH_TURN_SLOPE64`, `SCRATCH_TURN_EXTRA64` | 10 N + 4 | 10 N + 4 | 10 N + 4 |
+| a 60-bit spectrum | `SpectrumPlan::SPECTRUM_SLOPE64`, `SPECTRUM_EXTRA64` | 8 N + 3 | 8 N + 3 | 8 N + 3 |
 
 - **The 30-bit tier's numbers are the target's**, because each prime runs at the cheapest of its
   sizes by the target's cost table, which is often not the least. They are proved against that
@@ -226,13 +228,13 @@ pair of constants of the plan's type:
 - **The primes run in turn**, sharing one buffer, where a call does not reach the pool
   (`pool_from64` is `None` in `Tuning::preset(1)`) or the tuning has `turn64` at `Some(0)`.
 - **The lines are the worst case.** A plan says what it really takes (`table_len`, `scratch_len`,
-  `spectrum_len`), which is less at most lengths: about 6 words a limb of a + b on the 30-bit
-  tier. Tables, scratch and spectrum storage may be longer than asked; a product's limbs and a
+  `spectrum_len`), which is less at most lengths: about 12 N words on the 30-bit tier, against
+  the line's 16 N. Tables, scratch and spectrum storage may be longer than asked; a product's limbs and a
   convolution's coefficients are exactly `out_len` and `len`, so slice those.
 
 Where N is a const generic, an array's length cannot be worked out from it, but a count of rows
-that does not depend on N can be. So the constants size a buffer as `2 * SLOPE` rows of N words
-(a + b is 2 N) and `EXTRA` more:
+that does not depend on N can be. So the constants size a buffer as `SLOPE` rows of N words and
+`EXTRA` more:
 
 ```rust
 use bigbits_ntt::{NttError, Product, Tuning};
@@ -257,8 +259,8 @@ impl<const N: usize, const K: usize, const E: usize> Words<N, K, E> {
 
 /// a b for two N-limb integers, with every buffer on the stack.
 fn mul<const N: usize>(a: &[u64; N], b: &[u64; N]) -> Result<[[u64; N]; 2], NttError> {
-    let mut tables = Words::<N, { 2 * Product::TABLE_SLOPE }, { Product::TABLE_EXTRA }>::new();
-    let mut scratch = Words::<N, { 2 * Product::SCRATCH_SLOPE }, { Product::SCRATCH_EXTRA }>::new();
+    let mut tables = Words::<N, { Product::TABLE_SLOPE }, { Product::TABLE_EXTRA }>::new();
+    let mut scratch = Words::<N, { Product::SCRATCH_SLOPE }, { Product::SCRATCH_EXTRA }>::new();
     let mut out = [[0u64; N]; 2];
     let product = Product::new_in(N, N, tables.words(), &Tuning::preset(1))?;
     product.mul(a, b, out.as_flattened_mut(), scratch.words());

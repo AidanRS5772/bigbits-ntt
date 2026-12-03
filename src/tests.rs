@@ -2885,22 +2885,29 @@ fn test_lent_tables_are_built_across_the_pool() {
 
 // Every plan's tables, scratch and spectra are within the lines its constants give: at each size, either
 // side of it, and at none, under every kind of bound and on and off the pool. The pool's extra is the
-// least its slope takes, and the 60-bit tier's lines end where they say.
+// least its slope takes, and the 60-bit tier's lines end where they say. A public slope counts a limb
+// of each of two operands (`SLOPE * L / 2 + EXTRA` words, the slope even), where the lines the build
+// proves count a point of L.
 #[test]
 fn test_plans_are_within_their_linear_bounds() {
     assert_eq!(least_extra32(POINTS32.0), POINTS32.1, "this target's `POINTS32.1` is not the least its slope takes");
     assert!(least_extra32(POINTS32.0 - 1) > 1 << 16, "this target's plans are under a lower slope than `POINTS32.0`");
-    let within = |words: usize, (slope, extra): (usize, usize), l: usize| words as u64 <= slope as u64 * l as u64 + extra as u64;
+    let a_point = |words: usize, (slope, extra): (usize, usize), l: usize| words as u64 <= slope as u64 * l as u64 + extra as u64;
+    let within = |words: usize, (slope, extra): (usize, usize), l: usize| words as u64 <= slope as u64 / 2 * l as u64 + extra as u64;
     let bounds = [Bound::Terms(1), Bound::Terms(1 << 17), Bound::Terms(1 << 40), Bound::Bits(145), Bound::Signed(150), Bound::Signed(170), Bound::Signed(177)];
     let lengths: Vec<usize> = [0, 1].into_iter().chain(all_sizes().into_iter().chain(all_sizes64()).flat_map(|s| [s - 1, s, s + 1])).collect();
     let (table32, scratch32) = ((Convolution::TABLE_SLOPE32, Convolution::TABLE_EXTRA32), (Convolution::SCRATCH_SLOPE32, Convolution::SCRATCH_EXTRA32));
     let (table64, scratch64) = ((Convolution::TABLE_SLOPE64, Convolution::TABLE_EXTRA64), (Convolution::SCRATCH_SLOPE64, Convolution::SCRATCH_EXTRA64));
     let turn64 = (Convolution::SCRATCH_TURN_SLOPE64, Convolution::SCRATCH_TURN_EXTRA64);
     let (spectrum32, spectrum64) = ((SpectrumPlan::SPECTRUM_SLOPE32, SpectrumPlan::SPECTRUM_EXTRA32), (SpectrumPlan::SPECTRUM_SLOPE64, SpectrumPlan::SPECTRUM_EXTRA64));
-    assert_eq!((table32, (SpectrumPlan::TABLE_SLOPE32, SpectrumPlan::TABLE_EXTRA32)), (POINTS32, POINTS32));
-    assert_eq!((table64, (SpectrumPlan::TABLE_SLOPE64, SpectrumPlan::TABLE_EXTRA64), turn64, spectrum64), ((7, 6), (7, 6), (5, 4), (4, 3)));
+    let doubled = (2 * POINTS32.0, POINTS32.1);
+    assert_eq!((table32, scratch32, (SpectrumPlan::TABLE_SLOPE32, SpectrumPlan::TABLE_EXTRA32)), (doubled, doubled, doubled));
+    assert_eq!(spectrum32, (2 * POINTS32.0.div_ceil(2), POINTS32.1.div_ceil(2)));
+    assert_eq!((table64, scratch64, (SpectrumPlan::TABLE_SLOPE64, SpectrumPlan::TABLE_EXTRA64), turn64, spectrum64), ((14, 6), (14, 6), (14, 6), (10, 4), (8, 3)));
     let (product_tables, product_scratch) = ((Product::TABLE_SLOPE, Product::TABLE_EXTRA), (Product::SCRATCH_SLOPE, Product::SCRATCH_EXTRA));
     assert!(product_tables.0 >= table32.0.max(table64.0) && product_tables.1 >= table32.1.max(table64.1) && product_scratch == product_tables);
+    let slopes = [table32.0, scratch32.0, table64.0, scratch64.0, turn64.0, spectrum32.0, spectrum64.0, product_tables.0];
+    assert!(slopes.iter().all(|slope| slope % 2 == 0), "a slope is a whole number of words a limb of L: {slopes:?}");
     // What is reached: plans of five and of six primes, a 60-bit scratch side by side that is past the
     // line of one in turn, and a plan of the pool's on its line.
     let (mut fives, mut sixes, mut apart, mut on_the_line) = (0, 0, 0, 0);
@@ -2908,7 +2915,7 @@ fn test_plans_are_within_their_linear_bounds() {
     for &n in &lengths {
         for bound in bounds {
             if let Some(sizes) = sizes32_holding(n, bound) {
-                assert!(within(sizes.points(), POINTS32, n), "{n} coefficients under {bound:?} on {sizes:?}");
+                assert!(a_point(sizes.points(), POINTS32, n), "{n} coefficients under {bound:?} on {sizes:?}");
                 (fives, sixes) = (fives + (sizes.cnt == 5) as usize, sixes + (sizes.cnt == 6) as usize);
                 on_the_line += (sizes.points() == POINTS32.0 * n + POINTS32.1) as usize;
                 let plan = SpectrumPlan::cpu32(n, bound, &ON_POOL).unwrap();

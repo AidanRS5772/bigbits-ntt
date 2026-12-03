@@ -2,7 +2,8 @@
 
 The gaps with no plan of their own. The larger pieces have theirs: `bigbits.md`, `cubecl.md`
 and `cuda.md`. The root README's "Not done" is the caller's short form of this list. The API and
-the feature set are final for now (2026-11-30, widened by the user on 2026-12-01 and 2026-12-02),
+the feature set are final for now (2026-11-30, changed by the user on 2026-12-01, 2026-12-02 and
+2026-12-03),
 so anything here that a caller would see waits on that.
 
 ## Targets

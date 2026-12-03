@@ -105,6 +105,15 @@ was built or worked out, measured, and dropped. How each part works now is in `c
     for: counted over every thread, 2,000 lent products from a thread outside the pool took 63
     blocks of 1,520 bytes (rayon's queue of work handed in, a block every 63 entries, two entries
     a product), and from one of the pool's own threads none.
+- **2026-12-03: a public slope counts a limb of each of two operands** (the user's change). The
+  constants of 2026-12-02 were the lines' own slopes, a word a limb of L = a + b, and a static
+  caller of N limbs by N wrote `2 * SLOPE` rows of N words at every use. Every public slope is
+  now twice its line's (16 for the 30-bit tier's tables on AArch64 and x86-64 and 18 on
+  WebAssembly; 14, 10 and 8 on the 60-bit tier), so `SLOPE * N + EXTRA` words hold a buffer for
+  operands of at most N limbs and a slope is the count of rows. The extras, the lines the build
+  proves (`POINTS32` and the 60-bit tier's, still in L) and every length a plan reports are as
+  they were. The two spectrum slopes that were a half rounded up (3.5 on the 60-bit tier, 4.5 on
+  WebAssembly's 30-bit tier) were doubled as they stood, to 8 and 10, where 7 and 9 would hold.
 - **2026-11-30: x86-64 has its own presets and cost table**, measured on an Intel Core i7-8750H
   (AVX2; six cores, twelve threads; Linux) and kept at `.prof-opt/2026-11-30-x86-presets/` there.
   Asking ahead got an x86 form (`prefetcht0`), which pays (`cpu.md` 2.4), and the 60-bit tier kept

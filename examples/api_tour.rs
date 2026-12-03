@@ -233,10 +233,11 @@ fn lent_tables(a: &[u64], b: &[u64]) -> Result<(), NttError> {
 
     // Every buffer a plan takes is under a line in L, at every length: L is a + b for a product and a
     // linear convolution (n for a cyclic one, the plan's length for spectra), and each line is a pair
-    // of constants, `SLOPE * L + EXTRA` words. They are this target's: the 30-bit tier's slope is 8 on
-    // AArch64 and x86-64, 9 on WebAssembly.
+    // of constants, `SLOPE * L / 2 + EXTRA` words. A slope counts a limb of each of two operands (and
+    // is even), so operands of N limbs take `SLOPE * N + EXTRA`. They are this target's: the 30-bit
+    // tier's slope is 16 on AArch64 and x86-64, 18 on WebAssembly.
     let l = a.len() + b.len();
-    let under = |words: usize, slope: usize, extra: usize| words <= slope * l + extra;
+    let under = |words: usize, slope: usize, extra: usize| words <= slope * l / 2 + extra;
     let wide = t.with_wide(Some(0));
     for t in [t, wide, Tuning::default()] {
         let product = Product::new(a.len(), b.len(), &t)?;
@@ -261,8 +262,8 @@ fn lent_tables(a: &[u64], b: &[u64]) -> Result<(), NttError> {
 
 // K rows of N words and E more, one after another: memory of the form K N + E. Where N is a const
 // generic an array's length cannot be worked out from it, but a count of rows that does not depend on
-// N can be: so a plan's constants size its buffers as `2 * SLOPE` rows (a + b is 2 N) and `EXTRA`
-// words.
+// N can be: so a plan's constants size its buffers as `SLOPE` rows (a slope counts a limb of each
+// operand) and `EXTRA` words.
 #[repr(C)]
 struct Words<const N: usize, const K: usize, const E: usize> {
     rows: [[u64; N]; K],
@@ -288,8 +289,8 @@ impl<const N: usize, const K: usize, const E: usize> Words<N, K, E> {
 fn on_the_stack<const N: usize>() -> Result<(), NttError> {
     let a: [u64; N] = std::array::from_fn(|i| (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
     let b: [u64; N] = std::array::from_fn(|i| !(i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
-    let mut tables = Words::<N, { 2 * Product::TABLE_SLOPE }, { Product::TABLE_EXTRA }>::new();
-    let mut scratch = Words::<N, { 2 * Product::SCRATCH_SLOPE }, { Product::SCRATCH_EXTRA }>::new();
+    let mut tables = Words::<N, { Product::TABLE_SLOPE }, { Product::TABLE_EXTRA }>::new();
+    let mut scratch = Words::<N, { Product::SCRATCH_SLOPE }, { Product::SCRATCH_EXTRA }>::new();
     let mut out = [[0u64; N]; 2];
     let product = Product::new_in(N, N, tables.words(), &Tuning::preset(1))?;
     // Scratch may be longer than `scratch_len`; `out` is exactly `out_len`, which is 2 N.

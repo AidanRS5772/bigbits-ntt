@@ -569,7 +569,8 @@ const fn least_size64(n: usize) -> Option<usize> {
 /// has its words within `slope * n + extra`. Its tables and its scratch with the primes side by side
 /// are 6 s words, its scratch with them in turn 4 s, a spectrum 3 s. A size is within a ninth of the
 /// one under it, so a seventh more than the points does; the extra is a plan for no coefficients,
-/// which is a plan for one point.
+/// which is a plan for one point. The public slopes are twice these (`Convolution::TABLE_SLOPE64` and
+/// the rest): they count a limb of each of two operands, where n is both's.
 pub(crate) const TABLE_POINTS64: (usize, usize) = (7, 6);
 pub(crate) const TURN_POINTS64: (usize, usize) = (5, 4);
 pub(crate) const SPECTRUM_POINTS64: (usize, usize) = (4, 3);
