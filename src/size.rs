@@ -22,7 +22,7 @@ pub(crate) const NTT_MAX_TWOS32: usize = 24;
 
 use super::preset::NTT_COSTS;
 pub(crate) use super::preset::POINTS32;
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 pub(crate) use super::preset::{POOL_COST_BOUND, POOL_SIX_PRIME_LENGTHS};
 
 const fn cost_at(part: usize, twos: usize) -> u64 {
@@ -194,14 +194,14 @@ pub struct NttTooLarge {
     pub terms: usize,
 }
 
-impl std::fmt::Display for NttTooLarge {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for NttTooLarge {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let NttTooLarge { coefficients, terms } = self;
         write!(f, "a product of {coefficients} coefficients of {terms} terms is too large for these primes")
     }
 }
 
-impl std::error::Error for NttTooLarge {}
+impl core::error::Error for NttTooLarge {}
 
 /// What every coefficient of a result is known to lie under, which decides how many primes a
 /// transform needs: their product must tell every value it allows apart.
@@ -297,13 +297,15 @@ pub enum NttError {
     /// the machine has no adapter.
     NoDevice,
     /// The GPU failed the work or could not hold it.
-    Device(String),
+    #[cfg(feature = "std")]
+    Device(std::string::String),
     /// A file could not be read, made or written, or its length is not what the plan takes.
+    #[cfg(feature = "std")]
     Io(std::io::Error),
 }
 
-impl std::fmt::Display for NttError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for NttError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             NttError::TooLarge { coefficients, bound } => write!(
                 f,
@@ -316,21 +318,25 @@ impl std::fmt::Display for NttError {
                 "{n} points is not a size enough of the tier's primes share (`Convolution::cyclic_len32` or `cyclic_len64` gives the least that is)"
             ),
             NttError::NoDevice => write!(f, "no GPU: the crate is built without the `wgpu` feature, or the machine has no adapter"),
+            #[cfg(feature = "std")]
             NttError::Device(reason) => write!(f, "the GPU failed the work: {reason}"),
+            #[cfg(feature = "std")]
             NttError::Io(err) => write!(f, "a file: {err}"),
         }
     }
 }
 
-impl std::error::Error for NttError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for NttError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
+            #[cfg(feature = "std")]
             NttError::Io(err) => Some(err),
             _ => None,
         }
     }
 }
 
+#[cfg(feature = "std")]
 impl From<std::io::Error> for NttError {
     fn from(err: std::io::Error) -> Self {
         NttError::Io(err)
@@ -396,8 +402,8 @@ fn product_of(primes: &[usize]) -> [u64; 3] {
 }
 
 fn pool_largest_first() -> [usize; NTT_POOL_CNT] {
-    let mut order: [usize; NTT_POOL_CNT] = std::array::from_fn(|idx| idx);
-    order.sort_unstable_by_key(|&idx| std::cmp::Reverse(NTT_POOL[idx]));
+    let mut order: [usize; NTT_POOL_CNT] = core::array::from_fn(|idx| idx);
+    order.sort_unstable_by_key(|&idx| core::cmp::Reverse(NTT_POOL[idx]));
     order
 }
 

@@ -6,7 +6,7 @@ compile_error!("the `files` feature reads files as little-endian words, which th
 #[cfg(target_arch = "wasm32")]
 compile_error!("the `files` feature maps files, which WebAssembly cannot");
 
-use super::convolution::{Convolution, Product, Shape};
+use super::convolution::{Convolution, Product};
 use super::size::NttError;
 use super::Tuning;
 use memmap2::{Mmap, MmapMut};
@@ -174,8 +174,8 @@ fn mismatch(what: String) -> NttError {
 }
 
 impl Product<'static> {
-    /// The product of the integers in files `a` and `b` into file `out`, as [`mul`](Self::mul)
-    /// leaves it: `a`'s and `b`'s words long in all. `scratch` is a file this makes (it must not be
+    /// The product of the integers in files `a` and `b` into file `out`, whole: `a`'s and `b`'s
+    /// words long in all, its top limb the last. `scratch` is a file this makes (it must not be
     /// there) and removes. Built with the `files` feature.
     ///
     /// ```no_run
@@ -191,7 +191,8 @@ impl Product<'static> {
         let (a, b) = (Input::open(a)?, Input::open(b)?);
         let product = Product::new(a.words().len(), b.words().len(), &tuning.with_leaf_roots64(Some(0)))?;
         let mut work = Output::scratch(scratch, product.scratch_len())?;
-        let mut limbs = Output::create(out, product.out_len())?;
+        // A limb past `out_len`, so the top limb is written with the rest.
+        let mut limbs = Output::create(out, a.words().len() + b.words().len())?;
         product.mul(a.words(), b.words(), limbs.words(), work.words());
         Ok(limbs.done()?)
     }
@@ -203,7 +204,7 @@ impl Product<'static> {
         let len = a.words().len();
         let product = Product::new(len, len, &tuning.with_leaf_roots64(Some(0)))?;
         let mut work = Output::scratch(scratch, product.scratch_len())?;
-        let mut limbs = Output::create(out, product.out_len())?;
+        let mut limbs = Output::create(out, 2 * len)?;
         product.sqr(a.words(), limbs.words(), work.words());
         Ok(limbs.done()?)
     }
@@ -212,18 +213,15 @@ impl Product<'static> {
 impl Convolution<'_> {
     /// The convolution of the sequences in files `x` and `y` into file `out`: its
     /// [`len`](Self::len) words of `lo`, then of `mid`, then of `hi`. The files' lengths must be
-    /// the shape's. `scratch` is a file this makes (it must not be there) and removes. Meant for the
-    /// 64-bit primes, whose reach passes memory; built with the `files` feature.
+    /// ones the plan [`takes`](Self::takes). `scratch` is a file this makes (it must not be there)
+    /// and removes. Meant for the 64-bit primes, whose reach passes memory; built with the `files`
+    /// feature.
     pub fn mul_files(&self, x: &Path, y: &Path, out: &Path, scratch: &Path) -> Result<(), NttError> {
         apart(&[out, scratch], &[x, y])?;
         let (x, y) = (Input::open(x)?, Input::open(y)?);
         let (lx, ly) = (x.words().len(), y.words().len());
-        let fits = match self.shape() {
-            Shape::Linear { a, b } => (lx, ly) == (a, b),
-            Shape::Cyclic { n } => lx <= n && ly <= n,
-        };
-        if !fits {
-            return Err(mismatch(format!("a convolution of {:?} was given files of {lx} and {ly} words", self.shape())));
+        if !self.takes(lx, ly) {
+            return Err(mismatch(format!("a convolution of {:?} does not take files of {lx} and {ly} words", self.shape())));
         }
         self.lean().files(x.words(), Some(y.words()), out, scratch)
     }
@@ -233,12 +231,8 @@ impl Convolution<'_> {
         apart(&[out, scratch], &[x])?;
         let x = Input::open(x)?;
         let lx = x.words().len();
-        let fits = match self.shape() {
-            Shape::Linear { a, b } => (lx, lx) == (a, b),
-            Shape::Cyclic { n } => lx <= n,
-        };
-        if !fits {
-            return Err(mismatch(format!("a convolution of {:?} was given a square of a file of {lx} words", self.shape())));
+        if !self.takes(lx, lx) {
+            return Err(mismatch(format!("a convolution of {:?} does not take a square of a file of {lx} words", self.shape())));
         }
         self.lean().files(x.words(), None, out, scratch)
     }

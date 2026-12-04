@@ -2,15 +2,20 @@
 //! them. The core's layers are one table for every length, at `[h + j]` w^j for w a primitive 2h-th
 //! root. Backward is forward's transpose on the same tables: there is no inverse table.
 use super::field::{
-    as_points, by_arch, factor, mod_mul32, mod_mul64, mul_shoup, mul_shoup64, ntt_pool, ntt_primes64, root64, rounded_from,
-    shoup_of64, shoup_pre, shoup_under, size_parts, size_parts64, with_ntt_prime, Lanes, Montgomery, NTTPrime32,
-    NTTPrime64, NTTPrimeFn, Red, Reduce, NTT_ODD_PARTS, Q1, Q2, Q3,
+    as_points, by_arch, factor, mod_mul32, mod_mul64, mul_shoup, mul_shoup64, root64, rounded_from, shoup_of64, shoup_pre,
+    shoup_under, size_parts, size_parts64, with_ntt_prime, Lanes, Montgomery, NTTPrime32, NTTPrime64, NTTPrimeFn, Red, Reduce,
+    Q1, Q2, Q3,
 };
+// The process's caches': a cache a prime, in a build with `std` alone.
+#[cfg(feature = "std")]
+use super::field::{ntt_pool, ntt_primes64, NTT_ODD_PARTS};
 use super::size::{NttSizes, NTT_MAX_PRIMES};
 use super::transform::{frequency, ntt_radix, under};
 use super::{join, join_if, Tuning};
+#[cfg(feature = "std")]
 use std::collections::BTreeMap;
-use std::marker::PhantomData;
+use core::marker::PhantomData;
+#[cfg(feature = "std")]
 use std::sync::{Arc, RwLock};
 
 pub trait NTTDir {
@@ -308,10 +313,13 @@ macro_rules! with_tables32 {
                 let $tw = &$crate::twiddles::SliceNTTTwidles::<$p>::typed(lent);
                 $body
             }
+            #[cfg(feature = "std")]
             None => {
                 let $tw = &$crate::twiddles::dyn_ntt_table32::<$p>($n);
                 $body
             }
+            #[cfg(not(feature = "std"))]
+            None => unreachable!("a plan without lent tables in a build without `std`"),
         }
     };
 }
@@ -327,13 +335,20 @@ macro_rules! with_tables64 {
                 let $tw = &$crate::twiddles::SliceNTTTwidles64::<$q>::typed(lent);
                 $body
             }
+            #[cfg(feature = "std")]
             None if $crate::reaches(t.leaf_roots64, 1 << n.trailing_zeros()) => {
                 let $tw = &$crate::twiddles::short_ntt_table64::<$q>(n, t.leaf64);
                 $body
             }
+            #[cfg(feature = "std")]
             None => {
                 let $tw = &$crate::twiddles::dyn_ntt_table64::<$q>(n);
                 $body
+            }
+            #[cfg(not(feature = "std"))]
+            None => {
+                let _ = (n, t);
+                unreachable!("a plan without lent tables in a build without `std`")
             }
         }
     }};
@@ -370,14 +385,14 @@ impl<'t> Lent<'t> {
 // How often this thread has taken tables from the process's caches: a plan on lent tables never does.
 #[cfg(test)]
 thread_local! {
-    pub(crate) static CACHE_FETCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static CACHE_FETCHES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 // The joins this thread has made building lent tables: between primes, between a prime's blocks, and
 // inside a block's table.
 #[cfg(test)]
 thread_local! {
-    pub(crate) static TABLE_JOINS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+    pub(crate) static TABLE_JOINS: core::cell::Cell<[usize; 3]> = const { core::cell::Cell::new([0; 3]) };
 }
 
 #[cfg(test)]
@@ -389,8 +404,8 @@ fn joined(kind: usize) {
     });
 }
 
-impl std::fmt::Debug for LentTables32<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for LentTables32<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "LentTables32 {{ {} words }}", self.tw.len() / 2)
     }
 }
@@ -414,6 +429,7 @@ impl<P: NTTPrime32> Tables32<P> for SliceNTTTwidles<'_, P> {
     }
 }
 
+#[cfg(feature = "std")]
 pub struct DynNTTTables32<P: NTTPrime32> {
     core: Option<Arc<Vec<u32>>>,
     // By odd part and twos: w then w'.
@@ -421,6 +437,7 @@ pub struct DynNTTTables32<P: NTTPrime32> {
     _phantom: PhantomData<P>,
 }
 
+#[cfg(feature = "std")]
 fn stage_slot(len: usize) -> (usize, usize) {
     match size_parts(len) {
         Some((part, twos)) if part > 0 => (part - 1, twos),
@@ -428,6 +445,7 @@ fn stage_slot(len: usize) -> (usize, usize) {
     }
 }
 
+#[cfg(feature = "std")]
 impl<P: NTTPrime32> DynNTTTables32<P> {
     const fn new() -> Self {
         DynNTTTables32 { core: None, stages: [const { [const { None }; 32] }; NTT_ODD_PARTS.len() - 1], _phantom: PhantomData }
@@ -472,22 +490,27 @@ impl<P: NTTPrime32> DynNTTTables32<P> {
     }
 }
 
+#[cfg(feature = "std")]
 type OuterTable32 = Option<((usize, usize), Arc<Vec<u32>>)>;
 
+#[cfg(feature = "std")]
 pub struct DynNTTTwidles32<P: NTTPrime32> {
     core: Arc<Vec<u32>>,
     outer: [OuterTable32; MAX_STAGES32],
     _phantom: PhantomData<P>,
 }
 
+#[cfg(feature = "std")]
 impl<P: NTTPrime32> Clone for DynNTTTwidles32<P> {
     fn clone(&self) -> Self {
         DynNTTTwidles32 { core: Arc::clone(&self.core), outer: self.outer.clone(), _phantom: PhantomData }
     }
 }
 
+#[cfg(feature = "std")]
 impl<P: NTTPrime32> NTTTwidles32<P> for DynNTTTwidles32<P> {}
 
+#[cfg(feature = "std")]
 impl<P: NTTPrime32> Tables32<P> for DynNTTTwidles32<P> {
     fn stage(&self, radix: usize, len: usize) -> (&[u32], &[u32]) {
         for (key, tw) in self.outer.iter().flatten() {
@@ -503,17 +526,21 @@ impl<P: NTTPrime32> Tables32<P> for DynNTTTwidles32<P> {
     }
 }
 
+#[cfg(feature = "std")]
 pub type DynNTTCache32<P> = RwLock<DynNTTTables32<P>>;
 
+#[cfg(feature = "std")]
 macro_rules! pool_caches {
     ($($idx:literal $name:ident $cache:ident $p:literal;)*) => {
         $(pub static $cache: DynNTTCache32<super::field::$name> = RwLock::new(DynNTTTables32::new());)*
     };
 }
+#[cfg(feature = "std")]
 ntt_pool!(pool_caches);
 
 // A transform's tables from the prime's cache; what is missing is built under the write lock. No lock
 // is held while a transform runs.
+#[cfg(feature = "std")]
 pub fn dyn_ntt_table32<P: NTTPrime32>(n: usize) -> DynNTTTwidles32<P> {
     #[cfg(test)]
     CACHE_FETCHES.with(|fetches| fetches.set(fetches.get() + 1));
@@ -549,12 +576,17 @@ pub trait Tables64<Q: NTTPrime64>: Send + Sync {
 
 // What leaves make their roots from where the table stops above them: each layer's first root
 // (`spine`), each index bit's step (`steps`), and an untwisted leaf table (`unit`).
+#[cfg(not(feature = "std"))]
+pub enum LeafRoots64 {}
+
+#[cfg(feature = "std")]
 pub struct LeafRoots64 {
     spine: Vec<[u64; 2]>,
     steps: Vec<[u64; 2]>,
     unit: Arc<Vec<[u64; 2]>>,
 }
 
+#[cfg(feature = "std")]
 impl LeafRoots64 {
     // Block i of the layer with m blocks as its own table: root (m + i) 2^d + j is the spine's at depth
     // d times the steps of i's bits, times `unit[2^d + j]`, each brought under p.
@@ -582,6 +614,7 @@ pub(crate) fn core_kind(odd: usize, freq: usize) -> (u64, u64) {
 
 // Each layer's first root, a 2^(d + 1)-th root of the twist: the deepest worked out, each above it its
 // square.
+#[cfg(feature = "std")]
 pub(crate) fn layer_roots64<Q: NTTPrime64>(kind: (u64, u64), layers: u32) -> Vec<u64> {
     let mut roots = vec![0; layers as usize];
     layer_roots64_into::<Q>(kind, &mut roots);
@@ -598,6 +631,7 @@ fn layer_roots64_into<Q: NTTPrime64>((num, den): (u64, u64), roots: &mut [u64]) 
 }
 
 // The step of index bit t: the primitive 2^(t + 2)-th root.
+#[cfg(feature = "std")]
 pub(crate) fn core_steps64<Q: NTTPrime64>(bits: u32) -> Vec<[u64; 2]> {
     layer_roots64::<Q>((1, 2), bits).into_iter().map(shoup_of64::<Q>).collect()
 }
@@ -615,6 +649,7 @@ pub(crate) fn times_steps64<Q: NTTPrime64>(mut w: u64, i: usize, steps: &[[u64; 
 
 // A core table past its first `have` entries, for blocks twisted by w_den^num, roots in bit-reversed
 // order.
+#[cfg(feature = "std")]
 pub(crate) fn fill_core64<Q: NTTPrime64>(kind: (u64, u64), have: usize, table: &mut [[u64; 2]]) {
     fill_core64_cut::<Q>(kind, have, table, usize::MAX)
 }
@@ -719,8 +754,8 @@ pub(crate) struct LentTables64<'t> {
     core: usize,
 }
 
-impl std::fmt::Debug for LentTables64<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for LentTables64<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "LentTables64 {{ {} words }}", 2 * self.tw.len())
     }
 }
@@ -770,11 +805,13 @@ pub(crate) fn lend64<'t>(n: usize, tables: &'t mut [u64], tuning: &Tuning) -> [L
     [l1, l2, l3]
 }
 
+#[cfg(feature = "std")]
 pub struct DynNTTTables64<Q: NTTPrime64> {
     cores: BTreeMap<(u64, u64), Arc<Vec<[u64; 2]>>>,
     _phantom: PhantomData<Q>,
 }
 
+#[cfg(feature = "std")]
 impl<Q: NTTPrime64> DynNTTTables64<Q> {
     const fn new() -> Self {
         DynNTTTables64 { cores: BTreeMap::new(), _phantom: PhantomData }
@@ -800,44 +837,54 @@ impl<Q: NTTPrime64> DynNTTTables64<Q> {
     }
 }
 
+#[cfg(feature = "std")]
 pub struct DynNTTTwidles64<Q: NTTPrime64> {
     cores: Vec<Arc<Vec<[u64; 2]>>>,
     _phantom: PhantomData<Q>,
 }
 
+#[cfg(feature = "std")]
 impl<Q: NTTPrime64> Clone for DynNTTTwidles64<Q> {
     fn clone(&self) -> Self {
         DynNTTTwidles64 { cores: self.cores.clone(), _phantom: PhantomData }
     }
 }
 
+#[cfg(feature = "std")]
 impl<Q: NTTPrime64> NTTTwidles64<Q> for DynNTTTwidles64<Q> {}
 
+#[cfg(feature = "std")]
 impl<Q: NTTPrime64> Tables64<Q> for DynNTTTwidles64<Q> {
     fn core(&self, block: usize) -> &[[u64; 2]] {
         &self.cores[block]
     }
 }
 
+#[cfg(feature = "std")]
 pub type DynNTTCache64<Q> = RwLock<DynNTTTables64<Q>>;
 
+#[cfg(feature = "std")]
 macro_rules! caches64 {
     ($($idx:literal $name:ident $cache:ident $p:literal;)*) => {
         $(pub static $cache: DynNTTCache64<super::field::$name> = RwLock::new(DynNTTTables64::new());)*
     };
 }
+#[cfg(feature = "std")]
 ntt_primes64!(caches64);
 
 // 60-bit tables that stop a 64th of a leaf from the top (`Tuning::leaf_roots64`); leaves make the rest
 // of their roots.
+#[cfg(feature = "std")]
 pub(crate) struct ShortNTTTwidles64<Q: NTTPrime64> {
     table: DynNTTTwidles64<Q>,
     kept: usize,
     leaves: Vec<LeafRoots64>,
 }
 
+#[cfg(feature = "std")]
 impl<Q: NTTPrime64> NTTTwidles64<Q> for ShortNTTTwidles64<Q> {}
 
+#[cfg(feature = "std")]
 impl<Q: NTTPrime64> Tables64<Q> for ShortNTTTwidles64<Q> {
     // The cache's table may be longer: its front.
     fn core(&self, block: usize) -> &[[u64; 2]] {
@@ -848,6 +895,7 @@ impl<Q: NTTPrime64> Tables64<Q> for ShortNTTTwidles64<Q> {
     }
 }
 
+#[cfg(feature = "std")]
 pub(crate) fn short_ntt_table64<Q: NTTPrime64>(n: usize, leaf: usize) -> ShortNTTTwidles64<Q> {
     let k = n.max(1).trailing_zeros();
     let (core, odd) = (1usize << k, n.max(1) >> k);
@@ -866,6 +914,7 @@ pub(crate) fn short_ntt_table64<Q: NTTPrime64>(n: usize, leaf: usize) -> ShortNT
 }
 
 /// The 60-bit tier's tables for a transform of n points, from the prime's cache, as handles.
+#[cfg(feature = "std")]
 pub fn dyn_ntt_table64<Q: NTTPrime64>(n: usize) -> DynNTTTwidles64<Q> {
     debug_assert!(size_parts64(n.max(1)).is_some(), "{n} points are no transform's");
     #[cfg(test)]

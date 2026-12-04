@@ -114,6 +114,66 @@ was built or worked out, measured, and dropped. How each part works now is in `c
   proves (`POINTS32` and the 60-bit tier's, still in L) and every length a plan reports are as
   they were. The two spectrum slopes that were a half rounded up (3.5 on the 60-bit tier, 4.5 on
   WebAssembly's 30-bit tier) were doubled as they stood, to 8 and 10, where 7 and 9 would hold.
+- **2026-12-03: a product's limbs are at least a + b - 1, and its top limb is returned** (the
+  user's change, for BigBits, whose own multiplications are written so). `Product::mul` and
+  `sqr` took exactly a + b limbs and returned nothing, so BigBits' glue, handed an output a
+  limb short of the product, ran the product into spare limbs and copied all but the top one
+  back. Now `out_len` is a + b - 1 (0 where an operand is empty), `out` is at least that, and a
+  call returns the top limb where `out` is just that long; where it is longer the top limb is
+  written after the others, zeros after it, and 0 is returned. So a + b limbs still hold the
+  whole product, as every caller sized by a slope's rows has them. Inside, the top limb left the
+  carried limbs (`Out::Carried`'s second), on the CPU and in each way the device holds a
+  product. `mul_files` and `sqr_files` return nothing and write the whole product, a + b words.
+- **2026-12-03: the crate builds without `std`** (the user's requirement, for BigBits: `no_std`,
+  not only no heap). It did not compile so: 97 errors of six causes. `std::` paths that are
+  `core`'s (46 places) were renamed. The rest became the `std` feature's, on by default and
+  turned on by `wgpu` and `files`: rayon (`placed_past`, `join`: without it every call runs
+  where it is), the process's caches and the constructors on them, the short 60-bit tables'
+  thread-local buffer, `NttError::Device` and `Io`, a spectrum in a `Vec`. A tuning's `Debug`
+  wrote through `String`s and now writes to the formatter. The `_in` constructors went through
+  the cached ones and now go through a private one (`Product::made`, `on`). What a caller
+  without `std` keeps in the cache's place is the plan (the entry below). The build without
+  `std` has no dependency, gives the build with `std`'s words (`tests/no_std.rs`, one digest in
+  both, debug and release) and its time on one thread (`cpu.md` 5), and links into a `no_std`
+  static library with a panic handler of its own. The build with `std` is level with the one
+  before this and the entry below, in pairs on the i7: medians of 0.98 to 1.03 over the
+  one-thread matrix; on the pool 0.98 to 1.03 over seven pairs, where five rows read 2 to 3%
+  slower and, over fifteen pairs each, 0.98 to 1.00 with every row's quartiles either side of 1
+  (`join` was put back word for word between the two readings, so they do not say which it
+  was). Left: the doc examples are the build with
+  `std`'s, so `cargo test --no-default-features` fails in them and the command is `--test
+  no_std`; and no bare-metal target has been built (`plans/open.md`).
+- **2026-12-03: a plan takes every length its transforms hold** (the user's choice, for a caller
+  without `std`). `Product::mul` and `sqr` and a linear `Convolution` took only the lengths the
+  plan was made for, so a caller without the process's cache built a plan's tables again at every
+  new pair of lengths: 5 to 7% of a product on the 30-bit tier and 5 to 9% on the 60-bit tier at
+  24 lengths from 2^14 to 135 2^13 limbs, but for 17% at 17,280 limbs there (135 2^8 points). The cached constructors on `alloc` alone were what
+  was first asked for, and a copy of the crate had them (a spin lock where `std` has `RwLock`,
+  about 110 lines). What the cache shares between plans was counted before building it: N-by-N
+  products from 2^14 to 2^20 limbs have 7 sets of tables a doubling of N on the 30-bit tier and
+  12 on the 60-bit tier (each serves a band of lengths 7 to 20% wide on the 30-bit tier, 4 to
+  11% on the 60-bit); the next set up keeps 12% of its words (3 primes of 30 keep their size);
+  and a plan of twice the length shares no stage table and only the fronts of the core tables,
+  half its words at powers of two and 10 to 17% at the other sizes tried. So the cache is mostly
+  the same tables found again, and a plan that is kept is those tables. Only the public asserts
+  held the lengths (a product already ran from its operands' own, as a cyclic convolution and a
+  spectrum plan's `forward` always took shorter ones), so the asserts became the plan's own rule
+  (`Plan::holds`, `takes`: `cpu.md` 1) and nothing else moved. A call costs the plan's
+  transforms whatever the operands: on a plan made for 17,000 limbs twice, 1.9 ms at 18,432
+  limbs and 1.7 ms at 1,843, against 0.15 ms on a plan of their own (the i7, one thread, the
+  30-bit tier; 3.8, 3.5 and 0.35 ms on the 60-bit). Not built: turning a plan's tables into
+  another plan's (a plan that rewrites its tables is their one holder, so no longer `Copy`, and
+  the fronts it could keep are a fraction of that build), and the cache on `alloc`.
+- **2026-12-03: a generic x86-64 build asks the CPU by `core` alone** (the user's change, the
+  first step toward a build without `std`). `std`'s `is_x86_feature_detected!` did the asking, and
+  a generic x86-64 build without `std` would have had nothing to ask with: a copy of the crate
+  built so ran a lane at a time unless AVX2 was compiled in, the 30-bit tier about 3 times slower
+  (4.7 ms against 1.5 for a product of 2^14 limbs on the i7, 42 against 15 at 2^17; the 60-bit
+  tier level). `field::cpu` reads CPUID and XCR0 itself, bit for bit what `std` reads (`cpu.md`
+  2.7), and a test holds its answers to `std`'s. On one thread the build is level with the one
+  before it: the paired ratios' medians are 0.98 to 1.02 over the one-thread matrix on the i7, no
+  row's quartiles wholly above 1, and the three rows furthest out at 1.002 to 1.004 over 15 to 21
+  pairs. Not run: x86-64 under Rosetta on the M1, and AVX-512 anywhere.
 - **2026-11-30: x86-64 has its own presets and cost table**, measured on an Intel Core i7-8750H
   (AVX2; six cores, twelve threads; Linux) and kept at `.prof-opt/2026-11-30-x86-presets/` there.
   Asking ahead got an x86 form (`prefetcht0`), which pays (`cpu.md` 2.4), and the 60-bit tier kept

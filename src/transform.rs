@@ -29,7 +29,7 @@ pub fn ntt32<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tw: &impl NTTTwidles32<P
             let c = P::P - (P::P - 1) / n as u32;
             let cp = shoup_pre(c, P::P);
             let (first, front, middle, back) = about_zero(buf);
-            for x in std::iter::once(first).chain(middle) {
+            for x in core::iter::once(first).chain(middle) {
                 let r = mul_shoup(*x, c, cp, P::P);
                 *x = r.min(r.wrapping_sub(P::P));
             }
@@ -90,7 +90,7 @@ impl<'a, T> NttSpectrum<'a, T> {
     }
 }
 
-impl<T> std::ops::Index<usize> for NttSpectrum<'_, T> {
+impl<T> core::ops::Index<usize> for NttSpectrum<'_, T> {
     type Output = T;
 
     fn index(&self, k: usize) -> &T {
@@ -213,7 +213,7 @@ fn bit_reverse<T: Copy + Send>(x: &mut [T], par: bool, t: &Tuning) {
             for v in u + 1..len {
                 let at = |top: usize, low: usize| (top << (side + mid)) + (b << side) + low;
                 // SAFETY: both in bounds, u is not v.
-                unsafe { std::ptr::swap(x.0.add(at(u, turned[v])), x.0.add(at(v, turned[u]))) };
+                unsafe { core::ptr::swap(x.0.add(at(u, turned[v])), x.0.add(at(v, turned[u]))) };
             }
         }
     }
@@ -228,7 +228,7 @@ fn tiles<T: Copy + Send>(x: Shared<T>, (side, mid): (u32, u32), turned: &[usize;
     let len = 1usize << side;
     // Whether this buffer is past the cache: there, ask for runs a few ahead.
     let (ask_ahead, asks, line) = (t.tile_ahead, reaches(t.tile_ask_from, size_of::<T>() << (2 * side + mid)), t.line);
-    let mut held = std::mem::MaybeUninit::<[T; 1 << (2 * TILE_LOG)]>::uninit();
+    let mut held = core::mem::MaybeUninit::<[T; 1 << (2 * TILE_LOG)]>::uninit();
     let held = held.as_mut_ptr() as *mut T;
     for b in from..to {
         let pair = turned_bits(b, mid);
@@ -251,7 +251,7 @@ fn tiles<T: Copy + Send>(x: Shared<T>, (side, mid): (u32, u32), turned: &[usize;
             };
             for a in 0..len {
                 ask(a, b);
-                std::ptr::copy_nonoverlapping(run(a, b), held.add(a << side), len);
+                core::ptr::copy_nonoverlapping(run(a, b), held.add(a << side), len);
             }
             // Point (a, c) of the pair tile is held at (c turned, a turned); a tile that is its own
             // pair takes them.
@@ -263,14 +263,14 @@ fn tiles<T: Copy + Send>(x: Shared<T>, (side, mid): (u32, u32), turned: &[usize;
                     if b == pair {
                         *at.add(c) = *from;
                     } else {
-                        std::ptr::swap(at.add(c), from);
+                        core::ptr::swap(at.add(c), from);
                     }
                 }
             }
             if b != pair {
                 for a in 0..len {
                     ask(a, b);
-                    std::ptr::copy_nonoverlapping(held.add(a << side), run(a, b), len);
+                    core::ptr::copy_nonoverlapping(held.add(a << side), run(a, b), len);
                 }
             }
         }
@@ -289,11 +289,11 @@ fn interleave<T: Copy + Send>(x: &mut [T], rows: usize, to: &[u8; ODD_MAX], (tur
     let len = x.len() / rows;
     if x.len() <= INTERLEAVE_HELD {
         let bits = len.trailing_zeros();
-        let mut held = std::mem::MaybeUninit::<[T; INTERLEAVE_HELD]>::uninit();
+        let mut held = core::mem::MaybeUninit::<[T; INTERLEAVE_HELD]>::uninit();
         // SAFETY: the matrix fits the buffer.
         let held = unsafe {
-            std::ptr::copy_nonoverlapping(x.as_ptr(), held.as_mut_ptr() as *mut T, x.len());
-            std::slice::from_raw_parts(held.as_ptr() as *const T, x.len())
+            core::ptr::copy_nonoverlapping(x.as_ptr(), held.as_mut_ptr() as *mut T, x.len());
+            core::slice::from_raw_parts(held.as_ptr() as *const T, x.len())
         };
         // By index: as an iterator this was 2-3% slower.
         #[allow(clippy::needless_range_loop)]
@@ -964,7 +964,7 @@ unsafe fn ntt_on<V: Lanes, P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tables: &T
         if radix != 0 {
             let mut block = 0;
             while block < n {
-                let part = std::slice::from_raw_parts_mut(x.add(block), lens[at]);
+                let part = core::slice::from_raw_parts_mut(x.add(block), lens[at]);
                 stage_on::<V, P, D>(part, radix, w, wp, k);
                 block += lens[at];
             }
@@ -1224,7 +1224,7 @@ pub fn ntt64<Q: NTTPrime64, D: NTTDir>(buf: &mut [u64], tw: &impl NTTTwidles64<Q
             transform64::<Q, D>(buf, tw, t, 16);
             let c = shoup_of64::<Q>(Q::P - (Q::P - 1) / n as u64);
             let (first, front, middle, back) = about_zero(buf);
-            for x in std::iter::once(first).chain(middle) {
+            for x in core::iter::once(first).chain(middle) {
                 *x = under(mul_shoup64(*x, c, Q::P), Q::P);
             }
             each_facing(front, back, grain / 2, &|front, back| on_lanes64::<Q, _>(Mirror { front, back, c }));
@@ -1583,7 +1583,7 @@ pub(crate) fn under(x: u64, kp: u64) -> u64 {
 #[inline(always)]
 fn legs64<const N: usize>(x: &mut [u64]) -> [&mut [u64]; N] {
     let mut legs = x.chunks_exact_mut(x.len() / N);
-    std::array::from_fn(|_| legs.next().unwrap())
+    core::array::from_fn(|_| legs.next().unwrap())
 }
 
 // `f` over legs cut at the same places into stretches of at most `grain`, each with its start.
@@ -1592,8 +1592,8 @@ pub(crate) fn each_stretch<const N: usize>(legs: [&mut [u64]; N], grain: usize, 
     if len <= grain {
         return f(at, legs);
     }
-    let mut left: [&mut [u64]; N] = std::array::from_fn(|_| Default::default());
-    let mut right: [&mut [u64]; N] = std::array::from_fn(|_| Default::default());
+    let mut left: [&mut [u64]; N] = core::array::from_fn(|_| Default::default());
+    let mut right: [&mut [u64]; N] = core::array::from_fn(|_| Default::default());
     for (i, leg) in legs.into_iter().enumerate() {
         (left[i], right[i]) = leg.split_at_mut(len / 2);
     }
@@ -2114,7 +2114,7 @@ fn tiles64<const N: usize>(legs: [&mut [u64]; N], grain: usize, tile: usize, f: 
         while !legs[0].is_empty() {
             let points = tile.min(legs[0].len());
             let tile = legs.each_mut().map(|leg| {
-                let (tile, rest) = std::mem::take(leg).split_at_mut(points);
+                let (tile, rest) = core::mem::take(leg).split_at_mut(points);
                 *leg = rest;
                 tile
             });
@@ -2296,9 +2296,14 @@ fn block64_fwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<
 }
 
 // A leaf's roots: its core's table, or where that stops above it (`leaf_roots64`) its own, made in this
-// thread's buffer.
+// thread's buffer (in a build with `std`: the prime is that buffer's alone).
+#[cfg_attr(not(feature = "std"), allow(clippy::extra_unused_type_parameters))]
 fn leaf_roots64<Q: NTTPrime64, R>(roots: &[[u64; 2]], leaves: Option<&LeafRoots64>, m: usize, i: usize, len: usize, f: impl FnOnce(&[[u64; 2]], usize, usize) -> R) -> R {
+    // Without `std` there are only whole tables (a lent plan's): no leaf has roots of its own.
+    #[cfg(not(feature = "std"))]
+    let _ = len;
     match leaves {
+        #[cfg(feature = "std")]
         Some(leaves) if roots.len() < m * len => LEAF_ROOTS.with(|cell| {
             let mut own = cell.borrow_mut();
             own.resize(len.max(2), [0, 0]);
@@ -2309,8 +2314,9 @@ fn leaf_roots64<Q: NTTPrime64, R>(roots: &[[u64; 2]], leaves: Option<&LeafRoots6
     }
 }
 
-thread_local! {
-    static LEAF_ROOTS: std::cell::RefCell<Vec<[u64; 2]>> = const { std::cell::RefCell::new(Vec::new()) };
+#[cfg(feature = "std")]
+std::thread_local! {
+    static LEAF_ROOTS: core::cell::RefCell<std::vec::Vec<[u64; 2]>> = const { core::cell::RefCell::new(std::vec::Vec::new()) };
 }
 
 // The transposes, under 4p in and out. (u, v) -> (u + v, s (u - v)).

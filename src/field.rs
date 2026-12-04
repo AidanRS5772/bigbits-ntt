@@ -1,6 +1,7 @@
 //! Primes, modular arithmetic, and the vector lanes the kernels run on.
+#[cfg(feature = "std")]
 use super::twiddles::{DynNTTCache32, DynNTTCache64};
-use std::marker::PhantomData;
+use core::marker::PhantomData;
 
 pub(crate) const NTT_RADIX_CNT: usize = 3;
 
@@ -129,6 +130,7 @@ pub trait Prime32: Sized + 'static {
     const R_SQR: u32 = mod_mul32(Self::R, Self::R, Self::PRIME);
     const R_CUB: u32 = mod_mul32(Self::R, Self::R_SQR, Self::PRIME);
 
+    #[cfg(feature = "std")]
     fn cache() -> &'static DynNTTCache32<Self>
     where
         Self: NTTPrime32;
@@ -149,6 +151,7 @@ macro_rules! ntt_pool {
         }
     };
 }
+#[cfg(feature = "std")]
 pub(crate) use ntt_pool;
 
 /// Something to do with a prime chosen at run time: `with_ntt_prime` calls it with the type.
@@ -163,6 +166,7 @@ macro_rules! pool_primes {
             pub struct $name;
             impl Prime32 for $name {
                 const PRIME: u32 = $p;
+                #[cfg(feature = "std")]
                 fn cache() -> &'static DynNTTCache32<Self> {
                     &super::twiddles::$cache
                 }
@@ -375,17 +379,90 @@ pub(crate) type Vector = Avx2;
 #[allow(dead_code)]
 pub(crate) type Vector = u32;
 
+// What an x86-64 CPU has that the build did not ask for, asked of it once: AVX2, AVX-512F and
+// AVX-512DQ, by CPUID and XCR0 in `core` alone, bit for bit as `std`'s `is_x86_feature_detected!`
+// asks (which a build without `std` does not have). The wrappers of `by_arch!` and `on_lanes64` are
+// sound by what this finds, and `test_the_cpu_is_asked_as_std_asks` holds it to `std`'s.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+pub(crate) mod cpu {
+    use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    // Set once the CPU has been asked, so nothing found is not zero.
+    const ASKED: u8 = 1;
+    pub(crate) const AVX2: u8 = 2;
+    pub(crate) const AVX512F: u8 = 4;
+    pub(crate) const AVX512DQ: u8 = 8;
+
+    static FOUND: AtomicU8 = AtomicU8::new(0);
+
+    // The features found, each its bit: a load of one byte after the first call. Two threads that both
+    // ask first store the same byte.
+    #[inline(always)]
+    pub(crate) fn found() -> u8 {
+        match FOUND.load(Ordering::Relaxed) {
+            0 => ask(),
+            found => found,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ask() -> u8 {
+        let found = ASKED | features();
+        FOUND.store(found, Ordering::Relaxed);
+        found
+    }
+
+    // A wider register counts only where the system keeps it across a switch: OSXSAVE, then XCR0's SSE
+    // and AVX bits for AVX2, and its opmask and two ZMM bits too for AVX-512. `#[target_feature]` takes
+    // AVX-512F to bring FMA and F16C with it, which no CPU has to, so AVX-512 counts only with both.
+    // Under SGX nothing is asked (CPUID faults in an enclave) and the kernels run a lane at a time.
+    //
+    // `__cpuid` is a safe fn on newer toolchains (1.99's is) and was an unsafe one: the blocks build on
+    // either.
+    #[allow(unused_unsafe)]
+    fn features() -> u8 {
+        if cfg!(target_env = "sgx") {
+            return 0;
+        }
+        // SAFETY: every x86-64 CPU has CPUID.
+        let (most, one) = unsafe { (__cpuid(0).eax, __cpuid(1).ecx) };
+        let (xsave, osxsave) = (one & (1 << 26) != 0, one & (1 << 27) != 0);
+        if most < 7 || !xsave || !osxsave {
+            return 0;
+        }
+        // SAFETY: OSXSAVE says the system has turned XGETBV on.
+        let (saved, seven) = unsafe { (_xgetbv(0), __cpuid_count(7, 0).ebx) };
+        if saved & 0x6 != 0x6 {
+            return 0;
+        }
+        let mut found = 0;
+        if seven & (1 << 5) != 0 {
+            found |= AVX2;
+        }
+        let (fma, f16c) = (one & (1 << 12) != 0, one & (1 << 29) != 0);
+        if saved & 0xe0 == 0xe0 && fma && f16c {
+            if seven & (1 << 16) != 0 {
+                found |= AVX512F;
+            }
+            if seven & (1 << 17) != 0 {
+                found |= AVX512DQ;
+            }
+        }
+        found
+    }
+}
+
 /// The lanes the 30-bit kernels run in: the build's form's (16 with AVX-512, 8 with AVX2, 4 with NEON
 /// or WebAssembly's SIMD, 1 otherwise), and on x86-64 built without AVX2 what the CPU has.
 #[inline(always)]
 pub fn ntt_lanes() -> usize {
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-    let lanes = if std::is_x86_feature_detected!("avx512f") {
-        16
-    } else if std::is_x86_feature_detected!("avx2") {
-        8
-    } else {
-        1
+    let lanes = match cpu::found() {
+        found if found & cpu::AVX512F != 0 => 16,
+        found if found & cpu::AVX2 != 0 => 8,
+        _ => 1,
     };
     #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
     let lanes = Vector::N;
@@ -395,7 +472,7 @@ pub fn ntt_lanes() -> usize {
 }
 
 #[cfg(test)]
-static LANES_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+static LANES_CAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 
 /// In a test build, every kernel in the widest form the machine has at or under `cap` lanes of the
 /// 30-bit tier (1: a lane at a time; 8 on an AVX-512 build: AVX2), process-wide, until set again
@@ -403,12 +480,12 @@ static LANES_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 /// is not changed.
 #[cfg(test)]
 pub(crate) fn cap_lanes(cap: usize) {
-    LANES_CAP.store(cap, std::sync::atomic::Ordering::Relaxed);
+    LANES_CAP.store(cap, core::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]
 fn capped(lanes: usize) -> usize {
-    let cap = LANES_CAP.load(std::sync::atomic::Ordering::Relaxed);
+    let cap = LANES_CAP.load(core::sync::atomic::Ordering::Relaxed);
     if lanes <= cap {
         lanes
     } else if lanes == 16 && cap >= 8 {
@@ -929,11 +1006,11 @@ pub(crate) use by_arch;
 // Words as the 32-bit points they hold, two a word.
 pub(crate) fn as_points(words: &mut [u64]) -> &mut [u32] {
     // SAFETY: a u64 is two u32s, at least as aligned.
-    unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u32, 2 * words.len()) }
+    unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u32, 2 * words.len()) }
 }
 
 pub(crate) fn as_points_of(words: &[u64]) -> &[u32] {
-    unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u32, 2 * words.len()) }
+    unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u32, 2 * words.len()) }
 }
 
 // A flag as a type, so no loop tests it.
@@ -1431,6 +1508,7 @@ pub trait Prime64: Sized + 'static {
     const K5: [[u64; 2]; 5] = radix5_constants64::<Self>();
     const K7: [[u64; 2]; 8] = radix7_constants64::<Self>();
 
+    #[cfg(feature = "std")]
     fn cache() -> &'static DynNTTCache64<Self>
     where
         Self: NTTPrime64;
@@ -1543,6 +1621,7 @@ macro_rules! ntt_primes64 {
         }
     };
 }
+#[cfg(feature = "std")]
 pub(crate) use ntt_primes64;
 
 macro_rules! primes64 {
@@ -1551,6 +1630,7 @@ macro_rules! primes64 {
             pub struct $name;
             impl Prime64 for $name {
                 const PRIME: u64 = $p;
+                #[cfg(feature = "std")]
                 fn cache() -> &'static DynNTTCache64<Self> {
                     &super::twiddles::$cache
                 }
@@ -2036,7 +2116,7 @@ pub(crate) type Vector64 = u64;
 pub fn ntt_lanes64() -> usize {
     let dq = cfg!(target_feature = "avx512dq");
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-    let dq = dq || std::is_x86_feature_detected!("avx512dq");
+    let dq = dq || cpu::found() & cpu::AVX512DQ != 0;
     match ntt_lanes() {
         16 if dq => 8,
         8 | 16 if cfg!(target_arch = "x86_64") => 4,

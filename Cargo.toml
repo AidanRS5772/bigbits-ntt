@@ -8,8 +8,8 @@ repository = "https://github.com/AidanRS5772/bigbits-ntt"
 publish = false
 
 [dependencies]
-# The same rayon as BigBits, so both run on one global pool.
-rayon = "1.12.0"
+# The `std` feature's: the same rayon as BigBits, so both run on one global pool.
+rayon = { version = "1.12.0", optional = true }
 # The `wgpu` feature's: either tier's products, convolutions and spectra on a GPU (Vulkan, Metal,
 # DX12), and a way to block on its futures.
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12"], optional = true }
@@ -21,12 +21,19 @@ memmap2 = { version = "0.9", optional = true }
 libc = { version = "0.2", optional = true }
 
 [features]
+default = ["std"]
+# The standard library, and with it the heap and rayon's pool: the process's twiddle tables and
+# the plans made on them (`Product::new`, `Convolution::cpu32`, `SpectrumPlan::cpu64` and the
+# rest), calls spread over the pool, spectra in a `Vec`. Without it the crate is `no_std` and has
+# no dependency: every plan is made on tables the caller lends (`Product::new_in`, `cpu32_in`,
+# `cpu64_in`) and every call runs where it is made.
+std = ["dep:rayon"]
 # Either tier on a GPU: a `Product` where the caller's tuning asks (`Tuning::device_from`), and the
 # plans whose constructors name it (`Convolution::gpu32`, `SpectrumPlan::gpu64` and the rest).
-wgpu = ["dep:wgpu", "dep:pollster"]
+wgpu = ["std", "dep:wgpu", "dep:pollster"]
 # Products and convolutions of files (`Product::mul_files`, `Convolution::mul_files`): off by
 # default.
-files = ["dep:memmap2", "dep:libc"]
+files = ["std", "dep:memmap2", "dep:libc"]
 
 [dev-dependencies]
 rand = "0.8.5"
@@ -44,9 +51,24 @@ bigbits-ntt-old = { package = "bigbits-ntt", git = "https://github.com/AidanRS57
 lto = "thin"
 codegen-units = 1
 
+# The tools use the process's tables and the pool, so they are a build with `std`'s (as
+# `tests/no_heap.rs` is, by its own `cfg`): a build without it has `tests/no_std.rs`.
 [[bench]]
 name = "ntt"
 harness = false
+required-features = ["std"]
+
+[[example]]
+name = "api_tour"
+required-features = ["std"]
+
+[[example]]
+name = "tune"
+required-features = ["std"]
+
+[[example]]
+name = "pool_search"
+required-features = ["std"]
 
 [[example]]
 name = "out_of_ram"

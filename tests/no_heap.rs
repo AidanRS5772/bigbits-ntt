@@ -1,6 +1,10 @@
 //! A plan on lent tables takes nothing from the heap: every level of the API and both tiers, off the
 //! pool, as a caller with only the stack calls it. Through the public names alone, and in a binary of
 //! its own, because the count is the process's allocator's.
+//!
+//! A build with `std`'s: what a lent plan gives is held here to the plans on the process's tables.
+//! (`tests/no_std.rs` is the build without it.)
+#![cfg(feature = "std")]
 
 use bigbits_ntt::{Bound, Convolution, Product, Shape, Sign, SpectrumPlan, Tuning};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -85,7 +89,10 @@ fn the_count_sees_an_allocation() {
     let (a, mut out) = (limbs(3 << 9, 1), vec![0u64; 3 << 10]);
     for tuning in tiers() {
         let mut scratch = vec![0u64; Product::new(3 << 9, 3 << 9, &tuning).unwrap().scratch_len()];
-        assert!(allocations(|| Product::new(3 << 9, 3 << 9, &tuning).unwrap().sqr(&a, &mut out, &mut scratch)) > 0, "{tuning:?}");
+        let made = allocations(|| {
+            Product::new(3 << 9, 3 << 9, &tuning).unwrap().sqr(&a, &mut out, &mut scratch);
+        });
+        assert!(made > 0, "{tuning:?}");
     }
 }
 
@@ -99,17 +106,30 @@ fn products_on_lent_tables_take_no_heap() {
             let mut scratch = vec![DIRTY; cached.scratch_len().max(Product::new(la, la, &tuning).unwrap().scratch_len())];
             cached.mul(&a, &b, &mut want, &mut scratch);
             Product::new(la, la, &tuning).unwrap().sqr(&a, &mut want_sq, &mut scratch);
+            let want_top = want_sq.pop().unwrap();
+            // Shorter operands, which the plan made for these takes too: on plans made for them.
+            let (sa, sb) = (la - la / 3, lb - lb / 4);
+            let (mut want_short, mut want_short_sq) = (vec![DIRTY; sa + sb], vec![DIRTY; 2 * sa]);
+            Product::new(sa, sb, &tuning).unwrap().mul(&a[..sa], &b[..sb], &mut want_short, &mut scratch);
+            Product::new(sa, sa, &tuning).unwrap().sqr(&a[..sa], &mut want_short_sq, &mut scratch);
 
             let mut tables = vec![DIRTY; Product::table_len(la, lb, &tuning).unwrap().max(Product::table_len(la, la, &tuning).unwrap())];
-            let (mut got, mut got_sq) = (vec![DIRTY; la + lb], vec![DIRTY; 2 * la]);
+            // The product whole, and the square in its least limbs, its top limb returned.
+            let (mut got, mut got_sq, mut got_top) = (vec![DIRTY; la + lb], vec![DIRTY; 2 * la - 1], DIRTY);
+            let (mut got_short, mut got_short_sq, mut took) = (vec![DIRTY; sa + sb], vec![DIRTY; 2 * sa], false);
             let made = allocations(|| {
                 let product = Product::new_in(la, lb, &mut tables, &tuning).unwrap();
                 product.mul(&a, &b, &mut got, &mut scratch);
+                // The same plan and tables on the shorter operands, and on the shorter one squared.
+                took = product.takes(sa, sb) && product.takes(sa, sa);
+                product.mul(&a[..sa], &b[..sb], &mut got_short, &mut scratch);
+                product.sqr(&a[..sa], &mut got_short_sq, &mut scratch);
                 let square = Product::new_in(la, la, &mut tables, &tuning).unwrap();
-                square.sqr(&a, &mut got_sq, &mut scratch);
+                got_top = square.sqr(&a, &mut got_sq, &mut scratch);
             });
             assert_eq!(made, 0, "a product of {la} by {lb} limbs on lent tables allocated, {tuning:?}");
-            assert!(got == want && got_sq == want_sq && got.iter().any(|&limb| limb != DIRTY), "{la} by {lb} limbs, {tuning:?}");
+            assert!(got == want && (got_sq, got_top) == (want_sq, want_top) && got.iter().any(|&limb| limb != DIRTY), "{la} by {lb} limbs, {tuning:?}");
+            assert!(took && got_short == want_short && got_short_sq == want_short_sq, "{sa} by {sb} limbs on a plan made for {la} by {lb}, {tuning:?}");
         }
     }
 }

@@ -15,7 +15,7 @@ use super::twiddles::{
     NTTBackward,
 };
 use super::{gpu_here, join, placed, Device, Tuning};
-use std::marker::PhantomData;
+use core::marker::PhantomData;
 
 /// Whether a term adds or takes away.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,12 +70,17 @@ pub struct SpectrumPlan<'t> {
 
 impl SpectrumPlan<'static> {
     /// On the CPU, on the pool of 30-bit primes: five or six, each at the cheapest of its sizes from
-    /// `min_len` points, whose product holds `bound`.
+    /// `min_len` points, whose product holds `bound`. On the process's twiddle tables: in a build
+    /// with `std` (without it, [`cpu32_in`](SpectrumPlan::cpu32_in)).
+    #[cfg(feature = "std")]
     pub fn cpu32(min_len: usize, bound: Bound, tuning: &Tuning) -> Result<Self, NttError> {
         Self::on(true, min_len, bound, Device::Cpu, tuning)
     }
 
-    /// On the CPU, on the three 60-bit primes, at the least size from `min_len` points.
+    /// On the CPU, on the three 60-bit primes, at the least size from `min_len` points. On the
+    /// process's twiddle tables: in a build with `std` (without it,
+    /// [`cpu64_in`](SpectrumPlan::cpu64_in)).
+    #[cfg(feature = "std")]
     pub fn cpu64(min_len: usize, bound: Bound, tuning: &Tuning) -> Result<Self, NttError> {
         Self::on(false, min_len, bound, Device::Cpu, tuning)
     }
@@ -153,7 +158,7 @@ impl<'t> SpectrumPlan<'t> {
     /// holds while it lives. The process's cache is neither read nor grown, and a call that stays
     /// off the pool allocates nothing. Tables too short panic here.
     pub fn cpu32_in(min_len: usize, bound: Bound, tables: &'t mut [u64], tuning: &Tuning) -> Result<Self, NttError> {
-        let mut plan: SpectrumPlan<'t> = SpectrumPlan::cpu32(min_len, bound, tuning)?;
+        let mut plan: SpectrumPlan<'t> = SpectrumPlan::on(true, min_len, bound, Device::Cpu, tuning)?;
         plan.lent = Some(plan.plan.lend(tables, tuning));
         Ok(plan)
     }
@@ -163,7 +168,7 @@ impl<'t> SpectrumPlan<'t> {
     /// [`cpu32_in`](SpectrumPlan::cpu32_in)'s are. The tables are whole, whatever
     /// [`leaf_roots64`](Tuning::leaf_roots64).
     pub fn cpu64_in(min_len: usize, bound: Bound, tables: &'t mut [u64], tuning: &Tuning) -> Result<Self, NttError> {
-        let mut plan: SpectrumPlan<'t> = SpectrumPlan::cpu64(min_len, bound, tuning)?;
+        let mut plan: SpectrumPlan<'t> = SpectrumPlan::on(false, min_len, bound, Device::Cpu, tuning)?;
         plan.lent = Some(plan.plan.lend(tables, tuning));
         Ok(plan)
     }
@@ -257,7 +262,7 @@ impl<'t> SpectrumPlan<'t> {
             s.reach
         );
         if let Some(fault) = s.fault {
-            return Err(NttError::Device(fault));
+            return Err(device_error(fault));
         }
         if s.fresh || len == 0 {
             for limbs in [lo, mid, hi] {
@@ -269,7 +274,7 @@ impl<'t> SpectrumPlan<'t> {
         let t = &self.tuning;
         let words = match words {
             Words::Host(words) => words,
-            Words::Device(store) => return device::invert(self, store, (deg, wide), from, [lo, mid, hi]).map_err(NttError::Device),
+            Words::Device(store) => return device::invert(self, store, (deg, wide), from, [lo, mid, hi]).map_err(device_error),
         };
         match self.plan {
             Plan::Pool(sizes) => {
@@ -375,6 +380,23 @@ fn points32_of<'a>(words: &'a [u64], sizes: &NttSizes) -> &'a [u32] {
 /// assert_eq!((lo, mid, hi), ([900, 600, 100], [0; 3], [0; 3]));
 /// # Ok::<(), bigbits_ntt::NttError>(())
 /// ```
+// What a device says of a fault. A build without `std` has no device and no `String`: there a fault
+// has no value, so no spectrum holds one.
+#[cfg(feature = "std")]
+type Fault = std::string::String;
+#[cfg(not(feature = "std"))]
+#[derive(Clone, Debug)]
+enum Fault {}
+
+#[cfg(feature = "std")]
+fn device_error(fault: Fault) -> NttError {
+    NttError::Device(fault)
+}
+#[cfg(not(feature = "std"))]
+fn device_error(fault: Fault) -> NttError {
+    match fault {}
+}
+
 pub struct Spectrum<'a> {
     plan: &'a SpectrumPlan<'a>,
     words: Words<'a>,
@@ -386,11 +408,11 @@ pub struct Spectrum<'a> {
     // Nothing yet: words not read.
     fresh: bool,
     // The device's first fault, returned by `invert`.
-    fault: Option<String>,
+    fault: Option<Fault>,
 }
 
-impl std::fmt::Debug for Spectrum<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Spectrum<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "Spectrum {{ reach: {}, deg: {}, fresh: {}, fault: {:?} }}", self.reach, self.deg, self.fresh, self.fault)
     }
 }
@@ -425,14 +447,15 @@ pub struct DeviceStorage {
     spectrum: super::gpu::DeviceSpectrum,
 }
 
-impl std::fmt::Debug for DeviceStorage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for DeviceStorage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "DeviceStorage {{ plan: {:?} }}", self.plan)
     }
 }
 
-/// What a spectrum lives in: host words a CPU plan's caller lends (`&mut [u64]`, `&mut Vec<u64>` or
-/// `&mut [u64; N]`, [`SpectrumPlan::spectrum_len`] words), or a GPU plan's [`DeviceStorage`]. Taken
+/// What a spectrum lives in: host words a CPU plan's caller lends (`&mut [u64]`, `&mut [u64; N]` or,
+/// in a build with `std`, `&mut Vec<u64>`: [`SpectrumPlan::spectrum_len`] words), or a GPU plan's
+/// [`DeviceStorage`]. Taken
 /// by [`SpectrumPlan::forward`] and [`SpectrumPlan::zeroed`]; implemented for those alone.
 pub trait SpectrumStorage<'a>: storage::Lent<'a> {}
 
@@ -453,7 +476,8 @@ impl<'a> storage::Lent<'a> for &'a mut [u64] {
     }
 }
 
-impl<'a> storage::Lent<'a> for &'a mut Vec<u64> {
+#[cfg(feature = "std")]
+impl<'a> storage::Lent<'a> for &'a mut std::vec::Vec<u64> {
     fn words(self) -> Words<'a> {
         Words::Host(self)
     }
@@ -1250,19 +1274,19 @@ mod device {
         Err(NttError::NoDevice)
     }
 
-    pub(super) fn forward(_: &SpectrumPlan<'_>, _: &[u64], _: &DeviceStorage) -> Result<(), String> {
+    pub(super) fn forward(_: &SpectrumPlan<'_>, _: &[u64], _: &DeviceStorage) -> Result<(), Fault> {
         unreachable!("a GPU plan without the `wgpu` feature")
     }
 
-    pub(super) fn term(_: &SpectrumPlan<'_>, _: &DeviceStorage, _: &DeviceStorage, _: &DeviceStorage, _: Term) -> Result<(), String> {
+    pub(super) fn term(_: &SpectrumPlan<'_>, _: &DeviceStorage, _: &DeviceStorage, _: &DeviceStorage, _: Term) -> Result<(), Fault> {
         unreachable!("a GPU plan without the `wgpu` feature")
     }
 
-    pub(super) fn times(_: &SpectrumPlan<'_>, _: &DeviceStorage, _: Option<&DeviceStorage>) -> Result<(), String> {
+    pub(super) fn times(_: &SpectrumPlan<'_>, _: &DeviceStorage, _: Option<&DeviceStorage>) -> Result<(), Fault> {
         unreachable!("a GPU plan without the `wgpu` feature")
     }
 
-    pub(super) fn invert(_: &SpectrumPlan<'_>, _: &DeviceStorage, _: (u32, bool), _: usize, _: [&mut [u64]; 3]) -> Result<(), String> {
+    pub(super) fn invert(_: &SpectrumPlan<'_>, _: &DeviceStorage, _: (u32, bool), _: usize, _: [&mut [u64]; 3]) -> Result<(), Fault> {
         unreachable!("a GPU plan without the `wgpu` feature")
     }
 }

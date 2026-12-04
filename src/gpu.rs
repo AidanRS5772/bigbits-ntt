@@ -2752,8 +2752,8 @@ fn spread(limbs: &[u8], out: [&mut [u64]; 3]) {
 fn land(limbs: &[u8], out: Out<'_>) {
     match out {
         Out::Split(out) => spread(limbs, out),
-        Out::Carried(out) => {
-            let len = out.len() - 1;
+        Out::Carried(out, top) => {
+            let len = out.len();
             let (lo, rest) = limbs[..24 * len].split_at(8 * len);
             let (mid, hi) = rest.split_at(8 * len);
             let (lo, mid, hi) = (lo.as_chunks::<8>().0, mid.as_chunks::<8>().0, hi.as_chunks::<8>().0);
@@ -2761,7 +2761,7 @@ fn land(limbs: &[u8], out: Out<'_>) {
             for (limb, ((&lo, &mid), &hi)) in out.iter_mut().zip(lo.iter().zip(mid).zip(hi)) {
                 *limb = carry.step([u64::from_le_bytes(lo), u64::from_le_bytes(mid), u64::from_le_bytes(hi)]);
             }
-            out[len] = carry.top();
+            *top = carry.top();
         }
     }
 }
@@ -3264,20 +3264,20 @@ fn product_rows64(rows: &Rows64, a: &[u64], b: Option<&[u64]>, mut out: Out<'_>,
         }
         let landing = match (&mut out, spare) {
             (Out::Split([lo, mid, hi]), _) => Landing::Apart([&mut **lo, &mut **mid, &mut **hi]),
-            (Out::Carried(limbs), Some(spare)) => {
+            (Out::Carried(limbs, _), Some(spare)) => {
                 let (mid, rest) = spare.split_at_mut(len);
                 Landing::Apart([&mut limbs[..len], mid, &mut rest[..len]])
             }
-            (Out::Carried(limbs), None) => Landing::Over(&mut limbs[..len]),
+            (Out::Carried(limbs, _), None) => Landing::Over(&mut limbs[..len]),
         };
         rows.finish(gpu, state, &mut xs, [column(0), column(1), column(2)], landing)
     })?;
-    if let Out::Carried(limbs) = out {
+    if let Out::Carried(limbs, top) = out {
         let (mut carry, mid, hi) = (Carry::default(), &scratch[..len], &scratch[hi_at..hi_at + len]);
-        for (limb, (&mid, &hi)) in limbs[..len].iter_mut().zip(mid.iter().zip(hi)) {
+        for (limb, (&mid, &hi)) in limbs.iter_mut().zip(mid.iter().zip(hi)) {
             *limb = carry.step([*limb, mid, hi]);
         }
-        limbs[len] = carry.top();
+        *top = carry.top();
     }
     Ok(())
 }

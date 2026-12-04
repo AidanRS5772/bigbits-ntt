@@ -124,7 +124,7 @@ fn main() {
         "{limbs} limbs an operand on {}: operands {:.2} GiB, product {:.2} GiB, scratch {:.2} GiB, in {}",
         if cpu { "the CPU" } else { "the device" },
         gib(2 * limbs),
-        gib(plan.out_len()),
+        gib(2 * limbs),
         gib(plan.scratch_len()),
         dir.display()
     );
@@ -139,7 +139,7 @@ fn main() {
     if has("--ram") || has("--ram-only") {
         let (av, bv) = (words_of(&pa), words_of(&pb));
         let mut s = vec![0u64; plan.scratch_len()];
-        let mut out = vec![0u64; plan.out_len()];
+        let mut out = vec![0u64; 2 * limbs];
         let start = Instant::now();
         plan.mul(&av, &bv, &mut out, &mut s);
         println!("in memory {:.2} s", start.elapsed().as_secs_f64());
@@ -185,7 +185,7 @@ fn main() {
     if has("--exact") {
         let cpu_t = Tuning::preset(1).with_wide(Some(0));
         let exact = Product::new(limbs, limbs, &cpu_t).unwrap();
-        let mut out = vec![0u64; exact.out_len()];
+        let mut out = vec![0u64; 2 * limbs];
         exact.mul(&words_of(&pa), &words_of(&pb), &mut out, &mut vec![0u64; exact.scratch_len()]);
         assert!(out == words_of(&pab), "the limbs differ from the CPU's in memory");
         println!("every limb the CPU's in memory");

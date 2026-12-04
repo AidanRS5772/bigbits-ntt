@@ -59,25 +59,39 @@ fn tunings() {
     assert!(Tuning::NAMES.iter().all(|name| mine.named(name).is_some() || mine.named(&format!("{name}.least")).is_some()));
 }
 
-// 1. A product of two big integers: `a.len() + b.len()` limbs, carried. The tier (30-bit or 60-bit
-// primes) and, built with `wgpu`, the device (from the tuning's `device_from`) are the crate's.
+// 1. A product of two big integers: `a.len() + b.len()` limbs, carried, in at least one fewer. The
+// tier (30-bit or 60-bit primes) and, built with `wgpu`, the device (from the tuning's `device_from`)
+// are the crate's.
 fn product(a: &[u64], b: &[u64]) -> Result<(), NttError> {
+    let whole = schoolbook(a, b);
     let product = Product::new(a.len(), b.len(), &Tuning::default())?;
-    let mut out = vec![0u64; product.out_len()];
     let mut scratch = vec![0u64; product.scratch_len()];
-    product.mul(a, b, &mut out, &mut scratch);
-    assert!(out == schoolbook(a, b));
+    // In the least limbs, `out_len` (`a.len() + b.len() - 1`), the top limb is returned.
+    let mut out = vec![0u64; product.out_len()];
+    let top = product.mul(a, b, &mut out, &mut scratch);
+    assert!(out == whole[..product.out_len()] && top == whole[product.out_len()]);
+    // In more it is written after them, zeros after it, and 0 is returned.
+    let mut out = vec![u64::MAX; a.len() + b.len() + 2];
+    assert!(product.mul(a, b, &mut out, &mut scratch) == 0);
+    assert!(out[..whole.len()] == whole && out[whole.len()..] == [0, 0]);
     // A square: a plan of one length twice.
     let square = Product::new(a.len(), a.len(), &Tuning::default())?;
-    let mut out = vec![0u64; square.out_len()];
+    let mut out = vec![0u64; 2 * a.len()];
     square.sqr(a, &mut out, &mut vec![0u64; square.scratch_len()]);
     assert!(out == schoolbook(a, a));
+    // A plan takes every pair of lengths its transforms hold, so one made for the longest operands
+    // serves the shorter ones, in its own scratch and at its own cost: `takes` says which.
+    let (short_a, short_b) = (&a[..a.len() / 2], &b[..b.len() - 1]);
+    assert!(product.takes(short_a.len(), short_b.len()) && !product.takes(3 * a.len(), 3 * b.len()));
+    let mut out = vec![0u64; short_a.len() + short_b.len()];
+    product.mul(short_a, short_b, &mut out, &mut scratch);
+    assert!(out == schoolbook(short_a, short_b));
     // The 60-bit primes inside the 30-bit tier's reach, on the pool, from `wide`.
     let wide = Tuning::preset(rayon::current_num_threads()).with_wide(Some(0));
     let product = Product::new(a.len(), b.len(), &wide)?;
-    let mut out = vec![0u64; product.out_len()];
+    let mut out = vec![0u64; a.len() + b.len()];
     product.mul(a, b, &mut out, &mut vec![0u64; product.scratch_len()]);
-    assert!(out == schoolbook(a, b));
+    assert!(out == whole);
     println!("Product: {} by {} limbs, both tiers, and a square", a.len(), b.len());
     Ok(())
 }
@@ -94,6 +108,12 @@ fn convolutions(a: &[u64], b: &[u64]) -> Result<(), NttError> {
     let mut tables = vec![0u64; Convolution::table_len32(shape)?];
     let lent = Convolution::cpu32_in(shape, &mut tables, &t)?;
     assert!(convolved(&lent, a, b)? == want);
+    // A linear plan takes shorter sequences too, into its own `len` coefficients: zeros past theirs.
+    let (short_a, short_b) = (&a[..a.len() / 2], &b[..b.len() - 1]);
+    assert!(lent.takes(short_a.len(), short_b.len()) && !lent.takes(a.len() + 1, b.len()));
+    let mut short = coefficients(short_a, short_b, None);
+    short.resize(lent.len(), [0; 3]);
+    assert!(convolved(&lent, short_a, short_b)? == short);
     // Mod z^n - 1, every prime at the same n: the least n the tier takes at or above a length.
     let n = Convolution::cyclic_len32(1500)?;
     let cyclic = Convolution::cpu32(Shape::Cyclic { n }, &t)?;
@@ -206,7 +226,7 @@ fn lent_tables(a: &[u64], b: &[u64]) -> Result<(), NttError> {
     for t in [t, t.with_wide(Some(0))] {
         let mut tables = vec![0u64; Product::table_len(a.len(), b.len(), &t)?];
         let product = Product::new_in(a.len(), b.len(), &mut tables, &t)?;
-        let mut out = vec![0u64; product.out_len()];
+        let mut out = vec![0u64; a.len() + b.len()];
         product.mul(a, b, &mut out, &mut vec![0u64; product.scratch_len()]);
         assert!(out == schoolbook(a, b));
     }
@@ -293,7 +313,8 @@ fn on_the_stack<const N: usize>() -> Result<(), NttError> {
     let mut scratch = Words::<N, { Product::SCRATCH_SLOPE }, { Product::SCRATCH_EXTRA }>::new();
     let mut out = [[0u64; N]; 2];
     let product = Product::new_in(N, N, tables.words(), &Tuning::preset(1))?;
-    // Scratch may be longer than `scratch_len`; `out` is exactly `out_len`, which is 2 N.
+    // Scratch may be longer than `scratch_len`, and `out` than `out_len`, which is 2 N - 1: in 2 N
+    // limbs the product is whole.
     product.mul(&a, &b, out.as_flattened_mut(), scratch.words());
     assert!(out.as_flattened() == schoolbook(&a, &b));
     println!("Product: {N} by {N} limbs with tables, scratch and limbs on the stack");

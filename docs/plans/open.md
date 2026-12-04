@@ -14,6 +14,13 @@ so anything here that a caller would see waits on that.
   `+avx2` alone is the answer where AVX2 wins). x86-64's presets and cost table are the i7's,
   an AVX2 machine.
 - **WebAssembly is timed only under V8 on the M1.**
+- **The build without `std` has run only on targets that have it** (x86-64 Linux, and checked
+  for AArch64 and wasm32): no bare-metal target is installed on either machine. Known ahead:
+  NEON is taken by `target_arch = "aarch64"` alone (18 places), so
+  `aarch64-unknown-none-softfloat`, which has no NEON, does not build until those ask
+  `target_feature = "neon"` too; and `x86_64-unknown-none` has no SSE unless the build turns it
+  on, where the wrappers' `#[target_feature]` and what the CPU is asked (`field::cpu`) want a
+  look on the first such build.
 
 ## The CPU tiers
 

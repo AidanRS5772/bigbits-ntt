@@ -4,14 +4,17 @@
 primes under 2^30 in SIMD lanes and mod three primes under 2^60 on whole 64-bit limbs, with the
 CRT, behind two levels of plans (`Product`; `Convolution` and `SpectrumPlan`). Either tier also
 runs on a GPU (`wgpu` feature) and from files past memory (`files` feature). The caller lends
-every buffer.
+every buffer. Without the default `std` feature the crate is `no_std`, with no dependency: plans
+on lent tables, every call where it is made.
 
 **The API and feature set are final for now** (the user's word, 2026-11-30): nothing a caller sees
 changes, but what the user changes (2026-12-01: `Tuning`'s public fields narrowed to the 15 that
 differ by machine; 2026-12-02: lent tables on every level and tier, every buffer's linear bound
 as constants, `Option` thresholds; 2026-12-03: the public slopes doubled, a limb of each of two
-operands). Internals still change: kernels, backends, structure, the
-GPU's move to CubeCL.
+operands, a `Product`'s limbs at least a + b - 1 with its top limb returned, a plan taking
+every length its transforms hold, and the `std` feature, without which the crate is `no_std`).
+Internals still
+change: kernels, backends, structure, the GPU's move to CubeCL.
 
 ## Where the detail is
 
@@ -45,6 +48,7 @@ don't chase a slow 16- or 64-point call.
 cargo test                                         # src/tests.rs; NEON on the M1, AVX2 (detected) on the i7
 cargo test --release                               # no debug_asserts
 cargo test --test no_heap                          # lent plans allocate nothing (in `cargo test` too)
+cargo test --no-default-features --test no_std     # the crate `no_std`, held to the build with `std`
 cargo test --features files                        # tests::files
 cargo test --features wgpu device                  # the GPU, both tiers
 cargo test --doc                                   # rustdoc and README examples
@@ -66,7 +70,8 @@ WebAssembly, the profiles, `profile_one`, A/B comparisons and the tuner are in t
   `usize` is 32 bits: shifts stay under 32.
 - Rust 1.95 (the i7 has 1.99, whose clippy is clean too), no `rust-toolchain`. **`cargo clippy` is
   clean on every target and feature set**
-  (aarch64 ± `files,wgpu`, x86-64, wasm32 ± `simd128`); keep it so. Where a lint's rewrite slowed a
+  (aarch64 ± `files,wgpu`, x86-64, wasm32 ± `simd128`, each with and without `std`:
+  `--no-default-features`); keep it so. Where a lint's rewrite slowed a
   kernel, an `#[allow]` says what was measured. `cargo fmt` is not a gate: don't run it over the
   crate in an unrelated change.
 - README examples are doctests (`ReadmeDoctests` in `lib.rs`): a non-Rust fence needs its language.
@@ -78,7 +83,7 @@ WebAssembly, the profiles, `profile_one`, A/B comparisons and the tuner are in t
 | `src/` | Holds |
 |---|---|
 | `lib.rs` | the public names; `Tuning` (`tuning!`: each field's doc, range, getter, setter, `pub` or the crate's own); `placed`; `join` |
-| `field.rs` | primes (`ntt_pool!`, `P1`..`P8`, `Q1`..`Q3`) and their constants; the 30-bit policy (`Reduce`, `Lazy`, `Rounded`, `Red`); `Lanes`/`Lanes64` backends; `by_arch!`, `on_lanes64`; `Flag`/`typed!` |
+| `field.rs` | primes (`ntt_pool!`, `P1`..`P8`, `Q1`..`Q3`) and their constants; the 30-bit policy (`Reduce`, `Lazy`, `Rounded`, `Red`); `Lanes`/`Lanes64` backends; `by_arch!`, `on_lanes64`, `cpu` (what an x86-64 CPU has, asked of it); `Flag`/`typed!` |
 | `twiddles.rs` | tables: the process's caches, and those built in lent memory (`SliceNTTTwidles`, `SliceNTTTwidles64`, `Lent`) |
 | `transform.rs` | `transform32`/`64`, every kernel, `stretches`, `steps64`, the tools' reduced transforms and reorderings |
 | `convolution.rs` | load, forward, pointwise, backward; `Product`, `Convolution`, `Shape`, `plan`, `product_on` |
@@ -90,8 +95,9 @@ WebAssembly, the profiles, `profile_one`, A/B comparisons and the tuner are in t
 | `files.rs` | the `files` feature |
 | `tests.rs`, `profile.rs` | the tests; the `#[ignore]`d timings |
 
-`examples/`: `api_tour`, `tune`, `pool_search`, `out_of_ram`. `tests/no_heap.rs`: the one
-integration test, a binary of its own for its counting allocator. `scripts/`: `snap.sh`, `ab.py`,
+`examples/`: `api_tour`, `tune`, `pool_search`, `out_of_ram`. `tests/no_heap.rs`: a binary of
+its own for its counting allocator. `tests/no_std.rs`: the public names a build without `std`
+has, run against either build. `scripts/`: `snap.sh`, `ab.py`,
 `preset-check.sh`, `cost-table.py`, `wasi-run.mjs`.
 
 Flow: `field` → `twiddles` → `transform` → `convolution` → `crt`, with `size` choosing primes and
@@ -113,6 +119,19 @@ both carries none (`Product`); a name one tier alone has keeps its own (`NttSize
   takes a lazy word.
 - **The caller lends all memory** (scratch, spectrum storage, scratch files). No allocating forms
   without asking.
+- **A plan takes every length its transforms hold, not only those it was made for** (the user's
+  choice, 2026-12-03, over a cache for a caller without `std`: the plan is what is kept and
+  passed on). `Plan::holds` is the whole rule (no coefficient wraps in the least transform, and
+  the primes hold the shorter operand's terms), `Product::takes` and `Convolution::takes` say it,
+  and every call asserts it in release. Tables and scratch are the plan's whatever the operands;
+  a linear `Convolution` keeps its `len` outputs, zeros past the call's own. A new plan or call
+  takes lengths by this rule, and no cache or table-sharing goes in for a caller who can keep
+  the plan.
+- **A `Product`'s `out` is at least a + b - 1 limbs of the call's own operands** (the user's
+  choice, 2026-12-03: BigBits' own contract; `out_len` is that for the lengths the plan was made
+  for). Given just those, `mul` and `sqr` return the top limb; given more, they
+  write it after them, zeros after it, and return 0. Inside, the top limb is apart from the
+  limbs (`Out::Carried`'s second) on the CPU and the GPU. The file calls write a + b words.
 - **Every level and both tiers have a form on lent twiddle tables** (the user's rule, 2026-12-02,
   for callers with only the stack): `Product::new_in`, `Convolution::cpu32_in`/`cpu64_in`,
   `SpectrumPlan::cpu32_in`/`cpu64_in`, each with its `table_len`. A new plan or tier gets one.
@@ -134,6 +153,18 @@ both carries none (`Product`); a name one tier alone has keeps its own (`NttSize
   itself runs: keep those one implementation), and are what a caller sees: changing a number is
   the user's. A new buffer gets its pair, its row in `test_plans_are_within_their_linear_bounds`
   and in the README's table.
+- **Without `std` the crate is `no_std`** (the user's requirement, 2026-12-03, for BigBits: not
+  only no heap). `std` is a default feature; `wgpu` and `files` turn it on; without it there is
+  no dependency. What is `std`'s, each behind `#[cfg(feature = "std")]`: the process's caches
+  and the constructors on them (`Product::new`, `cpu32`, `cpu64`: the `_in` forms go through
+  `Product::made` and `on`, never through those), rayon (`placed_past` and `join` run where they
+  are without it), `NttError::Device` and `Io`, a spectrum in a `Vec`, the short 60-bit tables'
+  buffer (`LEAF_ROOTS`), `dev`'s cached names, the unit tests, `tests/no_heap.rs`, the examples
+  and the bench (a test is gated in its own file, not the manifest: `scripts/snap.sh` copies no
+  `tests/`). **Code outside those names `core::`, never `std::`**, and takes no `Vec`, `String`
+  or `Box`: a path a lent plan runs is the same code in both builds. `tests/no_std.rs` holds the two builds to one
+  digest of every word; **a call a lent plan can make goes there too**. The doc examples are the
+  build with `std`'s (`cargo test --no-default-features` fails in them: run `--test no_std`).
 - `Twidles` in table names is the name, not a typo.
 
 **BigBits** (`../BigBits`) is the one user and does not build against this crate yet: it is pinned
@@ -173,8 +204,13 @@ one.
 
 - **Lanes are the build's**: `Vector`/`Vector64` are `cfg` aliases (NEON, `Wasm`,
   `Avx512`/`Avx2`, one lane), and `by_arch!`/`on_lanes64` decide nothing at run time, except on
-  x86-64 built without AVX2 (`is_x86_feature_detected!`, `#[target_feature]` wrappers) and in test
-  builds (`cap_lanes`). No lane cap in a caller's build.
+  x86-64 built without AVX2 (`field::cpu`, `#[target_feature]` wrappers) and in test builds
+  (`cap_lanes`). No lane cap in a caller's build.
+- **A generic x86-64 build asks the CPU by `core` alone** (the user's change, 2026-12-03, for a
+  build without `std`): `field::cpu` reads CPUID and XCR0 once, bit for bit what `std`'s
+  `is_x86_feature_detected!` reads, and the wrappers are sound by what it finds. A feature a
+  wrapper enables is asked for there with all `#[target_feature]` takes it to bring (AVX-512F
+  with FMA and F16C), and `test_the_cpu_is_asked_as_std_asks` holds the answers to `std`'s.
 - Generic x86-64 compiles only what inlines into a wrapper, so: a kernel and all it calls is
   `#[inline(always)]`, with no closures holding vector work (`Kernel64::run` and below too); hot
   code outside `by_arch!`/`on_lanes64` is baseline x86-64; `Avx2`/`Avx512` exist only in their
@@ -199,7 +235,7 @@ one.
 
 ### Tables and caches (`docs/design/cpu.md` 2.5, 3.5)
 
-One `RwLock` cache a prime for the process: find tables under the read lock, build what is
+In a build with `std`, one `RwLock` cache a prime for the process: find tables under the read lock, build what is
 missing under the write lock, hold no lock on return. **Never hold one across a transform**: a
 thread blocked in a rayon join can run another transform that needs the same cache. So the
 cache's own build is never joined (`fill_core64`); only a lent plan's is (`fill_core64_cut`). Caches are
@@ -220,8 +256,9 @@ never freed (80 bytes a limb of the largest operand on the 30-bit tier, 96 on th
   (`Tuning::splits`, `core_splits`, no core under 256 points); other passes are cut by `stretches`
   with a `Cut` (`cut_light`, `cut_stage`, `cut_core`, `cut_crt`, `cut_last`). `cut_last` stays
   apart from `cut_light`: nothing follows it, and cut as finely as a load it was 12 to 15% slower.
-- Rayon is asked four things, all in `lib.rs`: `join`, `scope`, whether this is a pool thread,
-  whether the pool is one thread. A caller-supplied pool would replace exactly these.
+- Rayon is asked four things, all in `lib.rs` and all behind `std`: `join`, `scope`, whether this
+  is a pool thread, whether the pool is one thread. A caller-supplied pool would replace exactly
+  these. Without `std` nothing is asked: every call runs where it is, unsplit.
 - **Code under a public call splits by the tuning it is handed** (tests calling it directly pass
   `SPLIT`).
 
@@ -288,7 +325,7 @@ big-endian targets.
 - **Sizes that reach a path are listed by hand** (`SHORT_LEAF`, `FINE`, `TRIP9`, the 7·2^k and
   composite sizes).
 - A new public entry goes in `works()`; a call a lent plan can make goes in `tests/no_heap.rs`
-  too. GPU tests print "NOT checked" with no adapter.
+  and `tests/no_std.rs` too. GPU tests print "NOT checked" with no adapter.
 - After restoring a file a planted fault changed, `touch` it, or cargo keeps the faulted build.
 
 ## Tried and dropped (`docs/design/history.md`)

@@ -128,7 +128,10 @@ ran from files on an 8 GB M1 in 44 to 51 s (`examples/out_of_ram.rs`).
 carried in every way it holds one: straight from the mapped coefficients into the limbs where it
 is held whole; from mid and hi landed at the scratch's start where it is held as rows; and out of
 core from each batch's limbs, written over the residues it was gathered from. On the M1 that took
-0.92 to 0.95 of the time of landing three limbs a coefficient and carrying after.
+0.92 to 0.95 of the time of landing three limbs a coefficient and carrying after. The limb owed
+past the last coefficient's, the product's top, is handed back beside the limbs in each of the
+three, as the CPU's is: where it goes is `Product`'s (returned, or written where its caller lent
+the room).
 
 ## 6. Spectra on the device
 

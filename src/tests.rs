@@ -688,6 +688,25 @@ fn test_vector_lanes_agree_with_one() {
     println!("kernels run on: {}", lanes_in_use());
 }
 
+// What the crate finds asking the CPU by `core` alone (`field::cpu`) against what `std` finds: the
+// same answer for each of the three, which is what the AVX2 and AVX-512 wrappers are sound by. A build
+// with AVX2 compiled in asks nothing.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[test]
+fn test_the_cpu_is_asked_as_std_asks() {
+    let found = cpu::found();
+    assert!(found != 0 && cpu::found() == found, "the CPU asked twice: {found:#x}, then {:#x}", cpu::found());
+    let asked = [
+        ("AVX2", cpu::AVX2, std::is_x86_feature_detected!("avx2")),
+        ("AVX-512F", cpu::AVX512F, std::is_x86_feature_detected!("avx512f")),
+        ("AVX-512DQ", cpu::AVX512DQ, std::is_x86_feature_detected!("avx512dq")),
+    ];
+    for (name, bit, std_has) in asked {
+        assert!((found & bit != 0) == std_has, "{name}: the crate found {}, std {std_has}", found & bit != 0);
+        println!("{name}: {}", if std_has { "found, as std finds it" } else { "not found, as std finds none" });
+    }
+}
+
 fn load_one_lane<P: NTTPrime32>(src: &[u64], dst: &mut [u32]) {
     let rest = load_head::<P>(src, dst);
     if !rest.is_empty() {
@@ -1610,44 +1629,178 @@ fn test_products_match_schoolbook() {
     }
 }
 
-// `Product` against schoolbook on both tiers, with dirty limbs and scratch.
+// `Product` against schoolbook on both tiers, with dirty limbs and scratch, in every length of `out`:
+// the least, whose top limb is returned, and longer ones, which hold it with zeros after.
 #[test]
 fn test_products_carry_into_their_limbs() {
     let mut rng = StdRng::seed_from_u64(0x9ca7);
     let limb = edge_limb;
-    let run = |a: &[u64], b: Option<&[u64]>, t: &Tuning| {
+    // The limbs and what was returned, in `out_len` limbs and `spare` more.
+    let run = |a: &[u64], b: Option<&[u64]>, spare: usize, t: &Tuning| {
         let lb = b.map_or(a.len(), |b| b.len());
         let product = Product::new(a.len(), lb, t).unwrap();
-        assert_eq!(product.out_len(), a.len() + lb);
-        let mut out = vec![0xdead_beef_dead_beef; product.out_len()];
+        assert_eq!(product.out_len(), a.len() + lb - 1);
+        let mut out = vec![0xdead_beef_dead_beef; product.out_len() + spare];
         let mut scratch = vec![0x5ca7_c4ed_5ca7_c4ed; product.scratch_len()];
-        match b {
+        let top = match b {
             Some(b) => product.mul(a, b, &mut out, &mut scratch),
             None => product.sqr(a, &mut out, &mut scratch),
+        };
+        (out, top)
+    };
+    let check = |a: &[u64], b: Option<&[u64]>, t: &Tuning| {
+        let mut want = schoolbook(a, b.unwrap_or(a));
+        let len = want.len() - 2;
+        assert_eq!(want[len + 1], 0);
+        want.resize(len + 5, 0);
+        let (limbs, top) = run(a, b, 0, t);
+        assert!(limbs == want[..len] && top == want[len], "{} by {:?} limbs in the least, {t:?}", a.len(), b.map(<[u64]>::len));
+        for spare in [1, 2, 5] {
+            let (limbs, top) = run(a, b, spare, t);
+            assert!(limbs == want[..len + spare] && top == 0, "{} by {:?} limbs in {spare} more, {t:?}", a.len(), b.map(<[u64]>::len));
         }
-        out
+        want[len]
     };
-    let want = |a: &[u64], b: &[u64]| {
-        let full = schoolbook(a, b);
-        assert_eq!(full[a.len() + b.len()], 0);
-        full[..a.len() + b.len()].to_vec()
-    };
+    let mut tops = 0;
     for (round, &(la, lb)) in PRODUCT_SHAPES.iter().enumerate() {
         let ones = round % 4 == 3;
         let a: Vec<u64> = (0..la).map(|_| if ones { u64::MAX } else { limb(&mut rng) }).collect();
         let b: Vec<u64> = (0..lb).map(|_| if ones { u64::MAX } else { limb(&mut rng) }).collect();
         for t in [SERIAL, ON_POOL, SERIAL.with_wide(Some(0)), ON_POOL.with_wide(Some(0))] {
-            assert_eq!(run(&a, Some(&b), &t), want(&a, &b), "{la} by {lb} limbs, {t:?}");
-            assert_eq!(run(&a, None, &t), want(&a, &a), "{la} limbs squared, {t:?}");
+            tops += (check(&a, Some(&b), &t) != 0) as usize + (check(&a, None, &t) != 0) as usize;
         }
     }
+    assert!(tops >= PRODUCT_SHAPES.len(), "only {tops} products had a top limb to return");
     for (la, lb) in [(0, 0), (0, 5), (3, 0)] {
         let product = Product::new(la, lb, &SERIAL).unwrap();
         let mut out = vec![7u64; la + lb];
-        product.mul(&vec![1; la], &vec![1; lb], &mut out, &mut []);
-        assert!(product.scratch_len() == 0 && out.iter().all(|&l| l == 0), "{la} by {lb} limbs");
+        let top = product.mul(&vec![1; la], &vec![1; lb], &mut out, &mut []);
+        assert!(product.scratch_len() == 0 && product.out_len() == 0 && top == 0 && out.iter().all(|&l| l == 0), "{la} by {lb} limbs");
+        assert_eq!(product.mul(&vec![1; la], &vec![1; lb], &mut [], &mut []), 0);
     }
     assert!(matches!(Product::new(usize::MAX / 2, usize::MAX / 2, &SERIAL), Err(NttError::TooLarge { .. })));
+}
+
+// Limbs shorter than a product's least are refused, in release too.
+#[test]
+#[should_panic(expected = "a product of at least 12 limbs was given 11 to write")]
+fn test_a_product_refuses_limbs_under_its_least() {
+    let product = Product::new(9, 4, &SERIAL).unwrap();
+    product.mul(&[1; 9], &[1; 4], &mut [0; 11], &mut vec![0; product.scratch_len()]);
+}
+
+// A plan multiplies operands of every length its transforms hold, whatever lengths it was made for, on
+// the process's tables and on lent ones, on both tiers: its own lengths, shorter ones, an empty
+// operand, and longer ones up to the last coefficient its least transform holds, where the next is
+// refused. Against schoolbook, random limbs and all ones, in the least limbs and in more.
+#[test]
+fn test_a_plan_takes_every_length_it_holds() {
+    let mut rng = StdRng::seed_from_u64(0x7a4e5);
+    let (mut past, mut squares) = (0, 0);
+    for (round, &(la, lb)) in [(1usize, 1usize), (40, 9), (129, 127), (333, 300), (500, 461), (600, 40), (1100, 1000)].iter().enumerate() {
+        for t in [SERIAL, ON_POOL, SERIAL.with_wide(Some(0)), ON_POOL.with_wide(Some(0))] {
+            // The coefficients its least transform holds.
+            let n = match plan(la, lb, &t).unwrap() {
+                Plan::Pool(sizes) => *sizes.sizes().iter().min().unwrap(),
+                Plan::Wide(n) => n,
+            };
+            assert!(n >= la + lb - 1);
+            past += (n > la + lb - 1) as usize;
+            let mut tables = vec![DIRTY; Product::table_len(la, lb, &t).unwrap()];
+            let cached = Product::new(la, lb, &t).unwrap();
+            let lent = Product::new_in(la, lb, &mut tables, &t).unwrap();
+            let mut scratch = vec![DIRTY; cached.scratch_len()];
+            assert_eq!(lent.scratch_len(), cached.scratch_len());
+
+            let own = [(la, lb), (lb, la), (la, 1), (1, lb), (la - la / 3, lb - lb / 2), (rng.gen_range(1..=la), rng.gen_range(1..=lb))];
+            // The last coefficient it holds, cut three ways.
+            let edge = [(n, 1), (1, n), (n - n / 2, n / 2 + 1), (n - n / 3, n / 3 + 1)];
+            for (at, &(x, y)) in own.iter().chain(&edge).enumerate() {
+                let ones = (round + at) % 3 == 2;
+                let a: Vec<u64> = (0..x).map(|_| if ones { u64::MAX } else { edge_limb(&mut rng) }).collect();
+                let b: Vec<u64> = (0..y).map(|_| if ones { u64::MAX } else { edge_limb(&mut rng) }).collect();
+                let (want, want_sq) = (schoolbook(&a, &b), schoolbook(&a, &a));
+                for (product, tables) in [(&cached, "the process's"), (&lent, "lent")] {
+                    let what = format!("{x} by {y} limbs on a plan made for {la} by {lb}, {tables} tables, {t:?}");
+                    assert!(product.takes(x, y), "{what}");
+                    let mut limbs = vec![DIRTY; x + y - 1];
+                    let top = product.mul(&a, &b, &mut limbs, &mut scratch);
+                    assert!(limbs == want[..x + y - 1] && top == want[x + y - 1], "{what}, in the least limbs");
+                    let mut limbs = vec![DIRTY; x + y + 2];
+                    let top = product.mul(&a, &b, &mut limbs, &mut scratch);
+                    assert!(limbs[..x + y] == want[..x + y] && limbs[x + y..] == [0, 0] && top == 0, "{what}, in two limbs more");
+                    // The square, where the plan holds it.
+                    assert_eq!(product.takes(x, x), 2 * x - 1 <= n, "{x} limbs squared: {what}");
+                    if product.takes(x, x) {
+                        let mut limbs = vec![DIRTY; 2 * x - 1];
+                        let top = product.sqr(&a, &mut limbs, &mut scratch);
+                        assert!(limbs == want_sq[..2 * x - 1] && top == want_sq[2 * x - 1], "{x} limbs squared: {what}");
+                        squares += (x != la || la != lb) as usize;
+                    }
+                }
+            }
+            for product in [&cached, &lent] {
+                // An empty operand's product is zero, in every limb lent.
+                for (x, y) in [(0, lb), (la, 0), (0, 0), (0, n + 9)] {
+                    let mut limbs = [DIRTY; 3];
+                    assert!(product.takes(x, y) && product.mul(&vec![5; x], &vec![5; y], &mut limbs, &mut scratch) == 0 && limbs == [0; 3]);
+                    assert_eq!(product.mul(&vec![5; x], &vec![5; y], &mut [], &mut scratch), 0);
+                }
+                // A coefficient past its least transform is not taken, however the operands share it.
+                for (x, y) in [(n + 1, 1), (1, n + 1), (n - n / 2, n / 2 + 2), (n + 1, n + 1), (usize::MAX, 1), (usize::MAX, usize::MAX)] {
+                    assert!(!product.takes(x, y), "{x} by {y} limbs taken by a plan of {n} points made for {la} by {lb}, {t:?}");
+                }
+                // Neither operand longer than its own is always taken.
+                for _ in 0..50 {
+                    let (x, y) = (rng.gen_range(0..=la), rng.gen_range(0..=lb));
+                    assert!(product.takes(x, y) && product.takes(y, x), "{x} by {y} limbs on a plan made for {la} by {lb}, {t:?}");
+                }
+            }
+        }
+    }
+    assert!(past >= 12 && squares >= 12, "only {past} plans held more than they were made for, and {squares} squares ran on another's plan");
+
+    // The shorter operand is taken to the products of two limbs the plan's primes hold in a coefficient
+    // and no further, whatever lengths the plan was made for: five primes made for a shorter operand
+    // of one limb (`test_all_ones_products_at_the_six_prime_switch` multiplies at this edge).
+    let (to, five, hold) = five_primes_short_of_their_length();
+    let t = SERIAL.with_wide(None);
+    assert_eq!(plan(to, 1, &t), Ok(Plan::Pool(five)));
+    let made = Product::new(to, 1, &t).unwrap();
+    assert!(made.takes(to, 1) && made.takes(to + 1 - hold, hold) && made.takes(hold, to + 1 - hold), "five primes that hold {hold} terms, at {to} points");
+    assert!(!made.takes(to - hold, hold + 1) && !made.takes(to / 2, to / 2) && !made.takes(to + 2 - hold, hold), "five primes that hold {hold} terms, at {to} points");
+    // The 60-bit primes hold every length they reach.
+    let wide = Product::new(to, 1, &SERIAL.with_wide(Some(0))).unwrap();
+    assert!(wide.takes(to - hold, hold + 1) && wide.takes(to / 2, to / 2));
+    // An empty plan takes only an empty operand.
+    let none = Product::new(0, 7, &SERIAL).unwrap();
+    assert!(none.takes(0, 7) && none.takes(9, 0) && !none.takes(1, 1));
+}
+
+// Lengths a plan's transforms do not hold are refused, in release too.
+#[test]
+#[should_panic(expected = "a product made for 9 and 4 limbs does not take operands of 300 and 400")]
+fn test_a_product_refuses_lengths_past_its_transforms() {
+    let product = Product::new(9, 4, &SERIAL).unwrap();
+    product.mul(&[1; 300], &[1; 400], &mut [0; 700], &mut vec![0; product.scratch_len()]);
+}
+
+#[test]
+#[should_panic(expected = "a product made for 9 and 4 limbs does not take a square of 300")]
+fn test_a_product_refuses_a_square_past_its_transforms() {
+    let product = Product::new(9, 4, &SERIAL).unwrap();
+    product.sqr(&[1; 300], &mut [0; 600], &mut vec![0; product.scratch_len()]);
+}
+
+// A linear convolution writes `len` coefficients: one more is refused, though its transforms hold it.
+#[test]
+#[should_panic(expected = "does not take sequences of 10 and 5")]
+fn test_a_linear_convolution_refuses_coefficients_past_its_own() {
+    let conv = Convolution::cpu64(Shape::Linear { a: 9, b: 5 }, &SERIAL).unwrap();
+    let Plan::Wide(n) = plan(9, 5, &SERIAL.with_wide(Some(0))).unwrap() else { panic!("a 60-bit plan") };
+    assert!(conv.len() == 13 && n >= 14, "a transform of {n} points for 13 coefficients");
+    let (mut lo, mut mid, mut hi) = ([0; 13], [0; 13], [0; 13]);
+    let _ = conv.mul(&[1; 10], &[1; 5], &mut lo, &mut mid, &mut hi, &mut vec![0; conv.scratch_len()]);
 }
 
 // Schoolbook coefficients as 192-bit sums: linear, or mod z^n - 1.
@@ -1706,7 +1859,33 @@ fn test_convolutions_are_their_sums() {
         let mut tables = vec![DIRTY; Convolution::table_len64(square).unwrap()];
         let lent = Convolution::cpu64_in(square, &mut tables, &t).unwrap();
         assert_eq!(convolved(&lent, &x, None), want_sq, "{la} points squared on lent 60-bit tables");
+
+        // A linear plan takes every pair of lengths whose coefficients are within its own: shorter
+        // sequences, one longer than the shape's beside a shorter one, an empty one, a square. Every
+        // coefficient past theirs is zero.
+        let mut tables = vec![DIRTY; Convolution::table_len32(shape).unwrap()];
+        let lent = Convolution::cpu32_in(shape, &mut tables, &t).unwrap();
+        for conv in [Convolution::cpu32(shape, &t).unwrap(), Convolution::cpu64(shape, &t).unwrap(), lent] {
+            let len = conv.len();
+            for (lx, ly) in [(la - la / 3, lb - lb / 2), (len, 1), (1, len), (len - len / 2, len / 2 + 1), (0, lb), (la, 0)] {
+                let x: Vec<u64> = (0..lx).map(|_| limb(&mut rng)).collect();
+                let y: Vec<u64> = (0..ly).map(|_| limb(&mut rng)).collect();
+                let mut want = coefficient_sums(&x, &y, None);
+                want.resize(len, [0; 3]);
+                assert!(conv.takes(lx, ly) && convolved(&conv, &x, Some(&y)) == want, "{lx} by {ly} points on a plan of {la} by {lb}, {conv:?}");
+                if lx > 0 && 2 * lx - 1 <= len {
+                    let mut want = coefficient_sums(&x, &x, None);
+                    want.resize(len, [0; 3]);
+                    assert!(conv.takes(lx, lx) && convolved(&conv, &x, None) == want, "{lx} points squared on a plan of {la} by {lb}, {conv:?}");
+                }
+            }
+            for (lx, ly) in [(len + 1, 1), (1, len + 1), (len - len / 2, len / 2 + 2), (usize::MAX, usize::MAX)] {
+                assert!(!conv.takes(lx, ly), "{lx} by {ly} points taken by a plan of {la} by {lb}, {conv:?}");
+            }
+        }
     }
+    let none = Convolution::cpu32(Shape::Linear { a: 0, b: 5 }, &SERIAL).unwrap();
+    assert!(none.takes(0, 5) && none.takes(3, 0) && !none.takes(1, 1));
 
     let cyclic32: Vec<usize> = all_sizes().into_iter().filter(|&n| n <= 3000 && cyclic32(n, Bound::Terms(n as u64)).is_ok()).collect();
     let cyclic64: Vec<usize> = all_sizes64().into_iter().filter(|&n| n <= 3000).collect();
@@ -2038,14 +2217,30 @@ fn test_products_carry_across_stretches() {
             (b[0], b[k]) = (1, 1);
             let product = Product::new(k, k + 1, &t).unwrap();
             let mut out = vec![5u64; product.out_len()];
-            product.mul(&a, &b, &mut out, &mut vec![0u64; product.scratch_len()]);
-            assert!(out[..2 * k].iter().all(|&l| l == u64::MAX) && out[2 * k] == 0, "(2^(64 {k}) - 1)(2^(64 {k}) + 1), {t:?}");
+            let top = product.mul(&a, &b, &mut out, &mut vec![0u64; product.scratch_len()]);
+            assert!(out.len() == 2 * k && out.iter().all(|&l| l == u64::MAX) && top == 0, "(2^(64 {k}) - 1)(2^(64 {k}) + 1), {t:?}");
+            // The square's top limb is returned: all ones (but the last bit of one limb's).
             let square = Product::new(k, k, &t).unwrap();
             let mut out = vec![5u64; square.out_len()];
-            square.sqr(&a, &mut out, &mut vec![0u64; square.scratch_len()]);
-            assert_eq!(out, ones_product(k, k)[..2 * k], "{k} limbs of ones squared, {t:?}");
+            let top = square.sqr(&a, &mut out, &mut vec![0u64; square.scratch_len()]);
+            assert!(top >= u64::MAX - 1 && out == ones_product(k, k)[..2 * k - 1] && top == ones_product(k, k)[2 * k - 1], "{k} limbs of ones squared, {t:?}");
+            let mut whole = vec![5u64; 2 * k + 1];
+            assert!(square.sqr(&a, &mut whole, &mut vec![0u64; square.scratch_len()]) == 0 && whole == ones_product(k, k), "{k} limbs of ones squared, whole, {t:?}");
         }
     }
+}
+
+// A length the pool's five cheapest primes take without holding every product of it: the length,
+// the primes at their sizes, and the products of two limbs they hold in a coefficient.
+fn five_primes_short_of_their_length() -> (usize, NttSizes, usize) {
+    let mut sizes = all_sizes();
+    sizes.retain(|&n| n <= NTT_MAX_LEN);
+    let (to, five) = sizes
+        .windows(2)
+        .map(|pair| (pair[1], ntt_sizes32(pair[0] + 1, 1).unwrap()))
+        .find(|&(to, five)| (2 * five.modulus()[2] as usize) < to)
+        .expect("five primes hold every product");
+    (to, five, five.modulus()[2] as usize)
 }
 
 // (2^(64 l) - 1) (2^(64 m) - 1).
@@ -2100,14 +2295,16 @@ fn test_all_ones_products_at_the_six_prime_switch() {
         }
     }
 
-    let (to, five) = sizes
-        .windows(2)
-        .map(|pair| (pair[1], ntt_sizes32(pair[0] + 1, 1).unwrap()))
-        .find(|&(to, five)| (2 * five.modulus()[2] as usize) < to)
-        .expect("five primes hold every product");
-    let hold = five.modulus()[2] as usize;
+    let (to, five, hold) = five_primes_short_of_their_length();
     assert_eq!(ntt_sizes32(to, hold), Ok(five));
     assert_ne!(ntt_sizes32(to, hold + 1), Ok(five));
+    // A plan of those five primes made for a shorter operand of one limb, on the longest it takes
+    // (`test_a_plan_takes_every_length_it_holds` has that it takes none longer): all ones.
+    let made = Product::new(to, 1, &SERIAL.with_wide(None)).unwrap();
+    assert!(made.takes(to + 1 - hold, hold));
+    let mut limbs = vec![DIRTY; to + 2];
+    made.mul(&vec![u64::MAX; to + 1 - hold], &vec![u64::MAX; hold], &mut limbs, &mut vec![DIRTY; made.scratch_len()]);
+    assert!(limbs == ones_product(to + 1 - hold, hold), "{} by {hold} limbs of ones on a plan made for {to} by 1", to + 1 - hold);
     for short in [hold, hold + 1] {
         let long = to + 1 - short;
         let (a, b) = (vec![u64::MAX; long], vec![u64::MAX; short]);
@@ -2683,17 +2880,18 @@ fn product_limbs(a: &[u64], b: Option<&[u64]>, on: Option<&Plan>, t: &Tuning) ->
     carried(&lo, &mid, &hi)
 }
 
-// A product's limbs on a plan with its tables lent, in exactly the tables and scratch asked for, all
-// dirty.
+// A product's limbs on a plan with its tables lent, in exactly the tables, limbs and scratch asked
+// for, all dirty: the limbs, then the top one it returned.
 fn lent_product_limbs(a: &[u64], b: Option<&[u64]>, t: &Tuning) -> Vec<u64> {
     let lb = b.unwrap_or(a).len();
     let mut tables = vec![DIRTY; Product::table_len(a.len(), lb, t).unwrap()];
     let product = Product::new_in(a.len(), lb, &mut tables, t).unwrap();
     let (mut limbs, mut scratch) = (vec![7u64; product.out_len()], vec![DIRTY; product.scratch_len()]);
-    match b {
+    let top = match b {
         Some(b) => product.mul(a, b, &mut limbs, &mut scratch),
         None => product.sqr(a, &mut limbs, &mut scratch),
-    }
+    };
+    limbs.push(top);
     limbs
 }
 
@@ -2758,7 +2956,7 @@ fn test_plans_on_lent_tables_leave_the_caches_alone() {
 
     // An empty product takes no tables.
     assert_eq!(Product::table_len(0, 9, &SERIAL).unwrap(), 0);
-    assert_eq!(lent_product_limbs(&[], Some(&[1; 9]), &SERIAL), [0; 9]);
+    assert_eq!(lent_product_limbs(&[], Some(&[1; 9]), &SERIAL), [0]);
     assert_eq!(Convolution::table_len64(Shape::Linear { a: 9, b: 0 }).unwrap(), 0);
 
     // Tables a word short are refused when the plan is made; longer ones are taken. Seen where a panic
@@ -2774,7 +2972,7 @@ fn test_plans_on_lent_tables_leave_the_caches_alone() {
         let mut tables = vec![DIRTY; need + 1];
         refused("a product's tables a word short", &mut || drop(Product::new_in(la, lb, &mut tables[..need - 1], &t)));
         let product = Product::new_in(la, lb, &mut tables, &t).unwrap();
-        let mut limbs = vec![7u64; product.out_len()];
+        let mut limbs = vec![7u64; la + lb];
         product.mul(&a, &b, &mut limbs, &mut vec![DIRTY; product.scratch_len() + 1]);
         assert!(limbs == schoolbook(&a, &b)[..la + lb], "a product on tables a word long, {t:?}");
     }
@@ -3009,7 +3207,14 @@ fn works(t: &Tuning, seed: u64) -> Vec<Vec<u64>> {
         }
         let product = Product::new(la, lb, t).unwrap();
         let mut limbs = vec![7u64; product.out_len()];
-        product.mul(&a, &b, &mut limbs, &mut vec![0u64; product.scratch_len()]);
+        let top = product.mul(&a, &b, &mut limbs, &mut vec![0u64; product.scratch_len()]);
+        limbs.push(top);
+        // The same plan on shorter operands.
+        let (sa, sb) = (la - la / 4, lb - lb / 3);
+        let mut short = vec![7u64; sa + sb];
+        product.mul(&a[..sa], &b[..sb], &mut short, &mut vec![0u64; product.scratch_len()]);
+        assert!(short == schoolbook(&a[..sa], &b[..sb])[..sa + sb], "{sa} by {sb} limbs on a plan made for {la} by {lb}, {t:?}");
+        out.push(short);
         // On lent tables, on the tier the tuning picks and on the 60-bit one.
         for t in [*t, t.with_wide(Some(0))] {
             assert!(lent_product_limbs(&a, Some(&b), &t) == limbs, "{la} by {lb} limbs on lent tables, {t:?}");
@@ -3024,6 +3229,8 @@ fn works(t: &Tuning, seed: u64) -> Vec<Vec<u64>> {
         let (a, b): (Vec<u64>, Vec<u64>) = ((0..la).map(|_| rng.gen()).collect(), (0..lb).map(|_| rng.gen()).collect());
         for conv in [Convolution::cpu32(shape, t).unwrap(), Convolution::cpu64(shape, t).unwrap()] {
             out.push(convolved(&conv, &a, Some(&b)).concat());
+            // The same plan on shorter sequences.
+            out.push(convolved(&conv, &a[..la - la / 4], Some(&b[..lb / 2])).concat());
         }
         let (mut tables32, mut tables64) = (vec![DIRTY; Convolution::table_len32(shape).unwrap()], vec![DIRTY; Convolution::table_len64(shape).unwrap()]);
         for conv in [Convolution::cpu32_in(shape, &mut tables32, t).unwrap(), Convolution::cpu64_in(shape, &mut tables64, t).unwrap()] {
@@ -3592,6 +3799,8 @@ mod device {
             let ran = gpu::PRODUCTS.get();
             assert!(lent_product_limbs(&a, Some(&b), &t) == schoolbook(&a, &b)[..la + lb], "{la} by {lb} limbs on a plan with lent tables");
             assert!(gpu::PRODUCTS.get() == ran + 1, "a product on a plan with lent tables did not reach the device");
+            // A plan takes shorter operands than it was made for to the device too.
+            shorter_on_the_device(&a, &b, &t);
         }
         let lens: &[usize] = if cfg!(debug_assertions) { &[1 << 11, 3000] } else { &[1 << 14, 3 << 14, 5 << 14, 100_000, 1 << 18] };
         for &l in lens {
@@ -3599,6 +3808,24 @@ mod device {
             assert!(device_limbs(&a, Some(&b), &DEVICE) == product_limbs(&a, Some(&b), None, &SERIAL), "{l} by {} limbs", b.len());
             assert!(device_limbs(&a, None, &DEVICE) == product_limbs(&a, None, None, &SERIAL), "{l} limbs squared");
         }
+    }
+
+    // A plan made for a and b on shorter operands and on the shorter one squared: on the device, and
+    // schoolbook's limbs.
+    fn shorter_on_the_device(a: &[u64], b: &[u64], t: &Tuning) {
+        let product = Product::new(a.len(), b.len(), t).unwrap();
+        let mut scratch = vec![DIRTY; product.scratch_len()];
+        let (a, b) = (&a[..a.len() - a.len() / 3], &b[..b.len() - b.len() / 2]);
+        let short = if a.len() < b.len() { a } else { b };
+        let ran = gpu::PRODUCTS.get();
+        let mut limbs = vec![DIRTY; a.len() + b.len() - 1];
+        let top = product.mul(a, b, &mut limbs, &mut scratch);
+        limbs.push(top);
+        assert!(limbs == schoolbook(a, b)[..limbs.len()], "{} by {} limbs on a longer plan, {t:?}", a.len(), b.len());
+        let mut limbs = vec![DIRTY; 2 * short.len()];
+        product.sqr(short, &mut limbs, &mut scratch);
+        assert!(limbs == schoolbook(short, short)[..limbs.len()], "{} limbs squared on a longer plan, {t:?}", short.len());
+        assert!(gpu::PRODUCTS.get() == ran + 2, "a shorter product on a longer plan did not reach the device, {t:?}");
     }
 
     // A declined product runs on the CPU, into the same outputs.
@@ -3980,6 +4207,7 @@ mod device {
                 let ran = gpu::PRODUCTS.get();
                 assert!(lent_product_limbs(&a, Some(&b), &t) == schoolbook(&a, &b)[..la + lb], "{la} by {lb} limbs on a plan with lent tables, {t:?}");
                 assert!(gpu::PRODUCTS.get() == ran + 1, "a product on a plan with lent tables did not reach the device, {t:?}");
+                shorter_on_the_device(&a, &b, &t);
             }
         }
         let lens: &[usize] = if cfg!(debug_assertions) { &[1 << 11, 3000] } else { &[1 << 14, 3 << 14, 5 << 14, 100_000, 1 << 18] };
@@ -4287,18 +4515,19 @@ mod device {
                         let mut got = vec![3u64; product.out_len()];
                         gpu::OOM64.set(oom);
                         gpu::MODE64.set(u32::MAX);
-                        product.mul(a, b, &mut got, &mut vec![9u64; product.scratch_len()]);
+                        let top = product.mul(a, b, &mut got, &mut vec![9u64; product.scratch_len()]);
                         gpu::OOM64.set(0);
+                        got.push(top);
                         if la > 7 {
                             assert_eq!(gpu::MODE64.get(), way, "{la} by {lb} limbs after {oom} ways out of memory, {t:?}");
                         }
                         assert!(got == want, "{la} by {lb} limbs held in way {way}, {t:?}");
                         if la == lb {
-                            let mut got = vec![3u64; product.out_len()];
+                            let mut got = vec![3u64; 2 * la + 1];
                             gpu::OOM64.set(oom);
-                            product.sqr(a, &mut got, &mut vec![9u64; product.scratch_len()]);
+                            let top = product.sqr(a, &mut got, &mut vec![9u64; product.scratch_len()]);
                             gpu::OOM64.set(0);
-                            assert!(got == schoolbook(a, a)[..2 * la], "{la} limbs squared, held in way {way}");
+                            assert!(got == schoolbook(a, a) && top == 0, "{la} limbs squared, held in way {way}");
                         }
                     }
                 }
@@ -4314,7 +4543,7 @@ mod device {
         assert!(matches!(Convolution::gpu64(Shape::Linear { a: 5, b: 5 }, &DEVICE64), Err(NttError::NoDevice)));
         let (a, b) = (vec![u64::MAX; 300], vec![u64::MAX; 200]);
         let product = Product::new(300, 200, &DEVICE).unwrap();
-        let mut out = vec![0u64; product.out_len()];
+        let mut out = vec![0u64; 500];
         product.mul(&a, &b, &mut out, &mut vec![0u64; product.scratch_len()]);
         assert_eq!(out, ones_product(300, 200)[..500]);
         gpu::NO_DEVICE.set(false);
@@ -4342,6 +4571,10 @@ mod device {
                 let (on, off, on_sq, off_sq) = (on.unwrap(), off.unwrap(), on_sq.unwrap(), off_sq.unwrap());
                 assert!(convolved(&on, &x, Some(&y)) == convolved(&off, &x, Some(&y)), "{shape:?} on the device, {on:?}");
                 assert!(convolved(&on_sq, &x, None) == convolved(&off_sq, &x, None), "{square:?} squared on the device");
+                // Shorter sequences than the plan's own, which a linear shape takes as a cyclic one does.
+                let (sx, sy) = (&x[..la - la / 3], &y[..lb - lb / 2]);
+                assert!(on.takes(sx.len(), sy.len()) && convolved(&on, sx, Some(sy)) == convolved(&off, sx, Some(sy)), "{shape:?} on shorter sequences on the device");
+                assert!(convolved(&on_sq, sx, None) == convolved(&off_sq, sx, None), "{square:?} on a shorter square on the device");
             }
         }
         let shape = Shape::Linear { a: 5000, b: 4000 };
@@ -4359,17 +4592,21 @@ mod device {
             let (a, b) = (limbs(&mut rng, la), limbs(&mut rng, lb));
             let cpu = Product::new(la, lb, &SERIAL).unwrap();
             let mut want = vec![0u64; cpu.out_len()];
-            cpu.mul(&a, &b, &mut want, &mut vec![0u64; cpu.scratch_len()]);
+            let top = cpu.mul(&a, &b, &mut want, &mut vec![0u64; cpu.scratch_len()]);
+            want.push(top);
+            assert!(top != 0, "a product of {la} by {lb} limbs with no top limb to return");
             for t in [DEVICE, DEVICE64] {
                 let product = Product::new(la, lb, &t).unwrap();
                 assert_eq!(product.scratch_len(), Product::new(la, lb, &t.with_device_from(None)).unwrap().scratch_len());
                 let mut got = vec![3u64; product.out_len()];
-                product.mul(&a, &b, &mut got, &mut vec![9u64; product.scratch_len()]);
+                let top = product.mul(&a, &b, &mut got, &mut vec![9u64; product.scratch_len()]);
+                got.push(top);
                 assert!(got == want, "a product of {la} by {lb} limbs on the device, {t:?}");
                 gpu::DECLINE.set(true);
                 let mut got = vec![3u64; product.out_len()];
-                product.mul(&a, &b, &mut got, &mut vec![9u64; product.scratch_len()]);
+                let top = product.mul(&a, &b, &mut got, &mut vec![9u64; product.scratch_len()]);
                 gpu::DECLINE.set(false);
+                got.push(top);
                 assert!(got == want, "a product of {la} by {lb} limbs the device declined");
             }
         }
@@ -4420,14 +4657,14 @@ mod files {
             put(&dir.at("b"), &b);
             for t in [SERIAL, SERIAL.with_wide(Some(0)), ON_POOL] {
                 let product = Product::new(la, lb, &t).unwrap();
-                let mut want = vec![0u64; product.out_len()];
+                let mut want = vec![0u64; la + lb];
                 product.mul(&a, &b, &mut want, &mut vec![0u64; product.scratch_len()]);
                 Product::mul_files(&dir.at("a"), &dir.at("b"), &dir.at("ab"), &dir.at("scratch"), &t).unwrap();
                 assert!(get(&dir.at("ab")) == want, "{la} by {lb} limbs from files, {t:?}");
                 assert!(!dir.at("scratch").exists(), "the scratch file outlived the call");
                 Product::sqr_files(&dir.at("a"), &dir.at("aa"), &dir.at("scratch"), &t).unwrap();
                 let square = Product::new(la, la, &t).unwrap();
-                let mut want = vec![0u64; square.out_len()];
+                let mut want = vec![0u64; 2 * la];
                 square.sqr(&a, &mut want, &mut vec![0u64; square.scratch_len()]);
                 assert!(get(&dir.at("aa")) == want, "{la} limbs squared from files");
             }

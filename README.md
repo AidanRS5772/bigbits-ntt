@@ -13,7 +13,8 @@ user, is still pinned to the 63-bit crate this one replaced and does not yet bui
 
 Each level is a **plan**: made for a shape, it says at once what it cannot do (an `NttError`)
 and how long every buffer is, and the caller lends every buffer. Each takes a `Tuning`
-(`Tuning::default()` is one thread, the pool never touched).
+(`Tuning::default()` is one thread, the pool never touched). A plan is made once and kept: it
+takes every length its transforms hold, not only those it was made for (`takes`).
 
 | Level | Type | What it does | Chooses for you |
 |---|---|---|---|
@@ -31,15 +32,29 @@ name once and checks every result.
 use bigbits_ntt::{Product, Tuning};
 
 fn main() -> Result<(), bigbits_ntt::NttError> {
-    let (a, b) = ([3, u64::MAX, 7], [u64::MAX, 2, 5, 11]);
+    let (a, b) = ([3, u64::MAX, 7], [u64::MAX, 2, 5, u64::MAX]);
     let product = Product::new(a.len(), b.len(), &Tuning::default())?;
-    let mut out = vec![0u64; product.out_len()]; // a.len() + b.len()
+    let mut out = vec![0u64; product.out_len()]; // a.len() + b.len() - 1
     let mut scratch = vec![0u64; product.scratch_len()];
-    product.mul(&a, &b, &mut out, &mut scratch);
-    assert_eq!(out, [0xffff_ffff_ffff_fffd, 9, 4, 0x34, 0x1d, 0x58, 0]);
+    let top = product.mul(&a, &b, &mut out, &mut scratch);
+    assert_eq!((out, top), (vec![0xffff_ffff_ffff_fffd, 9, 4, 0x10, 0x2c, 0xffff_ffff_ffff_fff7], 7));
     Ok(())
 }
 ```
+
+`out` is at least `a.len() + b.len() - 1` limbs (`out_len`, for the lengths the plan was made
+for): all of the product but its top limb. Given just those, a call returns the top limb. Given
+more, it writes the top limb after them and zeros after it, and returns 0, so `a.len() +
+b.len()` limbs hold the whole product.
+
+**A plan multiplies operands of every length its transforms hold**, and `product.takes(a, b)`
+says which: the lengths it was made for, every pair with neither operand longer than its own,
+and a little past them (a plan made for two operands of 17,000 limbs takes two of 18,432 on the
+30-bit tier). So make one for the longest operands and keep it, with its scratch: only lengths
+it does not take need another plan, and those panic in a call. A call costs what the plan's
+transforms cost whatever its operands' lengths (that plan takes nearly as long over 1,800 limbs
+as over 17,000, ten times what a plan made for 1,800 takes), so operands far under a plan's are
+worth a plan of their own.
 
 The pool of 30-bit primes runs it where it reaches and the 60-bit primes past it (or from
 `Tuning::wide`). Built with the `wgpu` feature, a product of at least the tuning's
@@ -71,6 +86,9 @@ fn main() -> Result<(), bigbits_ntt::NttError> {
 - **`Shape::Cyclic { n }`** runs every prime at n points: mod z^n - 1. `cyclic_len32(min)` and
   `cyclic_len64(min)` give the least n a tier takes. On the pool five or six primes must share
   n, so 27 2^k, which two have, is no cyclic length there.
+- **A plan takes shorter sequences than its shape's** (`conv.takes(x, y)`): at most n of each for
+  a cyclic shape, and for a linear one any whose `x + y - 1` coefficients are within `len`. The
+  outputs are `len` coefficients whatever the sequences, zeros past a linear shape's own.
 - **`cpu32_in(shape, &mut tables, ..)` and `cpu64_in`** build their twiddle tables in memory the
   caller lends (`table_len32(shape)` or `table_len64(shape)` words) instead of the process's.
 
@@ -145,8 +163,8 @@ fn main() -> Result<(), NttError> {
 - **`TooLarge`:** past a tier's sizes, or a bound its primes cannot hold.
 - **`NotASize`:** a cyclic length too few of the tier's primes share.
 - **`NoDevice`:** no GPU.
-- **`Device`:** the GPU failed.
-- **`Io`:** a file.
+- **`Device`:** the GPU failed (in a build with `std`).
+- **`Io`:** a file (in a build with `std`).
 
 A buffer of the wrong length, spectra of two plans, or storage of the wrong kind (host words for a
 GPU plan) is the caller's mistake and panics, in release builds too. The calls that can meet a
@@ -155,6 +173,11 @@ device's fault return it: `Convolution::mul` and `sqr`, and `SpectrumPlan::inver
 
 ## Features
 
+- **`std`**, on by default: the standard library, and with it the heap and rayon's pool. The
+  plans on the process's twiddle tables are its (`Product::new`, `Convolution::cpu32` and
+  `cpu64`, `SpectrumPlan::cpu32` and `cpu64`), and so are calls spread over the pool, a spectrum
+  in a `&mut Vec<u64>`, and the `Device` and `Io` errors. `wgpu` and `files` turn it on. Without
+  it the crate is `no_std` ("Without `std`" below).
 - **`wgpu`**: either tier on a GPU through Vulkan, Metal or DX12 ("On a GPU" below). Little-endian
   targets only.
 - **`files`**: products and convolutions whose operands, output and scratch are files, each
@@ -195,7 +218,12 @@ too. Every level has the form, on both tiers:
 | `Convolution` | `cpu32_in(shape, &mut tables, &tuning)`, `cpu64_in` | `table_len32(shape)`, `table_len64(shape)` |
 | `SpectrumPlan` | `cpu32_in(len, bound, &mut tables, &tuning)`, `cpu64_in` | `table_len32(len, bound)`, `table_len64` |
 
-The plan builds its tables there when it is made and borrows them while it lives. A call on such
+The plan builds its tables there when it is made and borrows them while it lives. It is `Copy`,
+and it takes every length those tables hold (`takes`): one plan made for the longest operands,
+in one buffer, multiplies everything up to them, and nothing is built again. Tables are a
+plan's own, so lengths it does not take need a plan made for them, in that buffer once the first
+is dropped or in another: building one costs 5 to 9% of a product on it at most lengths (17% at
+worst, at 17,280 limbs on the 60-bit tier). A call on such
 a plan takes nothing from the heap where it stays on the CPU and off the pool: under
 `Tuning::preset(1)` (or `Tuning::default()`), which never touches the pool, and with
 `device_from` left at `None`, as every preset has it. `tests/no_heap.rs` counts the allocations
@@ -229,8 +257,9 @@ the plan's length for spectra: 2 N for a product of N-limb operands.)
   (`pool_from64` is `None` in `Tuning::preset(1)`) or the tuning has `turn64` at `Some(0)`.
 - **The lines are the worst case.** A plan says what it really takes (`table_len`, `scratch_len`,
   `spectrum_len`), which is less at most lengths: about 12 N words on the 30-bit tier, against
-  the line's 16 N. Tables, scratch and spectrum storage may be longer than asked; a product's limbs and a
-  convolution's coefficients are exactly `out_len` and `len`, so slice those.
+  the line's 16 N. Tables, scratch and spectrum storage may be longer than asked, and so may a
+  product's limbs (its top limb then goes in them); a convolution's coefficients are exactly
+  `len`, so slice those.
 
 Where N is a const generic, an array's length cannot be worked out from it, but a count of rows
 that does not depend on N can be. So the constants size a buffer as `SLOPE` rows of N words and
@@ -287,6 +316,42 @@ The pool is rayon's, and so is what it takes from the heap: its threads when it 
 pool's own threads a lent plan's calls took nothing (2,000 products of 2^16 limbs on each tier,
 counted over every thread, rayon 1.12). That is a measurement of rayon, not a promise of this
 crate's: a caller that must stay off the heap stays off the pool.
+
+## Without `std`
+
+```toml
+[dependencies]
+bigbits-ntt = { git = "https://github.com/AidanRS5772/bigbits-ntt", rev = "<a commit>", default-features = false }
+```
+
+With `default-features = false` the crate is `#![no_std]`: it has no dependency, takes nothing
+from a heap, and links into a program with no standard library. All three levels are there, on
+twiddle tables the caller lends ("Static callers" above sizes them):
+
+| | Without `std` |
+|---|---|
+| There | `Product::new_in`; `Convolution::cpu32_in` and `cpu64_in`; `SpectrumPlan::cpu32_in` and `cpu64_in`, their spectra in `&mut [u64]` or `&mut [u64; N]`; every `table_len`, constant and call of a plan; `Tuning`, `Bound`, `NttError` |
+| Not there | the plans on the process's tables (`Product::new`, `cpu32`, `cpu64`: with no heap there is no process's table); a spectrum in a `&mut Vec<u64>`; `NttError::Device` and `Io`; the `wgpu` and `files` features. The `gpu` constructors are there and say `NoDevice` |
+
+- **The plan is what is kept.** Nothing shares tables between plans, so make a plan once, for the
+  longest operands, and keep it or copy it: it takes every length its tables hold
+  (`product.takes(a, b)`, "A product" above). On a `static` buffer it is a `Product<'static>`,
+  which is `Copy`, `Send` and `Sync`.
+- **Every call runs where it is made.** There is no pool, so a tuning's thresholds and cuts for
+  it change nothing but one length: under a tuning that would take a 60-bit plan to the pool,
+  `scratch_len` is the longer one its primes side by side take. `Tuning::preset(1)` (or
+  `Tuning::default()`) is the tuning to give.
+- **The lanes are the build's, as in any build**: NEON on AArch64, `simd128` on WebAssembly, and
+  on x86-64 AVX2 or AVX-512 compiled in or found by asking the CPU, which needs nothing of `std`.
+- **A wrong length panics**, as in any build, so the program brings its `#[panic_handler]`.
+- **The same words.** `tests/no_std.rs` runs every level on both tiers against the crate built
+  without `std` and holds every word it writes, by a digest, to the build with it; a `no_std`
+  static library with its own panic handler links against it.
+
+Not run: a target with no operating system. Two things are known of them. The crate takes NEON
+by the architecture alone, so an AArch64 target without it (`aarch64-unknown-none-softfloat`)
+does not build. And `x86_64-unknown-none` has no SSE unless the build turns it on; AVX2 there is
+`-C target-feature=+avx2`.
 
 ## The primes
 
@@ -503,6 +568,8 @@ and what it measured.
   and lent tables (the device makes and keeps its own, so a GPU call allocates).
 - A short form of the 60-bit tier's lent tables (what `leaf_roots64` is to the cached ones): a
   lent plan's are whole, 48 bytes a point.
+- The build without `std` has run only where `std` exists: no target with no operating system
+  has been built ("Without `std`" above).
 - A CUDA backend is planned and not built (`docs/plans/cubecl.md`, `docs/plans/cuda.md`).
 - A single-prime level (one prime's transform or convolution, on primes a caller chooses) was
   built and removed: on the crate's own primes it had little use.
@@ -519,7 +586,7 @@ bigbits-ntt = { git = "https://github.com/AidanRS5772/bigbits-ntt", rev = "<a co
 ```
 
 It depends on `rayon` alone (with `wgpu` on `wgpu` and `pollster`, with `files` on `memmap2` and
-`libc`), and is developed on Rust 1.95. The primes' constants (a generator, its roots of unity)
+`libc`; without `std`, on nothing), and is developed on Rust 1.95. The primes' constants (a generator, its roots of unity)
 are worked out at compile time.
 
 ## Building and testing
@@ -528,6 +595,7 @@ are worked out at compile time.
 cargo build
 cargo test
 cargo test --release
+cargo test --no-default-features --test no_std  # the crate without `std`, held to the build with it
 cargo test --features files                   # the calls on files
 cargo test --features wgpu                    # the GPU path; its tests say if there is no device
 cargo test --doc                              # the rustdoc examples and this README's

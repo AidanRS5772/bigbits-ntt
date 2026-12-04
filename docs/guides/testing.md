@@ -12,6 +12,8 @@ cargo test                                         # NEON on the M1; AVX2, asked
 cargo test test_ntt_crt_returns_the_coefficient    # one test (tests::<name>)
 cargo test --release                               # no debug_asserts
 cargo test --test no_heap                          # lent plans take nothing from the heap (in `cargo test` too)
+cargo test --no-default-features --test no_std     # the crate built `no_std`, held to the build with `std`
+cargo clippy --no-default-features --all-targets   # and on each target: the build without `std` is clean too
 cargo test --features files                        # the calls on files (tests::files)
 cargo test --features wgpu device                  # the GPU, both tiers (device64: the 60-bit tier's)
 cargo test --doc                                   # the plans' rustdoc examples and the README's
@@ -39,11 +41,14 @@ A change to a kernel is judged in a debug build first (its preconditions and laz
 
 - **The i7** (a Core i7-8750H: AVX2, no AVX-512) runs the AVX2 kernels of both tiers natively,
   both ways into them: a generic build asks the CPU, and a build with `+avx2` or
-  `target-cpu=native` has them compiled in. Both are needed. The whole suite a lane at a time is
-  Rosetta's (below) or WebAssembly's without `simd128`; here the one-lane form is held to the
-  vector forms by `test_kernels_agree_with_one_lane` and `test_vector_lanes_agree_with_one`. Its
-  GPU is an Intel UHD Graphics 630 under Mesa's Vulkan, where the 30-bit device is held to the
-  CPU's Shoup words with `==`. `files` runs there on Linux's `posix_fallocate`.
+  `target-cpu=native` has them compiled in. Both are needed. What the generic build finds asking
+  (`field::cpu`, by `core` alone) is held to what `std` finds by
+  `test_the_cpu_is_asked_as_std_asks`, which a build with AVX2 compiled in does not have: it asks
+  nothing. The whole suite a lane at a time is Rosetta's (below) or WebAssembly's without
+  `simd128`; here the one-lane form is held to the vector forms by
+  `test_kernels_agree_with_one_lane` and `test_vector_lanes_agree_with_one`. Its GPU is an Intel
+  UHD Graphics 630 under Mesa's Vulkan, where the 30-bit device is held to the CPU's Shoup words
+  with `==`. `files` runs there on Linux's `posix_fallocate`.
 - **Rosetta** runs AVX2 but reports it only with `ROSETTA_ADVERTISE_AVX=1`. Without it a generic
   x86-64 build takes the one-lane fallback, and `test_vector_lanes_agree_with_one` prints that
   the AVX2 lanes were not checked. Rosetta also has Metal, and there the 30-bit device is held to
@@ -51,7 +56,8 @@ A change to a kernel is judged in a debug build first (its preconditions and laz
 - **AVX-512 has never run**, in either tier: neither machine has it. Its kernels are the generic
   ones, the x86-64 build compiles them, and `test_shuffle_tables` checks the tables its shuffles
   go by. Everything else about it is first exercised on a CPU with AVX-512F (and DQ for the 60-bit
-  lanes), where `test_vector_lanes_agree_with_one` should print nothing "NOT checked".
+  lanes), where `test_vector_lanes_agree_with_one` should print nothing "NOT checked". The crate's
+  asking for it is held to `std`'s only at "not found" until then.
 - **WebAssembly** needs `rustup target add wasm32-wasip1`. Node's (18 and later) and wasmtime's
   WASI run the suite; Bun's crashes partway. `usize` is 32 bits there: a shift on a `usize` stays under 32.
   A panic ends the process there, so the harness leaves `should_panic` tests out, and a check
@@ -97,6 +103,31 @@ A change to a kernel is judged in a debug build first (its preconditions and laz
   tiers, and each plan with its buffers on the stack as `K N + E` words sized by its constants).
   **A new call a lent plan can make goes in `tests/no_heap.rs`**, and a new lent form in
   `works()` too.
+- **The build without `std` is held to the build with it** (`tests/no_std.rs`, through the public
+  names a build without `std` has). The unit tests need the process's tables and the pool, so
+  they are the build with `std`'s (`cargo test --no-default-features` has none, and its doc
+  examples, written for that build, do not compile: run `--test no_std`). This test runs under
+  either: every level on lent tables on both tiers, under one thread's preset and under a preset
+  that asks for the pool, against schoolbook, the sums and all ones' closed form, and every word
+  it writes goes into a digest that must be the same constant in both builds (`WORDS`, and
+  `LARGE` for products from 2^14 limbs in a release build). So what the unit tests hold of the
+  one build holds of the other. It prints which build it ran against. A fault in a kernel fails
+  it in both builds; changing what it calls changes the constants, which are then read off the
+  build with `std` and must hold without it. **A new call a lent plan can make goes there**, as
+  in `tests/no_heap.rs`. That the build is `no_std` in fact (nothing of `std` named, no
+  dependency) is the compiler's to say: `cargo build --no-default-features`, and
+  `cargo tree --no-default-features -e normal` shows the crate alone.
+- **A plan is held on lengths it was not made for** (`test_a_plan_takes_every_length_it_holds`):
+  against schoolbook on its own lengths, shorter ones, an empty operand and the last coefficient
+  its least transform holds cut four ways, random limbs and all ones, on the process's tables
+  and lent ones, both tiers, on and off the pool, with `takes` held to the plan's sizes either
+  side of each edge. It asserts that plans held more than they were made for and that squares
+  ran on a product's plan. The edge in terms, where five primes stop holding the shorter
+  operand, is asked of `takes` there and multiplied, all ones, in
+  `test_all_ones_products_at_the_six_prime_switch` (release). A linear convolution's are in
+  `test_convolutions_are_their_sums`; the device's in its product and strict-entry tests
+  (`shorter_on_the_device` counts that the call reached it); `works()` and `tests/no_heap.rs`
+  each call a plan on shorter operands.
 - **Lent tables built across the pool are the ones built in turn**, word for word
   (`test_lent_tables_are_built_across_the_pool`): both tiers under `SERIAL` and `SPLIT`, and the
   60-bit tier with its blocks and tables cut from 64 roots, at every size to 2^13 points. Both
@@ -130,3 +161,19 @@ of a prime's blocks built from the near half's first block, a table's top layer 
 layer's root, `Plan::lend` not placed, either tier's primes left in turn, and the block's or the
 table's cut never taken. Wrong primes for half a plan fail the sums, not that test: both builds
 share it.
+
+For the lengths a plan takes, each failing `test_a_plan_takes_every_length_it_holds`: a
+coefficient past the least transform taken (either tier), the primes' terms not asked, the plan's
+own `out_len` asked of a shorter call, and an empty operand sent to the transforms. A linear
+convolution taking a coefficient past its `len` fails
+`test_a_linear_convolution_refuses_coefficients_past_its_own` and the sums.
+
+For the build without `std`, each failing `tests/no_std.rs` run against it
+(`--no-default-features`): a 60-bit prime handed the next prime's lent tables, and a lent 30-bit
+core table with its two words changed over. That build has no arithmetic of its own to plant a
+fault in: what differs from the build with `std` is what is left out.
+
+For the asking of the CPU, each failing `test_the_cpu_is_asked_as_std_asks` on the i7: AVX2's
+bit read a place off, AVX2 counted only where the system keeps AVX-512's registers, and OSXSAVE's
+bit read a place off. A fault in what AVX-512 takes cannot fail there, where neither side finds
+it.

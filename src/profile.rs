@@ -635,8 +635,10 @@ fn profile_one() {
             let tuning = if kind.starts_with("pool") { tuning.with_wide(None) } else { tuning.with_wide(Some(0)) };
             let product = Product::new(n, n, &tuning).unwrap();
             let mut scratch = vec![0u64; product.scratch_len()];
-            let mut out = vec![0u64; product.out_len()];
-            best(|| product.mul(black_box(&a), &b, &mut out, &mut scratch))
+            let mut out = vec![0u64; 2 * n];
+            best(|| {
+                product.mul(black_box(&a), &b, &mut out, &mut scratch);
+            })
         }
         // `ntt_product` then a caller's own carry pass, which `Product` saves.
         "pool_then_carry" | "pool_then_carry_gated" | "wide_then_carry" | "wide_then_carry_gated" => {
@@ -678,8 +680,10 @@ fn profile_one() {
             let tuning = if kind == "device_carried64" { tuning.with_device_wide(Some(0)) } else { tuning };
             assert!(super::gpu::adapter().is_some(), "no device to time");
             let product = Product::new(n, n, &tuning).unwrap();
-            let (mut out, mut scratch) = (vec![0u64; product.out_len()], vec![0u64; product.scratch_len()]);
-            best(|| product.mul(black_box(&a), &b, &mut out, &mut scratch))
+            let (mut out, mut scratch) = (vec![0u64; 2 * n], vec![0u64; product.scratch_len()]);
+            best(|| {
+                product.mul(black_box(&a), &b, &mut out, &mut scratch);
+            })
         }
         "wide_product" | "wide_product_gated" => {
             use super::convolution::{product_on, Out, Plan};

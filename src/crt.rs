@@ -3,7 +3,7 @@ use super::field::{
     by_arch, typed, Flag, Off, Kernel64, Lanes, Lanes64, MAX_LANES64, mod_mul32, mod_mul64, mod_pow32, mod_pow64, Modulus, mul_wide64, NTT_ODD_PARTS, NTT_ODD_PARTS64, NTT_POOL, NTT_POOL_CNT, NTT_PRIMES64, on_lanes64, Red, Reduce, Shoup, shoup64, shoup_on, size_parts, size_parts64, splat2,
 };
 use super::size::{pow2_192, NttSizes, NTT_MAX_PRIMES, NTT_MIN_PRIMES};
-use std::marker::PhantomData;
+use core::marker::PhantomData;
 
 pub struct CRT32 {
     // inv[i][j]: prime i inverted mod prime j; odd[j][i]: odd part i inverted mod prime j.
@@ -336,7 +336,7 @@ unsafe fn crt_on<V: Lanes, B: Block, G: Flag, S: Sink, const K: usize>(
     let out = [lo.as_mut_ptr(), mid.as_mut_ptr(), hi.as_mut_ptr()];
     // Every entry read is written in the same block.
     debug_assert!(B::N <= BLOCK_MOST);
-    let mut digit = std::mem::MaybeUninit::<[[u32; BLOCK_MOST]; K]>::uninit();
+    let mut digit = core::mem::MaybeUninit::<[[u32; BLOCK_MOST]; K]>::uninit();
     let block = digit.as_mut_ptr() as *mut u32;
     let mut at = 0;
     while at < len {

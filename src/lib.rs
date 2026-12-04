@@ -18,7 +18,18 @@
 //! `wgpu` feature the GPU runs what a plan sends it, and a GPU's spectra live in a
 //! [`DeviceStorage`] the caller holds; with `files`, a product or a convolution runs from files past
 //! memory.
+//!
+//! The `std` feature is on by default. Without it (`default-features = false`) the crate is
+//! `no_std` and has no dependency: there is no process to keep tables for and no pool, so every plan
+//! is made on tables the caller lends and every call runs where it is made. A plan takes every
+//! length its tables hold ([`Product::takes`]), so it is made once and kept.
 
+// Without the `std` feature the crate is `no_std`, with no heap and no dependency: plans on tables
+// the caller lends, every call where it is made. (A test build links `std` for its harness whatever
+// the features; the unit tests themselves are a build with `std`'s, so without it the helpers they
+// alone call are left over.)
+#![cfg_attr(not(any(feature = "std", test)), no_std)]
+#![cfg_attr(all(test, not(feature = "std")), allow(dead_code, unused_imports))]
 #![allow(long_running_const_eval)]
 
 mod convolution;
@@ -34,9 +45,9 @@ mod spectrum;
 mod transform;
 mod twiddles;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod profile;
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests;
 
 #[cfg(doctest)]
@@ -51,10 +62,9 @@ pub use spectrum::{DeviceStorage, Sign, Spectrum, SpectrumPlan, SpectrumStorage}
 // Not API: for the benchmark, examples and timings.
 #[doc(hidden)]
 pub mod dev {
-    pub use crate::convolution::{
-        ntt_convolution32, ntt_convolution64, ntt_product, ntt_product_scratch_len, ntt_sqr_convolution32,
-        ntt_sqr_convolution64,
-    };
+    #[cfg(feature = "std")]
+    pub use crate::convolution::ntt_product;
+    pub use crate::convolution::{ntt_convolution32, ntt_convolution64, ntt_product_scratch_len, ntt_sqr_convolution32, ntt_sqr_convolution64};
     pub use crate::crt::{ScaledCrt32, ScaledCrt64, CRT32, CRT64};
     pub use crate::field::{
         exp_cnt, mod_mul32, mod_pow32, ntt_lanes, ntt_lanes64, odd_part_fits, with_ntt_prime,
@@ -65,10 +75,9 @@ pub mod dev {
     pub use crate::transform::{
         ntt32, ntt64, ntt64_reduced, ntt_natural_order, ntt_one_lane, ntt_transform_order, transform32, NttSpectrum,
     };
-    pub use crate::twiddles::{
-        dyn_ntt_table32, dyn_ntt_table64, ntt_root32, ntt_root64, DynNTTTwidles32, DynNTTTwidles64, NTTBackward, NTTDir,
-        NTTForward, NTTTwidles32, NTTTwidles64, SliceNTTTwidles,
-    };
+    pub use crate::twiddles::{ntt_root32, ntt_root64, NTTBackward, NTTDir, NTTForward, NTTTwidles32, NTTTwidles64, SliceNTTTwidles};
+    #[cfg(feature = "std")]
+    pub use crate::twiddles::{dyn_ntt_table32, dyn_ntt_table64, DynNTTTwidles32, DynNTTTwidles64};
     /// The GPU a product runs on where its tuning sends it (`Tuning::device_from`), if any.
     #[cfg(feature = "wgpu")]
     pub use crate::gpu::adapter as gpu_adapter;
@@ -147,7 +156,7 @@ const fn at_least(v: Option<usize>, least: usize) -> Option<usize> {
 trait Knob: Sized {
     fn part(&self, part: &str) -> Option<Option<usize>>;
     fn with_part(self, part: &str, value: Option<usize>) -> Option<Self>;
-    fn source(&self) -> String;
+    fn source(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result;
 }
 
 impl Knob for usize {
@@ -157,11 +166,11 @@ impl Knob for usize {
     fn with_part(self, part: &str, value: Option<usize>) -> Option<Self> {
         value.filter(|_| part.is_empty())
     }
-    fn source(&self) -> String {
+    fn source(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         if *self == usize::MAX {
-            "usize::MAX".to_string()
+            f.write_str("usize::MAX")
         } else {
-            self.to_string()
+            write!(f, "{self}")
         }
     }
 }
@@ -173,10 +182,14 @@ impl Knob for Option<usize> {
     fn with_part(self, part: &str, value: Option<usize>) -> Option<Self> {
         part.is_empty().then_some(value)
     }
-    fn source(&self) -> String {
+    fn source(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Some(value) => format!("Some({})", value.source()),
-            None => "None".to_string(),
+            Some(value) => {
+                f.write_str("Some(")?;
+                value.source(f)?;
+                f.write_str(")")
+            }
+            None => f.write_str("None"),
         }
     }
 }
@@ -188,8 +201,8 @@ impl Knob for u32 {
     fn with_part(self, part: &str, value: Option<usize>) -> Option<Self> {
         value.filter(|_| part.is_empty()).map(|value| value.min(u32::MAX as usize) as u32)
     }
-    fn source(&self) -> String {
-        self.to_string()
+    fn source(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{self}")
     }
 }
 
@@ -208,8 +221,12 @@ impl Knob for Cut {
             _ => None,
         }
     }
-    fn source(&self) -> String {
-        format!("Cut {{ least: {}, count: {} }}", self.least.source(), self.count.source())
+    fn source(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Cut { least: ")?;
+        self.least.source(f)?;
+        f.write_str(", count: ")?;
+        self.count.source(f)?;
+        f.write_str(" }")
     }
 }
 
@@ -352,8 +369,8 @@ macro_rules! tuning {
         }
 
         /// As the calls that make it: the preset it comes from, then the fields it changes.
-        impl std::fmt::Debug for Tuning {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        impl core::fmt::Debug for Tuning {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 // A caller's tuning is a preset with fields set, so it has the crate's own numbers of
                 // a row; of those rows, the one it changes least.
                 let mut from: Option<(usize, Tuning, usize)> = None;
@@ -369,14 +386,17 @@ macro_rules! tuning {
                 write!(f, "Tuning::preset({threads})")?;
                 $(
                     if self.$field != base.$field {
-                        write!(f, ".{}({})", stringify!($with), Knob::source(&self.$field))?;
+                        write!(f, ".{}(", stringify!($with))?;
+                        Knob::source(&self.$field, f)?;
+                        f.write_str(")")?;
                     }
                 )*
                 // Only the crate's own tunings (its tests') have numbers of no row.
                 if from.is_none() {
                     $(
                         if self.$cfield != base.$cfield {
-                            write!(f, " {}={}", stringify!($cfield), Knob::source(&self.$cfield))?;
+                            write!(f, " {}=", stringify!($cfield))?;
+                            Knob::source(&self.$cfield, f)?;
                         }
                     )*
                 }
@@ -547,7 +567,9 @@ impl Tuning {
     /// other targets take the M1's).
     ///
     /// `preset(1)` never touches the pool: pass it where the caller's own threads are at work. A
-    /// wider preset uses the pool from [`pool_from`](Self::pool_from) of work.
+    /// wider preset uses the pool from [`pool_from`](Self::pool_from) of work. A build without the
+    /// `std` feature has no pool: every preset's calls run where they are made, on one thread, and
+    /// give the same words.
     ///
     /// Two things are the caller's and matter more than any field. The pool's width: with slow and
     /// fast cores, a pool of all of them is slower than one of the fast cores until calls are large
@@ -565,6 +587,7 @@ impl Tuning {
         best
     }
 
+    #[cfg(feature = "std")]
     pub(crate) const fn pooled(&self) -> Tuning {
         let mut pooled = *self;
         pooled.on_pool = true;
@@ -634,17 +657,21 @@ pub(crate) fn placed<R: Send>(floor: Option<usize>, work: usize, tuning: &Tuning
 
 #[inline(never)]
 fn placed_past<R: Send>(tuning: &Tuning, call: impl FnOnce(&Tuning) -> R + Send) -> R {
-    let pooled = tuning.pooled();
-    if rayon::current_thread_index().is_some() {
-        return call(&pooled);
-    }
-    if rayon::current_num_threads() > 1 {
-        return rayon::scope(|_| call(&pooled));
+    #[cfg(feature = "std")]
+    {
+        let pooled = tuning.pooled();
+        if rayon::current_thread_index().is_some() {
+            return call(&pooled);
+        }
+        if rayon::current_num_threads() > 1 {
+            return rayon::scope(|_| call(&pooled));
+        }
     }
     call(tuning)
 }
 
 // In turn on a pool of one thread.
+#[cfg(feature = "std")]
 fn join<A, B, RA, RB>(a: A, b: B) -> (RA, RB)
 where
     A: FnOnce() -> RA + Send,
@@ -656,6 +683,18 @@ where
         return (a(), b());
     }
     rayon::join(a, b)
+}
+
+// Without `std` there is no pool: in turn.
+#[cfg(not(feature = "std"))]
+fn join<A, B, RA, RB>(a: A, b: B) -> (RA, RB)
+where
+    A: FnOnce() -> RA + Send,
+    B: FnOnce() -> RB + Send,
+    RA: Send,
+    RB: Send,
+{
+    (a(), b())
 }
 
 fn join_if(par: bool, a: impl FnOnce() + Send, b: impl FnOnce() + Send) {

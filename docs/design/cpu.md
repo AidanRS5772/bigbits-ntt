@@ -21,6 +21,10 @@ A product of two operands of 64-bit limbs runs the same steps on each of its pri
 5. **CRT** across the primes: Garner's digits multiplied out, with each prime's 1/n and the
    pointwise product's 2^-32 (or 2^-64) folded into its constants. Three limbs a coefficient.
 6. **Carry** (`Product` only): coefficient k is lo + mid 2^64 + hi 2^128, added in at limb k.
+   The a + b - 1 coefficients leave one limb owed past the last, the product's top. It is kept
+   apart from the limbs (`Out::Carried`'s second): `Product` returns it to a caller whose limbs
+   are just the coefficients', and writes it after them, with zeros after it, where the caller
+   lent more.
 
 Two tiers run those steps on different primes and words:
 
@@ -35,6 +39,28 @@ Two tiers run those steps on different primes and words:
 
 A `Product` takes the 30-bit tier where it has sizes and the product is under the tuning's
 `wide`, and the 60-bit tier past either. A `Convolution` or `SpectrumPlan` names its tier.
+
+**A plan's lengths are its transforms'.** The lengths a plan is made for only choose its primes
+and sizes. Nothing after that reads them: the load takes each operand's own length, and the
+scratch, the tables and the CRT's constants are the sizes'. So a plan takes every pair of
+lengths it holds (`Plan::holds`): the a + b - 1 coefficients within the least of its primes'
+transforms, so none wraps, and the shorter operand's length within the products of two limbs
+its primes hold in a coefficient (five of the pool's hold about 2^21, so a plan made for a
+short second operand refuses two long ones; six, and the 60-bit tier's three, hold every length
+they reach). `Product::takes` and `Convolution::takes` are that rule and every call asserts it,
+in release too; a linear `Convolution` keeps as well to the `len` coefficients its three outputs
+are, zeros past the call's own, as a cyclic one always has. That takes in the lengths the plan
+was made for, every pair no longer in either operand, and the few percent past them to the next
+size (a plan made for 17,000 limbs twice runs at 36,864 points on the 30-bit tier and takes
+18,432 twice). An empty operand never reaches a transform: its product is zeros.
+
+A call costs the plan's transforms whatever its operands' lengths. On a plan made for 17,000
+limbs twice, on the i7's one thread: 1.9 ms on operands of 18,432 limbs and 1.7 ms on operands
+of 1,843, which take 0.15 ms on a plan of their own (3.8, 3.5 and 0.35 ms on the 60-bit tier).
+So the plan is what a caller keeps, where a cache would have kept its tables: across N-by-N
+products from 2^14 to 2^20 limbs there are 7 sets of tables a doubling of N on the 30-bit tier
+and 12 on the 60-bit tier, a kept plan serves all the lengths of its own set and below, and what
+the cache adds between two sets is little (`history.md`, 2026-12-03).
 
 ## 2. The 30-bit tier
 
@@ -210,12 +236,16 @@ is the front of the table for 2^(k+1). A table for n points is n pairs.
 
 Tables are built when first needed, by doubling (each stretch of powers is the stretch before
 times the base, so a vector takes several at once), and kept for the process in one cache a
-prime behind a reader-writer lock: a product's primes run on whichever threads take them.
+prime behind a reader-writer lock: a product's primes run on whichever threads take them. The
+caches are a build with `std`'s (a lock, `Arc` and `Vec`), with the constructors that read them;
+a build without it has the lent form below alone, and the same kernels on it.
 
 Every plan has a form on tables built in memory the caller lends instead (`Product::new_in`,
 `Convolution::cpu32_in`, `SpectrumPlan::cpu32_in`): a prime's table is its transform's length
 in words (`SliceNTTTwidles`), one prime's after another's, built when the plan is made. The plan
-carries them untyped (`Lent::Pool`) and each prime's call takes its own; the cache is neither
+carries them untyped (`Lent::Pool`) and each prime's call takes its own; nothing shares them
+between plans, and what a caller keeps to save the build is the plan, which takes every length
+its tables hold (section 1). The cache is neither
 read nor grown (`test_plans_on_lent_tables_leave_the_caches_alone` counts the fetches), and off
 the pool nothing is allocated (`tests/no_heap.rs`). The build is 0.54 to 0.59 ns a point on the
 i7 from 2^12 points, against a convolution's 8.5 to 12: 5 to 6% of a plan used once
@@ -248,6 +278,16 @@ time: NEON on AArch64, `simd128` where the build enables it, AVX-512 or AVX2 whe
 (`-C target-cpu=native`, `-C target-feature=+avx2`). A generic x86-64 build asks the CPU and runs
 the widest it has. Every form does the same steps on the same values, so they agree to the bit,
 lazy excess included, and the tests hold them to the one-lane form with `==`.
+
+The asking is the crate's own (`field::cpu`), by CPUID and XCR0 in `core` alone, so it needs
+nothing of `std`: once, the answer kept in a byte that every later call loads. It reads bit for
+bit what `std`'s `is_x86_feature_detected!` reads, and a test holds the two to each other. A wider
+register counts only where the system keeps it across a switch: OSXSAVE, then XCR0's SSE and AVX
+bits for AVX2, and its opmask and two ZMM bits as well for AVX-512. AVX-512 counts only with FMA
+and F16C too, which `#[target_feature]` takes AVX-512F to bring and no CPU has to have with it.
+Under SGX nothing is asked (CPUID faults in an enclave) and the kernels run a lane at a time. The
+`#[target_feature]` wrappers are sound by what this finds, so a feature a wrapper enables is
+asked for here with everything it brings.
 
 AVX2 runs natively on the i7 (a Core i7-8750H), both asked of the CPU and compiled in, and agrees
 with the one-lane form there. AVX-512 has never run. It compiles, its shuffle tables are checked,
@@ -529,6 +569,14 @@ convolutions together, and building a plan's lent tables their roots over `TABLE
 `TABLES64` (4), counts measured on the i7 (`guides/tuning.md`). Under the tier's floor
 (`pool_from`, `pool_from64`) the call runs where it is and nothing splits. Over it the call runs on rayon's pool: taken there once from a thread
 outside it, or run in place from one of its threads.
+
+Rayon is the `std` feature's. A build without it has no pool: `placed` runs every call where it
+is with the tuning it was given, so nothing below it splits, and `join` runs its two sides in
+turn. Nothing else differs between the two builds on a path a lent plan runs
+(`tests/no_std.rs` holds them to one digest of every word), and one thread's product takes the
+same time in both: over four pairs of runs on the i7 the build without `std` took 0.98 to 1.04
+times the other's, 2^14 to 2^20 limbs on both tiers, but for one pair at 1.06 to 1.09 on the
+60-bit rows.
 
 On the pool a product's primes and a convolution's two forward transforms always run side by
 side; a block of one transform splits from `split_from` points (4,096); and passes that are not

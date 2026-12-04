@@ -7,7 +7,7 @@ use super::field::{
 };
 use super::size::{
     cyclic32, cyclic64, least_cyclic32, least_cyclic64, ntt_size64, ntt_sizes32, size64_holding, sizes32_holding, Bound, NttError,
-    NttSizes, NttTooLarge, NTT_MAX_PRIMES, POINTS32, TABLE_POINTS64, TURN_POINTS64,
+    NttSizes, NttTooLarge, MODULUS64, NTT_MAX_PRIMES, POINTS32, TABLE_POINTS64, TURN_POINTS64,
 };
 use super::transform::{core_halves, each_stretch, fills64, loaded_under, pool_grain, stretches, transform32, transform64, transform64_of, under, Shared};
 use super::twiddles::{lend32, lend64, with_tables32, with_tables64, Lent, LentTables32, LentTables64, NTTBackward, NTTForward, NTTTwidles32, NTTTwidles64};
@@ -386,6 +386,18 @@ impl Plan {
         }
     }
 
+    // Whether it holds a convolution of `len` coefficients, each of at most `terms` products of two
+    // words: none wraps in a transform of its primes, and their product is past the greatest. What a
+    // plan holds is all its calls ask of the operands' lengths: its tables and its scratch are its
+    // sizes', whatever lengths it was made for.
+    pub(crate) fn holds(&self, len: usize, terms: usize) -> bool {
+        let bound = Bound::Terms(terms as u64);
+        match self {
+            Plan::Pool(sizes) => sizes.sizes().iter().all(|&n| len <= n) && bound.held_by(sizes.modulus()),
+            Plan::Wide(n) => len <= *n && bound.held_by(MODULUS64),
+        }
+    }
+
     // The words of tables it takes lent: a transform's length a pool prime, two words a point of each
     // 60-bit prime.
     pub(crate) fn table_len(&self) -> usize {
@@ -441,6 +453,7 @@ pub fn ntt_product_scratch_len(len_a: usize, len_b: usize, tuning: &Tuning) -> R
 
 /// Each coefficient of a b (a squared) as `lo[k] + mid[k] 2^64 + hi[k] 2^128`, `a.len() + b.len() -
 /// 1` of them, on the tier and device the tuning picks, in `scratch` (`ntt_product_scratch_len`).
+#[cfg(feature = "std")]
 pub fn ntt_product(
     a: &[u64],
     b: Option<&[u64]>,
@@ -459,25 +472,46 @@ pub fn ntt_product(
 /// and their sizes chosen for the operands' lengths, every prime's convolution, the CRT, and the
 /// carries, into the product's own limbs.
 ///
-/// Make one for the lengths, then lend it the product's limbs and its scratch (both lengths are
-/// the plan's to say). Built with the `wgpu` feature, a product of at least the tuning's
+/// Make one for the longest operands, then lend each call its product's limbs and the plan's
+/// scratch. The product of operands of a and b limbs has a + b, and a call takes at least a + b -
+/// 1 to write: given just those it returns the top limb, and given more it writes the top limb
+/// after them, zeros after it, and returns 0.
+///
+/// **A plan multiplies operands of every length its transforms hold** ([`takes`](Product::takes)):
+/// the lengths it was made for, any no longer than them, and a little past them. So a plan and
+/// its tables are made once and kept, and a new one is made only for lengths it does not take. A
+/// call costs what the plan's transforms cost whatever its operands' lengths, so operands far
+/// under the plan's are worth a plan of their own.
+///
+/// Built with the `wgpu` feature, a product of at least the tuning's
 /// [`device_from`](Tuning::device_from) coefficients runs on a GPU where there is one, and on the
 /// CPU where there is none or it declines: the same limbs either way.
 ///
 /// ```
 /// use bigbits_ntt::{Product, Tuning};
 ///
-/// let (a, b) = ([3, u64::MAX, 7], [u64::MAX, 2, 5, 11]);
+/// let (a, b) = ([3, u64::MAX, 7], [u64::MAX, 2, 5, u64::MAX]);
 /// let product = Product::new(a.len(), b.len(), &Tuning::default())?;
-/// let mut out = vec![0u64; product.out_len()];
 /// let mut scratch = vec![0u64; product.scratch_len()];
-/// product.mul(&a, &b, &mut out, &mut scratch);
-/// assert_eq!(out, [0xffff_ffff_ffff_fffd, 9, 4, 0x34, 0x1d, 0x58, 0]);
+/// // In the least limbs, a.len() + b.len() - 1, the top limb is returned.
+/// let mut out = vec![0u64; product.out_len()];
+/// let top = product.mul(&a, &b, &mut out, &mut scratch);
+/// assert_eq!((out, top), (vec![0xffff_ffff_ffff_fffd, 9, 4, 0x10, 0x2c, 0xffff_ffff_ffff_fff7], 7));
+/// // In more, it is written after them, zeros after it, and 0 is returned.
+/// let mut whole = vec![0u64; a.len() + b.len() + 1];
+/// assert_eq!(product.mul(&a, &b, &mut whole, &mut scratch), 0);
+/// assert_eq!(whole, [0xffff_ffff_ffff_fffd, 9, 4, 0x10, 0x2c, 0xffff_ffff_ffff_fff7, 7, 0]);
 ///
 /// // A square: a plan of one length twice.
 /// let square = Product::new(a.len(), a.len(), &Tuning::default())?;
-/// let mut out = vec![0u64; square.out_len()];
+/// let mut out = vec![0u64; 2 * a.len()];
 /// square.sqr(&a, &mut out, &mut vec![0u64; square.scratch_len()]);
+///
+/// // The plan made for 3 and 4 limbs takes shorter operands too, in its own scratch.
+/// assert!(product.takes(2, 4) && !product.takes(300, 400));
+/// let mut out = [0u64; 6];
+/// product.mul(&a[..2], &b, &mut out, &mut scratch);
+/// assert_eq!(out, [0xffff_ffff_ffff_fffd, 9, 0xb, 0xffff_ffff_ffff_fffb, 8, 0xffff_ffff_ffff_fffe]);
 /// # Ok::<(), bigbits_ntt::NttError>(())
 /// ```
 #[derive(Clone, Copy, Debug)]
@@ -490,8 +524,15 @@ pub struct Product<'t> {
 
 impl Product<'static> {
     /// A product of operands of `len_a` and `len_b` limbs under `tuning`, on the process's twiddle
-    /// tables. The error is for one too large for either tier.
+    /// tables: in a build with `std` (without it a plan is made by [`new_in`](Product::new_in)).
+    /// The error is for one too large for either tier.
+    #[cfg(feature = "std")]
     pub fn new(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<Self, NttError> {
+        Self::made(len_a, len_b, tuning)
+    }
+
+    // The plan for the lengths, with no tables yet: the process's, or those `new_in` lends it.
+    fn made(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<Self, NttError> {
         let plan = if len_a == 0 || len_b == 0 { None } else { Some(plan(len_a, len_b, tuning)?) };
         Ok(Product { plan, lens: (len_a, len_b), lent: None, tuning: *tuning })
     }
@@ -500,7 +541,7 @@ impl Product<'static> {
     /// `tuning` (whose [`wide`](Tuning::wide) picks the tier): a word a point of each prime's
     /// transform on the 30-bit tier, two on the 60-bit tier.
     pub fn table_len(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<usize, NttError> {
-        Ok(Product::new(len_a, len_b, tuning)?.plan.map_or(0, |plan| plan.table_len()))
+        Ok(Product::made(len_a, len_b, tuning)?.plan.map_or(0, |plan| plan.table_len()))
     }
 
     /// With [`TABLE_EXTRA`](Self::TABLE_EXTRA), the line every product's tables are under:
@@ -520,7 +561,7 @@ impl Product<'static> {
     /// let mut out = [0u64; 2 * N];
     ///
     /// // One thread's preset: the pool is never touched, and no preset sends a product to a GPU,
-    /// // so nothing here allocates.
+    /// // so nothing here allocates. In 2 N limbs the product is whole, and 0 is returned.
     /// let product = Product::new_in(N, N, &mut tables, &Tuning::preset(1))?;
     /// product.mul(&[u64::MAX; N], &[u64::MAX; N], &mut out, &mut scratch[..product.scratch_len()]);
     /// // (2^4096 - 1)^2 = 2^8192 - 2^4097 + 1.
@@ -565,14 +606,39 @@ impl<'t> Product<'t> {
     /// A product the tuning sends to a GPU ([`device_from`](Tuning::device_from), `None` in every
     /// preset) runs there as [`new`](Product::new)'s does, on the device's own tables.
     pub fn new_in(len_a: usize, len_b: usize, tables: &'t mut [u64], tuning: &Tuning) -> Result<Self, NttError> {
-        let mut product: Product<'t> = Product::new(len_a, len_b, tuning)?;
+        let mut product: Product<'t> = Product::made(len_a, len_b, tuning)?;
         product.lent = product.plan.map(|plan| plan.lend(tables, tuning));
         Ok(product)
     }
 
-    /// The product's limbs: `len_a + len_b`.
+    /// Whether the plan multiplies operands of `len_a` and `len_b` limbs: whether its transforms
+    /// hold the `len_a + len_b - 1` coefficients, and its primes a coefficient of the shorter
+    /// operand's length in products of two limbs. A plan takes the lengths it was made for, every
+    /// pair with neither operand longer than its own, and what more its transforms hold (they are
+    /// the least of the tier's sizes its own lengths fit, a few percent past them at most
+    /// lengths). An empty operand is always taken: its product is zero.
+    ///
+    /// ```
+    /// use bigbits_ntt::{Product, Tuning};
+    ///
+    /// let product = Product::new(17_000, 17_000, &Tuning::default())?;
+    /// assert!(product.takes(17_000, 17_000) && product.takes(9, 17_000) && product.takes(20_000, 14_000));
+    /// assert!(!product.takes(40_000, 40_000));
+    /// # Ok::<(), bigbits_ntt::NttError>(())
+    /// ```
+    pub fn takes(&self, len_a: usize, len_b: usize) -> bool {
+        len_a == 0 || len_b == 0 || self.plan.is_some_and(|plan| plan.holds(len_a.saturating_add(len_b) - 1, len_a.min(len_b)))
+    }
+
+    /// The least limbs `out` may be in a call on the lengths the plan was made for: `len_a +
+    /// len_b - 1`, all of the product but its top limb, which a call given just these returns
+    /// (none where an operand is empty). A call on other lengths takes its own operands' `a.len()
+    /// + b.len() - 1`.
     pub fn out_len(&self) -> usize {
-        self.lens.0 + self.lens.1
+        match self.lens {
+            (0, _) | (_, 0) => 0,
+            (len_a, len_b) => len_a + len_b - 1,
+        }
     }
 
     /// The limbs of scratch a call takes: the same whether it runs on the CPU or on a GPU, and at
@@ -582,12 +648,19 @@ impl<'t> Product<'t> {
         self.plan.map_or(0, |plan| plan.scratch_len(&self.tuning))
     }
 
-    /// `out` = a b. `a` and `b` are the plan's lengths, `out` is [`out_len`](Self::out_len) long
-    /// and `scratch` at least [`scratch_len`](Self::scratch_len); neither needs to be zeroed.
-    pub fn mul(&self, a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64]) {
+    /// `out` = a b. `a` and `b` are of any lengths the plan [`takes`](Self::takes) (others panic),
+    /// `out` is at least `a.len() + b.len() - 1` long ([`out_len`](Self::out_len), for the lengths
+    /// the plan was made for) and `scratch` at least [`scratch_len`](Self::scratch_len); neither
+    /// needs to be zeroed.
+    ///
+    /// The product's top limb, limb `a.len() + b.len() - 1`, is returned where `out` is just that
+    /// long. Where `out` is longer it is written there, with zeros in every limb after it, and 0
+    /// is returned. So `out` holds the whole product from `a.len() + b.len()` limbs. An empty
+    /// operand's product is zero in every limb of `out`.
+    pub fn mul(&self, a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
         assert!(
-            (a.len(), b.len()) == self.lens,
-            "a product of {} and {} limbs was given operands of {} and {}",
+            self.takes(a.len(), b.len()),
+            "a product made for {} and {} limbs does not take operands of {} and {}",
             self.lens.0,
             self.lens.1,
             a.len(),
@@ -596,19 +669,35 @@ impl<'t> Product<'t> {
         self.run(a, Some(b), out, scratch)
     }
 
-    /// `out` = a², on a plan made for `a.len()` twice.
-    pub fn sqr(&self, a: &[u64], out: &mut [u64], scratch: &mut [u64]) {
-        assert!((a.len(), a.len()) == self.lens, "a product of {} and {} limbs was given a square of {}", self.lens.0, self.lens.1, a.len());
+    /// `out` = a², on a plan that [`takes`](Self::takes) `a.len()` twice: `out` and what is
+    /// returned as [`mul`](Self::mul)'s.
+    pub fn sqr(&self, a: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
+        assert!(self.takes(a.len(), a.len()), "a product made for {} and {} limbs does not take a square of {}", self.lens.0, self.lens.1, a.len());
         self.run(a, None, out, scratch)
     }
 
-    fn run(&self, a: &[u64], b: Option<&[u64]>, out: &mut [u64], scratch: &mut [u64]) {
-        assert!(out.len() == self.out_len(), "a product of {} limbs was given {} to write", self.out_len(), out.len());
-        assert!(scratch.len() >= self.scratch_len(), "a product takes {} limbs of scratch and was given {}", self.scratch_len(), scratch.len());
-        let Some(plan) = &self.plan else {
-            return out.fill(0);
+    fn run(&self, a: &[u64], b: Option<&[u64]>, out: &mut [u64], scratch: &mut [u64]) -> u64 {
+        // All of this call's product but its top limb: none where an operand is empty.
+        let least = match (a.len(), b.unwrap_or(a).len()) {
+            (0, _) | (_, 0) => 0,
+            (len_a, len_b) => len_a + len_b - 1,
         };
-        product_any(plan, self.lent.as_ref(), a, b, Out::Carried(out), scratch, &self.tuning)
+        assert!(out.len() >= least, "a product of at least {least} limbs was given {} to write", out.len());
+        assert!(scratch.len() >= self.scratch_len(), "a product takes {} limbs of scratch and was given {}", self.scratch_len(), scratch.len());
+        let (limbs, past) = out.split_at_mut(least);
+        let mut top = 0;
+        if let (Some(plan), true) = (&self.plan, least > 0) {
+            product_any(plan, self.lent.as_ref(), a, b, Out::Carried(limbs, &mut top), scratch, &self.tuning);
+        }
+        // The top limb goes after the others where `out` has the room, and zeros after it.
+        match past.split_first_mut() {
+            Some((first, rest)) => {
+                *first = top;
+                rest.fill(0);
+                0
+            }
+            None => top,
+        }
     }
 }
 
@@ -634,15 +723,6 @@ pub enum Shape {
     /// a size enough of the tier's primes share: [`Convolution::cyclic_len32`] and
     /// [`cyclic_len64`](Convolution::cyclic_len64) give the least at or above a length.
     Cyclic { n: usize },
-}
-
-impl Shape {
-    pub(crate) fn takes(self, x: usize, y: usize) -> bool {
-        match self {
-            Shape::Linear { a, b } => (x, y) == (a, b),
-            Shape::Cyclic { n } => x <= n && y <= n,
-        }
-    }
 }
 
 /// An exact integer convolution of two sequences of `u64` (or of one with itself) on
@@ -685,12 +765,16 @@ pub struct Convolution<'t> {
 }
 
 impl Convolution<'static> {
-    /// On the CPU, on the pool of 30-bit primes.
+    /// On the CPU, on the pool of 30-bit primes, on the process's twiddle tables: in a build with
+    /// `std` (without it, [`cpu32_in`](Convolution::cpu32_in)).
+    #[cfg(feature = "std")]
     pub fn cpu32(shape: Shape, tuning: &Tuning) -> Result<Self, NttError> {
         Self::on(true, shape, Device::Cpu, tuning)
     }
 
-    /// On the CPU, on the three 60-bit primes.
+    /// On the CPU, on the three 60-bit primes, on the process's twiddle tables: in a build with
+    /// `std` (without it, [`cpu64_in`](Convolution::cpu64_in)).
+    #[cfg(feature = "std")]
     pub fn cpu64(shape: Shape, tuning: &Tuning) -> Result<Self, NttError> {
         Self::on(false, shape, Device::Cpu, tuning)
     }
@@ -781,7 +865,7 @@ impl<'t> Convolution<'t> {
     /// the plan holds while it lives. The process's cache is neither read nor grown, and a call
     /// that stays off the pool allocates nothing. Tables too short panic here.
     pub fn cpu32_in(shape: Shape, tables: &'t mut [u64], tuning: &Tuning) -> Result<Self, NttError> {
-        let mut conv: Convolution<'t> = Convolution::cpu32(shape, tuning)?;
+        let mut conv: Convolution<'t> = Convolution::on(true, shape, Device::Cpu, tuning)?;
         conv.lent = conv.plan.map(|plan| plan.lend(tables, tuning));
         Ok(conv)
     }
@@ -791,7 +875,7 @@ impl<'t> Convolution<'t> {
     /// [`cpu32_in`](Convolution::cpu32_in)'s are. The tables are whole, whatever
     /// [`leaf_roots64`](Tuning::leaf_roots64): 48 bytes a point, in memory for a call on files too.
     pub fn cpu64_in(shape: Shape, tables: &'t mut [u64], tuning: &Tuning) -> Result<Self, NttError> {
-        let mut conv: Convolution<'t> = Convolution::cpu64(shape, tuning)?;
+        let mut conv: Convolution<'t> = Convolution::on(false, shape, Device::Cpu, tuning)?;
         conv.lent = conv.plan.map(|plan| plan.lend(tables, tuning));
         Ok(conv)
     }
@@ -823,18 +907,31 @@ impl<'t> Convolution<'t> {
         self.plan.map_or(0, |plan| plan.scratch_len(&self.tuning))
     }
 
+    /// Whether the plan convolves sequences of `x` and `y` points. A cyclic shape takes at most n
+    /// of each. A linear one takes its own lengths and every pair no longer than them, and any
+    /// other whose `x + y - 1` coefficients are within its [`len`](Self::len) with the shorter
+    /// sequence within what its primes hold in a coefficient (the shorter of the shape's lengths,
+    /// at least). An empty sequence is always taken: every coefficient is zero.
+    pub fn takes(&self, x: usize, y: usize) -> bool {
+        match self.shape {
+            Shape::Linear { .. } => x == 0 || y == 0 || (x.saturating_add(y) - 1 <= self.len && self.plan.is_some_and(|plan| plan.holds(x + y - 1, x.min(y)))),
+            Shape::Cyclic { n } => x <= n && y <= n,
+        }
+    }
+
     /// The convolution of `x` and `y` into `lo`, `mid` and `hi` ([`len`](Self::len) each):
-    /// sequences of the shape's lengths (at most n each, for a cyclic one), of any `u64`s. No
-    /// buffer needs to be zeroed. The error is a GPU's.
+    /// sequences of any lengths the plan [`takes`](Self::takes) (others panic), of any `u64`s.
+    /// Every coefficient past a linear shape's `x.len() + y.len() - 1` is zero. No buffer needs to
+    /// be zeroed. The error is a GPU's.
     pub fn mul(&self, x: &[u64], y: &[u64], lo: &mut [u64], mid: &mut [u64], hi: &mut [u64], scratch: &mut [u64]) -> Result<(), NttError> {
-        assert!(self.shape.takes(x.len(), y.len()), "a convolution of {:?} was given {} and {}", self.shape, x.len(), y.len());
+        assert!(self.takes(x.len(), y.len()), "a convolution of {:?} does not take sequences of {} and {}", self.shape, x.len(), y.len());
         self.run(x, Some(y), [lo, mid, hi], scratch)
     }
 
-    /// The convolution of `x` with itself, on one forward transform a prime: a linear shape of
-    /// `x.len()` twice, or a cyclic one.
+    /// The convolution of `x` with itself, on one forward transform a prime: on a plan that
+    /// [`takes`](Self::takes) `x.len()` twice.
     pub fn sqr(&self, x: &[u64], lo: &mut [u64], mid: &mut [u64], hi: &mut [u64], scratch: &mut [u64]) -> Result<(), NttError> {
-        assert!(self.shape.takes(x.len(), x.len()), "a convolution of {:?} was given a square of {}", self.shape, x.len());
+        assert!(self.takes(x.len(), x.len()), "a convolution of {:?} does not take a square of {}", self.shape, x.len());
         self.run(x, None, [lo, mid, hi], scratch)
     }
 
@@ -894,10 +991,11 @@ pub(crate) fn plan_holding(pool: bool, len: usize, bound: Bound) -> Result<Plan,
     plan.ok_or(NttError::TooLarge { coefficients: len, bound })
 }
 
-// Three limbs a coefficient apart, or carried into the product's limbs.
+// Three limbs a coefficient apart, or carried into the product's limbs: a limb a coefficient, and the
+// limb owed past the last.
 pub(crate) enum Out<'a> {
     Split([&'a mut [u64]; 3]),
-    Carried(&'a mut [u64]),
+    Carried(&'a mut [u64], &'a mut u64),
 }
 
 impl Out<'_> {
@@ -905,14 +1003,14 @@ impl Out<'_> {
     pub(crate) fn coefficients(&self) -> usize {
         match self {
             Out::Split([lo, ..]) => lo.len(),
-            Out::Carried(out) => out.len() - 1,
+            Out::Carried(out, _) => out.len(),
         }
     }
 
     fn holds(&self, len: usize) -> bool {
         match self {
             Out::Split([lo, mid, hi]) => lo.len() == len && mid.len() == len && hi.len() == len,
-            Out::Carried(out) => out.len() == len + 1,
+            Out::Carried(out, _) => out.len() == len,
         }
     }
 
@@ -920,7 +1018,7 @@ impl Out<'_> {
     pub(crate) fn reborrow(&mut self) -> Out<'_> {
         match self {
             Out::Split([lo, mid, hi]) => Out::Split([&mut **lo, &mut **mid, &mut **hi]),
-            Out::Carried(out) => Out::Carried(out),
+            Out::Carried(out, top) => Out::Carried(out, top),
         }
     }
 }
@@ -999,7 +1097,7 @@ pub(crate) fn convolve_on(
                 let (crt, res) = (CRT32.scaled(sizes), &res[..sizes.cnt]);
                 match out {
                     Out::Split(limbs) => crt32_stretches(&crt, res, limbs, grain, tuning),
-                    Out::Carried(out) => carried(out, grain, &|at, limbs| {
+                    Out::Carried(out, top) => carried(out, top, grain, &|at, limbs| {
                         let mut part = [&[][..]; NTT_MAX_PRIMES];
                         for (part, res) in part.iter_mut().zip(res) {
                             *part = &res[at..at + limbs.len()];
@@ -1033,7 +1131,7 @@ pub(crate) fn convolve_on(
                 let (crt, res) = (CRT64.scaled(n), [&*r1, &*r2, &*r3]);
                 match out {
                     Out::Split(limbs) => crt64_stretches(&crt, res, limbs, grain),
-                    Out::Carried(out) => carried(out, grain, &|at, limbs| {
+                    Out::Carried(out, top) => carried(out, top, grain, &|at, limbs| {
                         let mut carry = Carry::default();
                         let part = res.map(|r| &r[at..at + limbs.len()]);
                         crt.crt_into(part, limbs.len(), [limbs, &mut [], &mut []], &mut carry);
@@ -1046,12 +1144,11 @@ pub(crate) fn convolve_on(
 }
 
 // A product's limbs, `crt(at, limbs)` carrying from `at` and returning what is owed past: in stretches
-// across the pool, each tail added into the ones after.
-fn carried(out: &mut [u64], grain: usize, crt: &(impl Fn(usize, &mut [u64]) -> [u64; 3] + Sync)) {
-    let (limbs, top) = out.split_at_mut(out.len() - 1);
+// across the pool, each tail added into the ones after, and the last's first limb the product's `top`.
+fn carried(limbs: &mut [u64], top: &mut u64, grain: usize, crt: &(impl Fn(usize, &mut [u64]) -> [u64; 3] + Sync)) {
     let tail = carry_stretches(limbs, 0, grain, crt);
     debug_assert!(tail[1] == 0 && tail[2] == 0, "a product carried past its limbs: {tail:x?}");
-    top[0] = tail[0];
+    *top = tail[0];
 }
 
 fn carry_stretches(limbs: &mut [u64], at: usize, grain: usize, crt: &(impl Fn(usize, &mut [u64]) -> [u64; 3] + Sync)) -> [u64; 3] {
