@@ -125,10 +125,11 @@ ran from files on an 8 GB M1 in 44 to 51 s (`examples/out_of_ram.rs`).
 ## 5. The carry
 
 `Product` hands the device its own limbs and the plan's scratch, and the device leaves the product
-carried in every way it holds one: straight from the mapped coefficients into the limbs where it
-is held whole; from mid and hi landed at the scratch's start where it is held as rows; and out of
-core from each batch's limbs, written over the residues it was gathered from. On the M1 that took
-0.92 to 0.95 of the time of landing three limbs a coefficient and carrying after. The limb owed
+carried in every way it holds one: where it is held whole (either tier), the CRT carries each
+workgroup in shared memory (a Kogge-Stone carry lookahead) and lands one carried limb a
+coefficient plus each workgroup's two-limb tail, which the host resolves in a short pass over the
+workgroup boundaries; from mid and hi landed at the scratch's start where it is held as rows; and
+out of core from each batch's limbs, written over the residues it was gathered from. The limb owed
 past the last coefficient's, the product's top, is handed back beside the limbs in each of the
 three, as the CPU's is: where it goes is `Product`'s (returned, or written where its caller lent
 the room).
@@ -137,10 +138,11 @@ the room).
 
 A `DeviceStorage` is one spectrum's room, a buffer a prime, made by a plan and taken only by that
 plan. Every call runs there: a forward transform (its limbs loaded in the first pass), a term (the
-pointwise product, then the scale or the shift's twist, added or taken from the sum), a pointwise
-product, and the way back (each prime's backward transform and the CRT on the band, signed where
-the bound is). Only limbs and a shifted term's twist cross: the twist's run table and run
-constants are made on the host, a few kilobytes a term.
+pointwise product, then the scale or the shift's twist, added or taken from the sum) or a fused
+batch of terms (`mul_add_terms`, deduplicating shared operands within the device's storage-buffer
+limit), a pointwise product, and the way back (each prime's backward transform and the CRT on the
+band, signed where the bound is). Only limbs and a shifted term's twist cross: the twist's run
+table and run constants are made on the host, a few kilobytes a term.
 
 **Only the way back is waited for.** Every other call is a submission the host does not wait on,
 so a call cannot return the device's fault: a spectrum carries the first one, and `invert`

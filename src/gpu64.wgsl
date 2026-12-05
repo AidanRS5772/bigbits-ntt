@@ -97,11 +97,15 @@ fn loaded(limb: W, two: bool) -> W {
     return v;
 }
 
+// a b / 2^64 for a under 16p and b under 2p: under 3p (`point_settled_on`).
+fn point_settled(a: W, b: W) -> W {
+    let m = mul_lo(mul_lo(a, b), cw(PINV));
+    return add(sub(mul_hi(a, b), mul_hi_p(m, word(PH))), cw(P));
+}
+
 // a b / 2^64 for points under 16p: under 3p (`point_on`).
 fn point(a: W, b: W) -> W {
-    let s = settled(b);
-    let m = mul_lo(mul_lo(a, s), cw(PINV));
-    return add(sub(mul_hi(a, s), mul_hi_p(m, word(PH))), cw(P));
+    return point_settled(a, settled(b));
 }
 
 // The core's butterflies (`transform.rs`), flags as literals.

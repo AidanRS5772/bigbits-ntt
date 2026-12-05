@@ -55,7 +55,8 @@ so anything here that a caller would see waits on that.
   first words are the host's cache's, built there once a size and sent (`design/gpu.md` 3). The
   other way round, the host's tables built on the device, was timed and dropped
   (`design/history.md`).
-- **A carrying CRT on the device**, which would bring a third of the bytes down.
+- **A carrying CRT for row-split and out-of-core products on the device** (whole products on both
+  tiers already carry in workgroup shared memory).
 - **Twiddles made on the way.** The first backward pass and the first forward pass after a trip
   read their twiddles at about twice the cost of the other passes. Making them on the way, or the
   60-bit tier's roots as one-word Montgomery values, would halve that traffic and the device's

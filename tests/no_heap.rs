@@ -169,9 +169,9 @@ fn convolutions_on_lent_tables_take_no_heap() {
     }
 }
 
-// Everything a spectrum plan does, on `plan`: a sum of a plain and a shifted, subtracted term; a
-// product of two spectra; a square, read as a band. Spectra in `store` (three of them), the
-// coefficients into `out` (nine runs of the plan's length).
+// Everything a spectrum plan does, on `plan`: a sum of a plain and a shifted, subtracted term (one
+// at a time and fused); a product of two spectra; a square, read as a band. Spectra in `store`
+// (three of them), the coefficients into `out` (twelve runs of the plan's length).
 fn spectra(plan: &SpectrumPlan, x: &[u64], y: &[u64], store: &mut [u64], out: &mut [u64]) {
     let len = plan.len();
     let mut stores = store.chunks_exact_mut(plan.spectrum_len());
@@ -184,6 +184,10 @@ fn spectra(plan: &SpectrumPlan, x: &[u64], y: &[u64], store: &mut [u64], out: &m
     sum.mul_add(&fx, &fy);
     sum.mul_add_shifted(&fx, &fy, 64 * 3 + 5, Sign::Minus);
     plan.invert(sum, next(), next(), next()).unwrap();
+
+    let mut fused = plan.zeroed(&mut *third);
+    fused.mul_add_terms(&[(&fx, &fy, 0, Sign::Plus), (&fx, &fy, 64 * 3 + 5, Sign::Minus)]);
+    plan.invert(fused, next(), next(), next()).unwrap();
 
     let mut both = plan.forward(x, &mut *third);
     both.mul_assign(&fy);
@@ -205,7 +209,7 @@ fn spectra_on_lent_tables_take_no_heap() {
         for pool in [true, false] {
             let cached = if pool { SpectrumPlan::cpu32(len, bound, &tuning) } else { SpectrumPlan::cpu64(len, bound, &tuning) }.unwrap();
             let mut store = vec![DIRTY; 3 * cached.spectrum_len()];
-            let (mut want, mut got) = (vec![DIRTY; 9 * len], vec![DIRTY; 9 * len]);
+            let (mut want, mut got) = (vec![DIRTY; 12 * len], vec![DIRTY; 12 * len]);
             spectra(&cached, &x, &y, &mut store, &mut want);
 
             let mut tables = vec![DIRTY; if pool { SpectrumPlan::table_len32(len, bound) } else { SpectrumPlan::table_len64(len, bound) }.unwrap()];

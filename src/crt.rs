@@ -232,10 +232,9 @@ pub(crate) fn assemble_wide<const K: usize>(crt: &ScaledCrt32, x: [u32; K]) -> [
     let (two, four) = crt.wide;
     let mid = d1 as u128 * two as u128;
     let (top_lo, top_hi) = (d2 as u128 * four.0 as u128, d2 as u128 * four.1 as u128);
-    let c0 = d0 as u128 + (mid as u64) as u128 + (top_lo as u64) as u128;
-    let c1 = (c0 >> 64) + (mid >> 64) + (top_lo >> 64) + (top_hi as u64) as u128;
-    let c2 = (c1 >> 64) + (top_hi >> 64);
-    [c0 as u64, c1 as u64, c2 as u64]
+    let sum01 = d0 as u128 + mid + top_lo;
+    let hi12 = (sum01 >> 64) + top_hi;
+    [sum01 as u64, hi12 as u64, (hi12 >> 64) as u64]
 }
 
 // The same in 32-bit words, carries run once.
@@ -588,10 +587,9 @@ impl ScaledCrt64 {
     fn assemble(&self, [x0, x1, x2]: [u64; 3]) -> [u64; 3] {
         let low = x0 as u128 + mul_wide64(x1, NTT_PRIMES64[0]);
         let (top_lo, top_hi) = (mul_wide64(x2, self.two.0), mul_wide64(x2, self.two.1));
-        let c0 = (low as u64) as u128 + (top_lo as u64) as u128;
-        let c1 = (c0 >> 64) + (low >> 64) + (top_lo >> 64) + (top_hi as u64) as u128;
-        let c2 = (c1 >> 64) + (top_hi >> 64);
-        [c0 as u64, c1 as u64, c2 as u64]
+        let sum01 = low + top_lo;
+        let hi12 = (sum01 >> 64) + top_hi;
+        [sum01 as u64, hi12 as u64, (hi12 >> 64) as u64]
     }
 
     /// Its constants as a GPU's CRT takes them (`gpu.rs`, `crt_kernel64`): `k[j][i]` with their second

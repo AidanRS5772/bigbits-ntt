@@ -1965,6 +1965,11 @@ fn batch_sums(x: &[Vec<u64>], terms: &[BatchTerm], len: usize) -> Vec<[u64; 4]> 
 
 // A batch on a spectrum plan, each output's coefficients as 192-bit words.
 fn run_batch(plan: &SpectrumPlan, x: &[Vec<u64>], outputs: &[Vec<BatchTerm>], len: usize) -> Vec<Vec<[u64; 3]>> {
+    run_batch_as(plan, x, outputs, len, false)
+}
+
+// The same, each output's terms in one `mul_add_terms` where `fused`.
+fn run_batch_as(plan: &SpectrumPlan, x: &[Vec<u64>], outputs: &[Vec<BatchTerm>], len: usize, fused: bool) -> Vec<Vec<[u64; 3]>> {
     #[cfg(feature = "wgpu")]
     if plan.on_gpu() {
         let mut stores: Vec<DeviceStorage> = x.iter().map(|_| plan.device_storage().unwrap()).collect();
@@ -1973,7 +1978,7 @@ fn run_batch(plan: &SpectrumPlan, x: &[Vec<u64>], outputs: &[Vec<BatchTerm>], le
             .iter()
             .map(|terms| {
                 let mut acc = plan.device_storage().unwrap();
-                batch_output(plan, &spectra, terms, plan.zeroed(&mut acc), len)
+                batch_output(plan, &spectra, terms, plan.zeroed(&mut acc), len, fused)
             })
             .collect();
     }
@@ -1984,14 +1989,20 @@ fn run_batch(plan: &SpectrumPlan, x: &[Vec<u64>], outputs: &[Vec<BatchTerm>], le
         .iter()
         .map(|terms| {
             let mut acc = vec![7u64; words];
-            batch_output(plan, &spectra, terms, plan.zeroed(&mut acc), len)
+            batch_output(plan, &spectra, terms, plan.zeroed(&mut acc), len, fused)
         })
         .collect()
 }
 
-fn batch_output(plan: &SpectrumPlan, spectra: &[Spectrum], terms: &[BatchTerm], mut sum: Spectrum, len: usize) -> Vec<[u64; 3]> {
-    for term in terms {
-        sum.mul_add_shifted(&spectra[term.a], &spectra[term.b], term.shift, if term.minus { Sign::Minus } else { Sign::Plus });
+fn batch_output(plan: &SpectrumPlan, spectra: &[Spectrum], terms: &[BatchTerm], mut sum: Spectrum, len: usize, fused: bool) -> Vec<[u64; 3]> {
+    let sign = |term: &BatchTerm| if term.minus { Sign::Minus } else { Sign::Plus };
+    if fused {
+        let list: Vec<_> = terms.iter().map(|term| (&spectra[term.a], &spectra[term.b], term.shift, sign(term))).collect();
+        sum.mul_add_terms(&list);
+    } else {
+        for term in terms {
+            sum.mul_add_shifted(&spectra[term.a], &spectra[term.b], term.shift, sign(term));
+        }
     }
     let (mut lo, mut mid, mut hi) = (vec![9u64; len], vec![9u64; len], vec![9u64; len]);
     plan.invert(sum, &mut lo, &mut mid, &mut hi).unwrap();
@@ -2034,13 +2045,61 @@ fn test_spectra_sum_shifted_signed_terms() {
         let bound = Bound::Signed(176);
         for plan in [SpectrumPlan::cpu32(len, bound, &t).unwrap(), SpectrumPlan::cpu64(len, bound, &t).unwrap()] {
             assert!(run_batch(&plan, &x, &outputs, len) == want, "a batch at {len} points on {:?}, {outputs:?}", plan_primes(&plan));
+            assert!(run_batch_as(&plan, &x, &outputs, len, true) == want, "a fused batch at {len} points on {:?}, {outputs:?}", plan_primes(&plan));
         }
         let mut tables = vec![DIRTY; SpectrumPlan::table_len32(len, bound).unwrap()];
         let lent = SpectrumPlan::cpu32_in(len, bound, &mut tables, &t).unwrap();
         assert!(run_batch(&lent, &x, &outputs, len) == want, "a batch at {len} points on lent tables");
+        assert!(run_batch_as(&lent, &x, &outputs, len, true) == want, "a fused batch at {len} points on lent tables");
         let mut tables = vec![DIRTY; SpectrumPlan::table_len64(len, bound).unwrap()];
         let lent = SpectrumPlan::cpu64_in(len, bound, &mut tables, &t).unwrap();
         assert!(run_batch(&lent, &x, &outputs, len) == want, "a batch at {len} points on lent 60-bit tables");
+        assert!(run_batch_as(&lent, &x, &outputs, len, true) == want, "a fused batch at {len} points on lent 60-bit tables");
+    }
+}
+
+// `mul_add_terms` leaves the very words the same terms leave one `mul_add_shifted` at a time: into a
+// fresh sum and into one with terms already in it, operands shared and not, empty operands skipped,
+// on both tiers, serial and across the pool.
+#[test]
+fn test_spectra_fuse_terms_into_the_same_words() {
+    let mut rng = StdRng::seed_from_u64(0xf05e);
+    for (round, len) in [12usize, 100, 135, 300, 9 << 5, 5000].into_iter().enumerate() {
+        let t = [SERIAL, ON_POOL, SERIAL.with_twist_run(16), ON_POOL.with_twist_run(1024)][round % 4];
+        let bound = Bound::Signed(176);
+        let x: Vec<Vec<u64>> = (0..4).map(|i| if i == 3 { Vec::new() } else { (0..len / 4).map(|_| rng.gen::<u64>() >> 8).collect() }).collect();
+        let pick = |rng: &mut StdRng| -> (usize, usize, u64, Sign) {
+            let (a, b) = (rng.gen_range(0..4), rng.gen_range(0..3));
+            let shift = 64 * rng.gen_range(0..=len / 4) as u64 + [0, 13, 40][rng.gen_range(0..3)];
+            (a, b, shift, if rng.gen() { Sign::Minus } else { Sign::Plus })
+        };
+        let lead: Vec<_> = (0..rng.gen_range(0..2)).map(|_| pick(&mut rng)).collect();
+        // Include a leading empty operand and, on larger rounds, more than `TERMS_BATCH` (8) active terms.
+        let count = if round >= 4 { 11 } else { 1 + round % 6 };
+        let terms: Vec<_> = [(3, 0, 0, Sign::Plus)].into_iter().chain((0..count).map(|_| pick(&mut rng))).chain([(3, 1, 0, Sign::Minus)]).collect();
+        for plan in [SpectrumPlan::cpu32(len, bound, &t).unwrap(), SpectrumPlan::cpu64(len, bound, &t).unwrap()] {
+            let w = plan.spectrum_len();
+            let mut store = vec![0u64; 4 * w];
+            let spectra: Vec<Spectrum> = store.chunks_exact_mut(w).zip(&x).map(|(s, x)| plan.forward(x, s)).collect();
+            let (mut one, mut fused) = (vec![7u64; w], vec![7u64; w]);
+            let (mut a, mut b) = (plan.zeroed(&mut one), plan.zeroed(&mut fused));
+            for &(i, j, shift, sign) in &lead {
+                a.mul_add_shifted(&spectra[i], &spectra[j], shift, sign);
+                b.mul_add_shifted(&spectra[i], &spectra[j], shift, sign);
+            }
+            for &(i, j, shift, sign) in &terms {
+                a.mul_add_shifted(&spectra[i], &spectra[j], shift, sign);
+            }
+            let list: Vec<_> = terms.iter().map(|&(i, j, shift, sign)| (&spectra[i], &spectra[j], shift, sign)).collect();
+            b.mul_add_terms(&list);
+            b.mul_add_terms(&[]);
+            assert!(a.words() == b.words(), "fused terms at {len} points on {:?}, {lead:?} then {terms:?}", plan_primes(&plan));
+            let (mut l1, mut m1, mut h1) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
+            let (mut l2, mut m2, mut h2) = (vec![1u64; len], vec![1u64; len], vec![1u64; len]);
+            plan.invert(a, &mut l1, &mut m1, &mut h1).unwrap();
+            plan.invert(b, &mut l2, &mut m2, &mut h2).unwrap();
+            assert!((l1, m1, h1) == (l2, m2, h2), "fused terms' coefficients at {len} points");
+        }
     }
 }
 
@@ -3252,7 +3311,8 @@ fn works(t: &Tuning, seed: u64) -> Vec<Vec<u64>> {
             BatchTerm { a: 2, b: 2, shift: 64 * 7, minus: true },
             BatchTerm { a: 1, b: 0, shift: 31, minus: true },
         ];
-        out.push(run_batch(&plan, &x, &[terms], len)[0].concat());
+        out.push(run_batch(&plan, &x, std::slice::from_ref(&terms), len)[0].concat());
+        out.push(run_batch_as(&plan, &x, &[terms], len, true)[0].concat());
     }
     out
 }
@@ -4376,7 +4436,7 @@ mod device {
         let bound = Bound::Signed(176);
         let lens = [1usize, 2, 5, 12, 47, 100, 300, 7 << 4, 21 << 3, 25 << 3, 27 << 3, 45 << 2, 135, 9 << 5, 3000, (1 << 13) + 5];
         for (round, &len) in lens.iter().enumerate() {
-            let t = [DEVICE_BOTH, DEVICE_BOTH.with_twist_run(1024), DEVICE_BOTH.with_twist_run(16)][round % 3];
+            let t = [DEVICE_BOTH, DEVICE_BOTH.with_twist_run(1024), DEVICE_BOTH.with_twist_run(16), DEVICE_BOTH.with_device_native64(0)][round % 4];
             let small = round % 2 == 1;
             let cap = (len / 2).max(1);
             let x: Vec<Vec<u64>> = (0..3).map(|_| (0..rng.gen_range(1..=cap)).map(|_| if small { rng.gen::<u64>() >> 24 } else { rng.gen() }).collect()).collect();
@@ -4398,6 +4458,7 @@ mod device {
                 let got = run_batch(&on, &x, &outputs, len);
                 assert!(got == want, "a batch at {len} points on the device, {:?}, {outputs:?}", crate::spectrum::plan_primes(&on));
                 assert!(got == run_batch(&off, &x, &outputs, len));
+                assert!(run_batch_as(&on, &x, &outputs, len, true) == want, "a fused batch at {len} points on the device, {:?}, {outputs:?}", crate::spectrum::plan_primes(&on));
             }
         }
 
@@ -4425,6 +4486,29 @@ mod device {
             dacc.mul_add(&dy, &dz);
             cacc.mul_add(&cy, &cz);
             spectrum_words_match(&on, &dacc, &cacc, "a term added");
+            {
+                // Fused on the device: the same words as the CPU's fused terms, and as its own one at a time.
+                let fused = [(&dx, &dy, 64 * 3 + 5, Sign::Minus), (&dy, &dz, 0, Sign::Plus), (&dz, &dx, 64 * 7, Sign::Plus), (&dx, &dx, 40, Sign::Minus)];
+                let cfused = [(&cx, &cy, 64 * 3 + 5, Sign::Minus), (&cy, &cz, 0, Sign::Plus), (&cz, &cx, 64 * 7, Sign::Plus), (&cx, &cx, 40, Sign::Minus)];
+                let (mut s5, mut s6) = (on.device_storage().unwrap(), on.device_storage().unwrap());
+                let (mut df, mut ds) = (on.zeroed(&mut s5), on.zeroed(&mut s6));
+                let mut cbuf = vec![0u64; w];
+                let mut cf = off.zeroed(&mut cbuf);
+                df.mul_add_terms(&fused);
+                cf.mul_add_terms(&cfused);
+                for &(a, b, shift, sign) in &fused {
+                    ds.mul_add_shifted(a, b, shift, sign);
+                }
+                spectrum_words_match(&on, &df, &cf, "fused terms");
+                assert!(df.device_bytes() == ds.device_bytes(), "fused terms on the device are not its terms one at a time");
+                // Room for one operand pair at a time: a pass per term, the first alone fresh.
+                gpu::TERMS_CAP.set(6);
+                let mut s7 = on.device_storage().unwrap();
+                let mut dc = on.zeroed(&mut s7);
+                dc.mul_add_terms(&fused);
+                gpu::TERMS_CAP.set(usize::MAX);
+                assert!(dc.device_bytes() == ds.device_bytes(), "fused terms split across passes");
+            }
             let (mut dprod, mut cprod) = (on.forward(&z, ds4), off.forward(&z, parts.next().unwrap()));
             dprod.mul_assign(&dy);
             cprod.mul_assign(&cy);

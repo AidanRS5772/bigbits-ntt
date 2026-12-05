@@ -208,6 +208,11 @@ fn spectra(words: &mut u64) {
                         sum.mul_add(&sx, &sy);
                         sum.mul_add_shifted(&sy, &sy, 64, Sign::Minus);
                         plan.invert(sum, &mut lo, &mut mid, &mut hi).unwrap();
+                        let (mut flo, mut fmid, mut fhi) = (vec![DIRTY; len], vec![DIRTY; len], vec![DIRTY; len]);
+                        let mut fused = plan.zeroed(&mut *acc);
+                        fused.mul_add_terms(&[(&sx, &sy, 0, Sign::Plus), (&sy, &sy, 64, Sign::Minus)]);
+                        plan.invert(fused, &mut flo, &mut fmid, &mut fhi).unwrap();
+                        assert!((&flo, &fmid, &fhi) == (&lo, &mid, &hi), "{la} by {lb} limbs as fused spectra, {plan:?}");
                         for limbs in [&lo, &mid, &hi] {
                             digest(words, limbs);
                         }

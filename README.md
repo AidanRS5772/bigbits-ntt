@@ -127,6 +127,8 @@ fn main() -> Result<(), bigbits_ntt::NttError> {
   from a coefficient on, as a middle product does.
 - **What a spectrum is.** It is lazy and in the stages' order, on each prime at the plan's size
   for it, so only spectra of one plan combine. It lives in storage the caller lends.
+  `mul_add_terms` combines several shifted, signed terms in one pass over the sum (keeping it
+  and shared operands in cache on the CPU and reading them once per dispatch on a GPU);
   `mul_assign` and `square` take pointwise products of spectra.
 - **On lent tables.** `SpectrumPlan::cpu32_in` and `cpu64_in` build the plan's twiddle tables in
   memory the caller lends (`table_len32(len, bound)` or `table_len64` words).

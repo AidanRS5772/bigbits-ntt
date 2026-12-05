@@ -144,9 +144,7 @@ fn batch() -> Result<(), NttError> {
     let sy = plan.forward(&y, parts.next().unwrap());
     let sz = plan.forward(&z, parts.next().unwrap());
     let mut out = plan.zeroed(parts.next().unwrap());
-    out.mul_add(&sx, &sy);
-    out.mul_add_shifted(&sz, &sz, 64 * 10 + 5, Sign::Minus);
-    out.mul_add(&sy, &sz);
+    out.mul_add_terms(&[(&sx, &sy, 0, Sign::Plus), (&sz, &sz, 64 * 10 + 5, Sign::Minus), (&sy, &sz, 0, Sign::Plus)]);
     let (mut lo, mut mid, mut hi) = (vec![0; len], vec![0; len], vec![0; len]);
     plan.invert(out, &mut lo, &mut mid, &mut hi)?;
     // The same sums by schoolbook, in 192-bit two's complement.
