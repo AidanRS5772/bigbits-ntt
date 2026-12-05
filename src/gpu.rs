@@ -471,12 +471,28 @@ fn schedule(k: u32, regs: u32, group: u32, columns: u32, storage: u32) -> Passes
 }
 
 // Coefficient t's limbs: Garner's digits under `Lazy`, then summed in 32-bit columns
-// (`assemble_words`).
+// (`assemble_words`). With `CARRY`, each workgroup carries its limbs in shared memory and writes
+// one limb a coefficient plus its two-limb carry tail at `[n..]`.
 fn crt_kernel(out: &mut String, key: &Key) {
     let primes = key.primes as usize;
     let signed = key.flags & SIGNED != 0;
-    let _ = writeln!(out, "@compute @workgroup_size(GROUP)\nfn {}(@builtin(global_invocation_id) id: vec3<u32>) {{", key.entry());
-    out.push_str("    let t = id.x + id.y * crt.row;\n    let n = crt.count;\n    if (t >= n) {\n        return;\n    }\n    let s = crt.at + t;\n");
+    let carry = key.flags & CARRY != 0;
+    let group = key.group;
+    if carry {
+        let _ = writeln!(out, "var<workgroup> sh_c1: array<vec2<u32>, {group}u>;");
+        let _ = writeln!(out, "var<workgroup> sh_c2: array<vec2<u32>, {group}u>;");
+        let _ = writeln!(out, "var<workgroup> sh_k: array<u32, {group}u>;");
+        let _ = writeln!(out, "var<workgroup> sh_gp0: array<u32, {group}u>;");
+        let _ = writeln!(out, "var<workgroup> sh_gp1: array<u32, {group}u>;\n");
+    }
+    if carry {
+        let _ = writeln!(out, "@compute @workgroup_size(GROUP)\nfn {}(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_id) local: vec3<u32>) {{", key.entry());
+        out.push_str("    let t = id.x + id.y * crt.row;\n    let n = crt.count;\n    let lid = local.x;\n    let wg = t / GROUP;\n");
+        out.push_str("    var c0 = vec2<u32>(0u, 0u);\n    var c1 = vec2<u32>(0u, 0u);\n    var c2 = vec2<u32>(0u, 0u);\n    if (t < n) {\n    let s = crt.at + t;\n");
+    } else {
+        let _ = writeln!(out, "@compute @workgroup_size(GROUP)\nfn {}(@builtin(global_invocation_id) id: vec3<u32>) {{", key.entry());
+        out.push_str("    let t = id.x + id.y * crt.row;\n    let n = crt.count;\n    if (t >= n) {\n        return;\n    }\n    let s = crt.at + t;\n");
+    }
     for j in 0..primes {
         let tri = j * (j + 1) / 2;
         let (k, kp) = (CRT_K + tri, CRT_K_SHOUP + tri);
@@ -518,18 +534,80 @@ fn crt_kernel(out: &mut String, key: &Key) {
             let _ = writeln!(out, "    {{ let o = crt_word({}u); let d = sum{k}.x - o; let b = u32(sum{k}.x < o) | u32(d < borrow); sum{k}.x = d - borrow; borrow = b; }}", CRT_OFFSET + k);
         }
     }
-    out.push_str("    limbs[2u * t] = sum0.x;\n    limbs[2u * t + 1u] = sum1.x;\n");
-    out.push_str("    limbs[2u * (n + t)] = sum2.x;\n    limbs[2u * (n + t) + 1u] = sum3.x;\n");
-    out.push_str("    limbs[2u * (2u * n + t)] = sum4.x;\n    limbs[2u * (2u * n + t) + 1u] = sum5.x;\n}\n\n");
+    if carry {
+        out.push_str("    c0 = vec2<u32>(sum0.x, sum1.x);\n    c1 = vec2<u32>(sum2.x, sum3.x);\n    c2 = vec2<u32>(sum4.x, sum5.x);\n    }\n");
+        out.push_str(
+            "    sh_c1[lid] = c1;
+    sh_c2[lid] = c2;
+    workgroupBarrier();
+    var b = vec2<u32>(0u, 0u);
+    if (lid >= 1u) { b = sh_c1[lid - 1u]; }
+    var c = vec2<u32>(0u, 0u);
+    if (lid >= 2u) { c = sh_c2[lid - 2u]; }
+    let ab = add64_c(c0, b);
+    let abc = add64_c(ab.xy, c);
+    let sv = abc.xy;
+    sh_k[lid] = ab.z + abc.z;
+    workgroupBarrier();
+    var kin = 0u;
+    if (lid >= 1u) { kin = sh_k[lid - 1u]; }
+    let vg = add64_c(sv, vec2<u32>(kin, 0u));
+    let v = vg.xy;
+    let pv = u32(v.x == 0xffffffffu && v.y == 0xffffffffu);
+    var gp = vg.z | (pv << 1u);
+    sh_gp0[lid] = gp;
+    workgroupBarrier();
+",
+        );
+        let steps = group.trailing_zeros();
+        for s in 0..steps {
+            let d = 1u32 << s;
+            let (src, dst) = if s % 2 == 0 { ("sh_gp0", "sh_gp1") } else { ("sh_gp1", "sh_gp0") };
+            let _ = writeln!(
+                out,
+                "    {{ var prev = 0u; if (lid >= {d}u) {{ prev = {src}[lid - {d}u]; }} gp = (gp & 1u) | ((gp >> 1u) & (prev & 1u)) | ((gp & prev) & 2u); {dst}[lid] = gp; workgroupBarrier(); }}"
+            );
+        }
+        let fin = if steps.is_multiple_of(2) { "sh_gp0" } else { "sh_gp1" };
+        let _ = writeln!(
+            out,
+            "    var cin = 0u;
+    if (lid >= 1u) {{ cin = {fin}[lid - 1u] & 1u; }}
+    let out_l = add64_c(v, vec2<u32>(cin, 0u)).xy;
+    if (t < n) {{
+        limbs[2u * t] = out_l.x;
+        limbs[2u * t + 1u] = out_l.y;
+    }}
+    if (wg * GROUP < n && lid == min(GROUP, n - wg * GROUP) - 1u) {{
+        var tc2 = vec2<u32>(0u, 0u);
+        if (lid >= 1u) {{ tc2 = sh_c2[lid - 1u]; }}
+        let s0 = add64_c(sh_c1[lid], tc2);
+        let s1 = add64_c(s0.xy, vec2<u32>(sh_k[lid] + ({fin}[lid] & 1u), 0u));
+        let tail1 = add64_c(sh_c2[lid], vec2<u32>(s0.z + s1.z, 0u)).xy;
+        let base = 2u * n + 4u * wg;
+        limbs[base] = s1.x;
+        limbs[base + 1u] = s1.y;
+        limbs[base + 2u] = tail1.x;
+        limbs[base + 3u] = tail1.y;
+    }}
+}}
+"
+        );
+    } else {
+        out.push_str("    limbs[2u * t] = sum0.x;\n    limbs[2u * t + 1u] = sum1.x;\n");
+        out.push_str("    limbs[2u * (n + t)] = sum2.x;\n    limbs[2u * (n + t) + 1u] = sum3.x;\n");
+        out.push_str("    limbs[2u * (2u * n + t)] = sum4.x;\n    limbs[2u * (2u * n + t) + 1u] = sum5.x;\n}\n\n");
+    }
 }
 
 // A term's flags: `FRESH` writes the sum, `MINUS` subtracts, `TWISTED` multiplies by the run's table
-// entry and constant, `PLAIN` by nothing. CRT: `SIGNED`.
+// entry and constant, `PLAIN` by nothing. CRT: `SIGNED`, `CARRY`.
 const FRESH: u32 = 1;
 const MINUS: u32 = 2;
 const TWISTED: u32 = 4;
 const PLAIN: u32 = 8;
 const SIGNED: u32 = 16;
+const CARRY: u32 = 32;
 
 // A term into `x` on one prime, kept narrow: `add_range`, `twisted_range` and `settle` under `Lazy`,
 // flags as literals.
@@ -552,6 +630,55 @@ fn term_kernel(out: &mut String, key: &Key) {
     }
     out.push_str(if flags & FRESH != 0 { "    let before = 0u;\n" } else { "    let before = x[i];\n" });
     out.push_str(if flags & MINUS != 0 { "    x[i] = fold(before + pr.p2 - t, pr.p2);\n}\n\n" } else { "    x[i] = fold(before + t, pr.p2);\n}\n\n" });
+}
+
+// Fused terms into `x` on one 30-bit prime: loads each distinct operand once, accumulates all terms
+// in a register, and writes `x[i]` once. Per-term parameters live at `meta[pr.len + 4 * j ..]`.
+fn terms_kernel(out: &mut String, key: &Key) {
+    let ops = key.ops as usize;
+    let count = key.terms_len as usize;
+    let fresh = key.flags & FRESH != 0;
+    let twisted = key.flags & TWISTED != 0;
+    for op in 1..ops {
+        let _ = writeln!(out, "@group(0) @binding({}) var<storage, read> op{op}: array<u32>;", 2 + op);
+    }
+    let _ = writeln!(out, "@group(0) @binding({}) var<storage, read> tinfo: array<u32>;", 2 + ops);
+    if twisted {
+        let _ = writeln!(out, "@group(0) @binding({}) var<storage, read> twist: array<u32>;", 3 + ops);
+        let _ = writeln!(out, "@group(0) @binding({}) var<storage, read> runs: array<u32>;", 4 + ops);
+    }
+    let _ = writeln!(out, "\n@compute @workgroup_size(GROUP)\nfn {}(@builtin(global_invocation_id) id: vec3<u32>) {{", key.entry());
+    out.push_str("    let i = index(id);\n    if (i >= pr.count) {\n        return;\n    }\n");
+    out.push_str("    let v0 = src[i];\n");
+    for op in 1..ops {
+        let _ = writeln!(out, "    let v{op} = op{op}[i];");
+    }
+    out.push_str(if fresh { "    var acc_v = 0u;\n" } else { "    var acc_v = x[i];\n" });
+    for j in 0..count {
+        let op = key.terms[j];
+        let tf = op.flags as u32;
+        let _ = writeln!(out, "    {{\n        let prod = mont(v{}, v{}, pr.p, pr.pinv);", op.x, op.y);
+        if tf & TWISTED != 0 {
+            let _ = writeln!(out, "        let m = pr.len + {}u;", 4 * j);
+            out.push_str("        let log_run = tinfo[m];\n        let run = 1u << log_run;\n");
+            out.push_str("        let l = tinfo[m + 1u] + (i & (run - 1u));\n        let g = tinfo[m + 2u] + 2u * (i >> log_run);\n");
+            out.push_str("        let t = mul_shoup(mul_shoup(prod, twist[l], twist[l + run], pr.p), runs[g], runs[g + 1u], pr.p);\n");
+        } else if tf & PLAIN != 0 {
+            out.push_str("        let t = fold(prod, pr.p2);\n");
+        } else {
+            let _ = writeln!(out, "        let m = pr.len + {}u;", 4 * j);
+            out.push_str("        let t = mul_shoup(prod, tinfo[m], tinfo[m + 1u], pr.p);\n");
+        }
+        let first_fresh = fresh && j == 0;
+        let minus = tf & MINUS != 0;
+        out.push_str(match (first_fresh, minus) {
+            (true, false) => "        acc_v = t;\n    }\n",
+            (true, true) => "        acc_v = fold(pr.p2 - t, pr.p2);\n    }\n",
+            (false, false) => "        acc_v = fold(acc_v + t, pr.p2);\n    }\n",
+            (false, true) => "        acc_v = fold(acc_v + pr.p2 - t, pr.p2);\n    }\n",
+        });
+    }
+    out.push_str("    x[i] = acc_v;\n}\n\n");
 }
 
 // The 60-bit tier's kernels, loop-free, each running steps of `steps64` with the CPU's butterflies and
@@ -868,14 +995,16 @@ fn term_kernel64(out: &mut String, key: &Key64) {
         out.push_str("@group(0) @binding(4) var<storage, read> twist: array<W>;\n@group(0) @binding(5) var<storage, read> runs: array<W>;\n");
     }
     let _ = writeln!(out, "\n@compute @workgroup_size(GROUP)\nfn {}(@builtin(global_invocation_id) id: vec3<u32>) {{", key.entry());
-    out.push_str("    let i = index(id);\n    if (i >= word(COUNT)) {\n        return;\n    }\n    let prod = point(tw[i], ys[i]);\n");
+    out.push_str("    let i = index(id);\n    if (i >= word(COUNT)) {\n        return;\n    }\n");
     if flags & TWISTED != 0 {
         out.push_str("    let l = word(4u) + (i & ((1u << word(3u)) - 1u));\n    let g = word(5u) + (i >> word(3u));\n");
-        out.push_str("    let turned = mulr(prod, Root(twist[2u * l], twist[2u * l + 1u]));\n    let t = mulr(turned, Root(runs[2u * g], runs[2u * g + 1u]));\n");
+        out.push_str("    let xr = mulr(tw[i], Root(runs[2u * g], runs[2u * g + 1u]));\n");
+        out.push_str("    let yt = mulr(ys[i], Root(twist[2u * l], twist[2u * l + 1u]));\n");
+        out.push_str("    let t = point_settled(xr, yt);\n");
     } else if flags & PLAIN != 0 {
-        out.push_str("    let t = prod;\n");
+        out.push_str("    let t = point(tw[i], ys[i]);\n");
     } else {
-        out.push_str("    let t = mulr(prod, croot(6u));\n");
+        out.push_str("    let t = point_settled(tw[i], mulr(ys[i], croot(6u)));\n");
     }
     out.push_str(match (flags & FRESH != 0, flags & MINUS != 0) {
         (true, false) => "    x[i] = t;\n}\n\n",
@@ -883,6 +1012,58 @@ fn term_kernel64(out: &mut String, key: &Key64) {
         (false, false) => "    x[i] = under(add(x[i], t), cw(P4));\n}\n\n",
         (false, true) => "    x[i] = under(sub(add(x[i], add(cw(P), cw(P2))), t), cw(P4));\n}\n\n",
     });
+}
+
+// Fused terms into `x` on a 60-bit prime, kept under 4p with the CPU's words. Per-term parameters
+// live at `meta[word(3u) + 4 * j ..]`.
+fn terms_kernel64(out: &mut String, key: &Key64) {
+    let ops = key.ops as usize;
+    let count = key.terms_len as usize;
+    let fresh = key.flags & FRESH != 0;
+    let twisted = key.flags & TWISTED != 0;
+    for op in 1..ops {
+        let _ = writeln!(out, "@group(0) @binding({}) var<storage, read> op{op}: array<W>;", 2 + op);
+    }
+    let _ = writeln!(out, "@group(0) @binding({}) var<storage, read> tinfo: array<u32>;", 2 + ops);
+    if twisted {
+        let _ = writeln!(out, "@group(0) @binding({}) var<storage, read> twist: array<W>;", 3 + ops);
+        let _ = writeln!(out, "@group(0) @binding({}) var<storage, read> runs: array<W>;", 4 + ops);
+    }
+    let _ = writeln!(out, "\n@compute @workgroup_size(GROUP)\nfn {}(@builtin(global_invocation_id) id: vec3<u32>) {{", key.entry());
+    out.push_str("    let i = index(id);\n    if (i >= word(COUNT)) {\n        return;\n    }\n");
+    out.push_str("    let v0 = tw[i];\n");
+    for op in 1..ops {
+        let _ = writeln!(out, "    let v{op} = op{op}[i];");
+    }
+    out.push_str(if fresh { "    var acc_v = w_of(0u, 0u);\n" } else { "    var acc_v = x[i];\n" });
+    for j in 0..count {
+        let op = key.terms[j];
+        let tf = op.flags as u32;
+        out.push_str("    {\n");
+        if tf & TWISTED != 0 {
+            let _ = writeln!(out, "        let m = word(3u) + {}u;", 4 * j);
+            out.push_str("        let log_run = tinfo[m];\n");
+            out.push_str("        let l = tinfo[m + 1u] + (i & ((1u << log_run) - 1u));\n        let g = tinfo[m + 2u] + (i >> log_run);\n");
+            let _ = writeln!(out, "        let xr = mulr(v{}, Root(runs[2u * g], runs[2u * g + 1u]));", op.x);
+            let _ = writeln!(out, "        let yt = mulr(v{}, Root(twist[2u * l], twist[2u * l + 1u]));", op.y);
+            out.push_str("        let t = point_settled(xr, yt);\n");
+        } else if tf & PLAIN != 0 {
+            let _ = writeln!(out, "        let t = point(v{}, v{});", op.x, op.y);
+        } else {
+            let _ = writeln!(out, "        let m = word(3u) + {}u;", 4 * j);
+            out.push_str("        let k = Root(w_of(tinfo[m], tinfo[m + 1u]), w_of(tinfo[m + 2u], tinfo[m + 3u]));\n");
+            let _ = writeln!(out, "        let t = point_settled(v{}, mulr(v{}, k));", op.x, op.y);
+        }
+        let first_fresh = fresh && j == 0;
+        let minus = tf & MINUS != 0;
+        out.push_str(match (first_fresh, minus) {
+            (true, false) => "        acc_v = t;\n    }\n",
+            (true, true) => "        acc_v = sub(add(cw(P), cw(P2)), t);\n    }\n",
+            (false, false) => "        acc_v = under(add(acc_v, t), cw(P4));\n    }\n",
+            (false, true) => "        acc_v = under(sub(add(acc_v, add(cw(P), cw(P2))), t), cw(P4));\n    }\n",
+        });
+    }
+    out.push_str("    x[i] = acc_v;\n}\n\n");
 }
 
 // A trip over consecutive outer stages: thread j of block b holds points b `LEN` + j + m `LEG` and runs
@@ -935,18 +1116,48 @@ fn trip_kernel64(out: &mut String, key: &Key64) {
 }
 
 // Coefficient t's limbs from the three residues: Garner's digits multiplied out (`ScaledCrt64::digits`,
-// `assemble`). Out: lo, mid, hi, `LEN` each. Its words from 16 (`crt_words64`).
+// `assemble`). Out: lo, mid, hi, `LEN` each (or with `CARRY`, carried limbs in `[0..LEN)` and each
+// workgroup's two-limb carry tail in `[LEN..]`). Its words from 16 (`crt_words64`).
 fn crt_kernel64(out: &mut String, key: &Key64) {
     let signed = key.flags & SIGNED != 0;
+    let carry = key.flags & CARRY != 0;
+    let group = key.group;
     let bias = |out: &mut String, line: &str| {
         if signed {
             out.push_str(line);
         }
     };
     out.push_str("@group(0) @binding(3) var<storage, read> r1: array<W>;\n@group(0) @binding(4) var<storage, read> r2: array<W>;\n\n");
-    let _ = writeln!(out, "@compute @workgroup_size(GROUP)\nfn {}(@builtin(global_invocation_id) id: vec3<u32>) {{", key.entry());
-    out.push_str(
-        "    let t = index(id);
+    if carry {
+        let _ = writeln!(out, "var<workgroup> sh_c1: array<W, {group}u>;");
+        let _ = writeln!(out, "var<workgroup> sh_c2: array<W, {group}u>;");
+        let _ = writeln!(out, "var<workgroup> sh_k: array<u32, {group}u>;");
+        let _ = writeln!(out, "var<workgroup> sh_gp0: array<u32, {group}u>;");
+        let _ = writeln!(out, "var<workgroup> sh_gp1: array<u32, {group}u>;\n");
+        let _ = writeln!(out, "@compute @workgroup_size(GROUP)\nfn {}(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_id) local: vec3<u32>) {{", key.entry());
+        out.push_str(
+            "    let t = index(id);
+    let len = word(2u);
+    let lid = local.x;
+    let wg = t / GROUP;
+    var c0 = w_of(0u, 0u);
+    var c1 = w_of(0u, 0u);
+    var c2 = w_of(0u, 0u);
+    if (t < word(COUNT)) {
+    let at = word(3u) + t;
+    let p0 = cw(16u);
+    let p1 = cw(18u);
+    let p2 = cw(20u);
+    let h0 = word(22u);
+    let h1 = word(23u);
+    let h2 = word(24u);
+    var x0 = shoup(tw[at], croot(32u), h0);
+",
+        );
+    } else {
+        let _ = writeln!(out, "@compute @workgroup_size(GROUP)\nfn {}(@builtin(global_invocation_id) id: vec3<u32>) {{", key.entry());
+        out.push_str(
+            "    let t = index(id);
     if (t >= word(COUNT)) {
         return;
     }
@@ -960,7 +1171,8 @@ fn crt_kernel64(out: &mut String, key: &Key64) {
     let h2 = word(24u);
     var x0 = shoup(tw[at], croot(32u), h0);
 ",
-    );
+        );
+    }
     bias(out, "    x0 = under(add(x0, cw(64u)), cw(60u));\n");
     out.push_str("    x0 = under(x0, p0);\n    var x1 = sub(add(shoup(r1[at], croot(40u), h1), cw(26u)), shoup(x0, croot(36u), h1));\n");
     bias(out, "    x1 = under(add(x1, cw(66u)), cw(62u));\n");
@@ -974,30 +1186,91 @@ fn crt_kernel64(out: &mut String, key: &Key64) {
     let top1 = mul_hi(x2, cw(56u));
     let top2 = mul_lo(x2, cw(58u));
     let top3 = mul_hi(x2, cw(58u));
-    let c0 = add(low, top0);
-    let s1 = add(high, w_of(u32(less(c0, low)), 0u));
+    let l0 = add(low, top0);
+    let s1 = add(high, w_of(u32(less(l0, low)), 0u));
     let s2 = add(s1, top1);
-    let c1 = add(s2, top2);
-    let carry = u32(less(s1, high)) + u32(less(s2, s1)) + u32(less(c1, s2));
-    var c2 = add(top3, w_of(carry, 0u));
+    let l1 = add(s2, top2);
+    let lcarry = u32(less(s1, high)) + u32(less(s2, s1)) + u32(less(l1, s2));
+    var l2 = add(top3, w_of(lcarry, 0u));
 ",
     );
-    if signed {
+    if carry {
+        out.push_str("    c0 = l0;\n    c1 = l1;\n    c2 = l2;\n    }\n");
+        out.push_str(
+            "    sh_c1[lid] = c1;
+    sh_c2[lid] = c2;
+    workgroupBarrier();
+    var b = w_of(0u, 0u);
+    if (lid >= 1u) { b = sh_c1[lid - 1u]; }
+    var c = w_of(0u, 0u);
+    if (lid >= 2u) { c = sh_c2[lid - 2u]; }
+    let ab = add(c0, b);
+    let cab = u32(less(ab, c0));
+    let sv = add(ab, c);
+    sh_k[lid] = cab + u32(less(sv, ab));
+    workgroupBarrier();
+    var kin = 0u;
+    if (lid >= 1u) { kin = sh_k[lid - 1u]; }
+    let v = add(sv, w_of(kin, 0u));
+    let gv = u32(less(v, sv));
+    let pv = u32(w_lo(v) == 0xffffffffu && w_hi(v) == 0xffffffffu);
+    var gp = gv | (pv << 1u);
+    sh_gp0[lid] = gp;
+    workgroupBarrier();
+",
+        );
+        let steps = group.trailing_zeros();
+        for s in 0..steps {
+            let d = 1u32 << s;
+            let (src, dst) = if s % 2 == 0 { ("sh_gp0", "sh_gp1") } else { ("sh_gp1", "sh_gp0") };
+            let _ = writeln!(
+                out,
+                "    {{ var prev = 0u; if (lid >= {d}u) {{ prev = {src}[lid - {d}u]; }} gp = (gp & 1u) | ((gp >> 1u) & (prev & 1u)) | ((gp & prev) & 2u); {dst}[lid] = gp; workgroupBarrier(); }}"
+            );
+        }
+        let fin = if steps.is_multiple_of(2) { "sh_gp0" } else { "sh_gp1" };
+        let _ = writeln!(
+            out,
+            "    var cin = 0u;
+    if (lid >= 1u) {{ cin = {fin}[lid - 1u] & 1u; }}
+    let out_l = add(v, w_of(cin, 0u));
+    if (t < word(COUNT)) {{
+        x[t] = out_l;
+    }}
+    let n = word(COUNT);
+    if (wg * GROUP < n && lid == min(GROUP, n - wg * GROUP) - 1u) {{
+        var tc2 = w_of(0u, 0u);
+        if (lid >= 1u) {{ tc2 = sh_c2[lid - 1u]; }}
+        let s0 = add(sh_c1[lid], tc2);
+        let cs0 = u32(less(s0, tc2));
+        let tail0 = add(s0, w_of(sh_k[lid] + ({fin}[lid] & 1u), 0u));
+        let cs1 = u32(less(tail0, s0));
+        let tail1 = add(sh_c2[lid], w_of(cs0 + cs1, 0u));
+        let base = len + 2u * wg;
+        x[base] = tail0;
+        x[base + 1u] = tail1;
+    }}
+}}
+"
+        );
+    } else if signed {
         out.push_str(
             "    let o0 = cw(70u);
     let o1 = cw(72u);
-    let b0 = u32(less(c0, o0));
-    let d1 = sub(c1, o1);
-    let b1 = u32(less(c1, o1)) | u32(less(d1, w_of(b0, 0u)));
-    c2 = sub(sub(c2, cw(74u)), w_of(b1, 0u));
-    x[t] = sub(c0, o0);
+    let b0 = u32(less(l0, o0));
+    let d1 = sub(l1, o1);
+    let b1 = u32(less(l1, o1)) | u32(less(d1, w_of(b0, 0u)));
+    l2 = sub(sub(l2, cw(74u)), w_of(b1, 0u));
+    x[t] = sub(l0, o0);
     x[len + t] = sub(d1, w_of(b0, 0u));
+    x[2u * len + t] = l2;
+}
+
 ",
         );
     } else {
-        out.push_str("    x[t] = c0;\n    x[len + t] = c1;\n");
+        out.push_str("    x[t] = l0;\n    x[len + t] = l1;\n    x[2u * len + t] = l2;\n}\n\n");
     }
-    out.push_str("    x[2u * len + t] = c2;\n}\n\n");
 }
 
 // A table's core roots on the device (`TableSpec64`): entry e is root e mod 2^`CS` of block e >> `CS`,
@@ -1228,6 +1501,7 @@ enum Kernel {
     Pointwise,
     Square,
     Term,
+    Terms,
     Crt,
     #[cfg(test)]
     Probe,
@@ -1248,6 +1522,7 @@ impl Kernel {
             Kernel::Pointwise => "pointwise",
             Kernel::Square => "square",
             Kernel::Term => "term",
+            Kernel::Terms => "terms",
             Kernel::Crt => "crt_limbs",
             #[cfg(test)]
             Kernel::Probe => "probe",
@@ -1256,8 +1531,34 @@ impl Kernel {
 }
 
 // What each pipeline binds from 1: `w` written, `r` read. The CRT's are `CRT_ACCESS`.
-const ACCESS: [&str; 8] = ["wr", "w", "wrr", "wrrr", "wrrrr", "wrw", "wrwrr", "wrrrwrr"];
+const READ_ACCESS: [&str; 12] = [
+    "w",
+    "wr",
+    "wrr",
+    "wrrr",
+    "wrrrr",
+    "wrrrrr",
+    "wrrrrrr",
+    "wrrrrrrr",
+    "wrrrrrrrr",
+    "wrrrrrrrrr",
+    "wrrrrrrrrrr",
+    "wrrrrrrrrrrr",
+];
+const ACCESS: [&str; 15] = [
+    "wr", "w", "wrr", "wrrr", "wrrrr", "wrrrrr", "wrrrrrr", "wrrrrrrr", "wrrrrrrrr", "wrrrrrrrrr", "wrrrrrrrrrr", "wrrrrrrrrrrr", "wrw", "wrwrr", "wrrrwrr",
+];
 const CRT_ACCESS: &str = "crt";
+
+const MAX_FUSED_TERMS: usize = 8;
+const MAX_FUSED_OPS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+struct TermOp {
+    x: u8,
+    y: u8,
+    flags: u8,
+}
 
 // A pipeline: its kernel, what its code is written for, its workgroup size, its product width.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -1275,6 +1576,9 @@ struct Key {
     group: u32,
     wide: bool,
     flags: u32,
+    ops: u8,
+    terms_len: u8,
+    terms: [TermOp; MAX_FUSED_TERMS],
 }
 
 impl Key {
@@ -1284,6 +1588,7 @@ impl Key {
             (Kernel::Square, ..) => "w",
             (Kernel::Term, ..) if self.flags & TWISTED != 0 => "wrrrr",
             (Kernel::Term, ..) => "wrr",
+            (Kernel::Terms, ..) => READ_ACCESS[self.ops as usize + 1 + if self.flags & TWISTED != 0 { 2 } else { 0 }],
             (Kernel::TileMul, ..) | (Kernel::TileFwd, true, false) => "wrr",
             (Kernel::TripFwd | Kernel::TripBwd, false, _) => "wrrr",
             (Kernel::TripFwd, true, false) => "wrrrr",
@@ -1306,7 +1611,13 @@ impl Key {
             Kernel::TileFwd | Kernel::TileBwd => format!("{}{}{}_{}{}_{}", self.kernel.entry(), if self.load { "_load" } else { "" }, if self.pair { "_pair" } else { "" }, if self.strided { "s" } else { "c" }, self.layers, self.regs),
             Kernel::TileMul | Kernel::TileSqr => format!("{}{}_{}", self.kernel.entry(), self.layers, self.regs),
             Kernel::TripFwd | Kernel::TripBwd => format!("{}{}{}{}", self.kernel.entry(), if self.load { "_load" } else { "" }, if self.pair { "_pair" } else { "" }, self.odd),
-            Kernel::Crt => format!("{}{}{}", self.kernel.entry(), self.primes, if self.flags & SIGNED != 0 { "_signed" } else { "" }),
+            Kernel::Crt => format!(
+                "{}{}{}{}",
+                self.kernel.entry(),
+                self.primes,
+                if self.flags & SIGNED != 0 { "_signed" } else { "" },
+                if self.flags & CARRY != 0 { "_carry" } else { "" }
+            ),
             Kernel::Term => format!("{}{}", self.kernel.entry(), self.flags),
             _ => self.kernel.entry().to_string(),
         }
@@ -1362,6 +1673,7 @@ enum Kernel64 {
     Crt,
     Roots,
     Term,
+    Terms,
     Reduce,
     #[cfg(test)]
     Probe,
@@ -1384,6 +1696,9 @@ struct Key64 {
     load: Option<bool>,
     batch: bool,
     flags: u32,
+    ops: u8,
+    terms_len: u8,
+    terms: [TermOp; MAX_FUSED_TERMS],
 }
 
 impl Key64 {
@@ -1399,6 +1714,7 @@ impl Key64 {
             (Kernel64::Roots, _) => "wr",
             (Kernel64::Term, _) if self.flags & TWISTED != 0 => "wrrrr",
             (Kernel64::Term, _) => "wrr",
+            (Kernel64::Terms, _) => READ_ACCESS[self.ops as usize + 1 + if self.flags & TWISTED != 0 { 2 } else { 0 }],
             (Kernel64::Reduce, _) => "w",
             #[cfg(test)]
             (Kernel64::Probe, _) => "wr",
@@ -1416,9 +1732,11 @@ impl Key64 {
             Kernel64::Square => "square64",
             Kernel64::Load => "load64",
             Kernel64::Crt if self.flags & SIGNED != 0 => "crt64_signed",
+            Kernel64::Crt if self.flags & CARRY != 0 => "crt64_carry",
             Kernel64::Crt => "crt64",
             Kernel64::Roots => "roots64",
             Kernel64::Term => "term64",
+            Kernel64::Terms => "terms64",
             Kernel64::Reduce => "reduce64",
             #[cfg(test)]
             Kernel64::Probe => "probe",
@@ -1440,6 +1758,7 @@ impl Key64 {
             Kernel64::TileMul | Kernel64::TileSqr => tile_mul_kernel64(&mut text, self),
             Kernel64::Pointwise | Kernel64::Square | Kernel64::Load | Kernel64::Reduce => point_kernel64(&mut text, self),
             Kernel64::Term => term_kernel64(&mut text, self),
+            Kernel64::Terms => terms_kernel64(&mut text, self),
             Kernel64::Crt => crt_kernel64(&mut text, self),
             Kernel64::Roots => roots_kernel64(&mut text, self),
             #[cfg(test)]
@@ -1563,6 +1882,7 @@ struct State {
     staging: Option<wgpu::Buffer>,
     uniforms: Option<wgpu::Buffer>,
     twist: [Option<wgpu::Buffer>; 2],
+    terms_meta: Option<wgpu::Buffer>,
     // A spectrum forward's limbs, two buffers in turn, so a forward waits only for the one two before
     // it.
     spectrum_limbs: [Option<wgpu::Buffer>; 2],
@@ -1664,8 +1984,10 @@ fn open() -> Option<Gpu> {
         let pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bind)], immediate_size: 0 });
         (bind, pipeline)
     };
+    let max_storage = limits.max_storage_buffers_per_shader_stage as usize;
     let mut layouts: HashMap<&'static str, _> = ACCESS
         .iter()
+        .filter(|access| access.len() <= max_storage)
         .map(|&access| {
             let after = access.bytes().zip(1..).map(|(kind, at)| entry(at, if kind == b'w' { write } else { read }));
             (access, layout(std::iter::once(entry(0, uniform)).chain(after).collect()))
@@ -1873,6 +2195,7 @@ impl Gpu {
             Kernel::TripFwd | Kernel::TripBwd => trip_kernel(&mut text, key),
             Kernel::Crt => crt_kernel(&mut text, key),
             Kernel::Term => term_kernel(&mut text, key),
+            Kernel::Terms => terms_kernel(&mut text, key),
             _ => {}
         }
         text
@@ -1920,10 +2243,18 @@ struct Copy64 {
     bytes: u64,
 }
 
+fn max_group(gpu: &Gpu) -> u32 {
+    let most = gpu.limits.max_compute_invocations_per_workgroup.min(gpu.limits.max_compute_workgroup_size_x).max(1);
+    1 << (31 - most.leading_zeros())
+}
+
+fn carried_bytes(len: usize, group: u32) -> u64 {
+    8 * (len + 2 * len.div_ceil(group as usize)) as u64
+}
+
 impl<'g> Job<'g> {
     fn new(gpu: &'g Gpu, t: &Tuning) -> Self {
-        let most = gpu.limits.max_compute_invocations_per_workgroup.min(gpu.limits.max_compute_workgroup_size_x).max(1);
-        let most = 1 << (31 - most.leading_zeros());
+        let most = max_group(gpu);
         let (group, wide) = (t.device_group.min(most), t.device_int64 != 0 && gpu.int64);
         let (group64, native) = (t.device_group64.min(most), t.device_native64 != 0 && gpu.int64);
         Job { gpu, group, layers: t.device_layers, columns: t.device_columns, wide, group64, native, t: *t, binds: Vec::new(), steps: Vec::new(), uniforms: Vec::new(), copies: Vec::new() }
@@ -1936,7 +2267,23 @@ impl<'g> Job<'g> {
     }
 
     fn key64(&self, kernel: Kernel64) -> Key64 {
-        Key64 { kernel, native: self.native, group: self.group64, steps: Vec::new(), back: Vec::new(), inv: false, regs: 0, strided: false, offsets: Vec::new(), load: None, batch: false, flags: 0 }
+        Key64 {
+            kernel,
+            native: self.native,
+            group: self.group64,
+            steps: Vec::new(),
+            back: Vec::new(),
+            inv: false,
+            regs: 0,
+            strided: false,
+            offsets: Vec::new(),
+            load: None,
+            batch: false,
+            flags: 0,
+            ops: 0,
+            terms_len: 0,
+            terms: [TermOp::default(); MAX_FUSED_TERMS],
+        }
     }
 
     // A 60-bit dispatch binding `bounds` in `access` order; declined where the module does not compile
@@ -1951,7 +2298,22 @@ impl<'g> Job<'g> {
     }
 
     fn key(&self, kernel: Kernel) -> Key {
-        Key { kernel, layers: 0, regs: 0, strided: false, odd: 0, load: false, pair: false, primes: 0, group: self.group, wide: self.wide, flags: 0 }
+        Key {
+            kernel,
+            layers: 0,
+            regs: 0,
+            strided: false,
+            odd: 0,
+            load: false,
+            pair: false,
+            primes: 0,
+            group: self.group,
+            wide: self.wide,
+            flags: 0,
+            ops: 0,
+            terms_len: 0,
+            terms: [TermOp::default(); MAX_FUSED_TERMS],
+        }
     }
 
     fn push(&mut self, key: Pipe, binds: Binds, mut words: Vec<u32>, at: usize, (count, blocks): (usize, usize)) -> Result<(), Declined> {
@@ -2188,10 +2550,12 @@ impl<'g> Job<'g> {
         }
     }
 
-    fn crt64(&mut self, res: &[wgpu::Buffer], out: &wgpu::Buffer, len: usize, at: usize, n: usize, crt: &ScaledCrt64) -> Result<(), Declined> {
-        let mut bounds = vec![(out.clone(), 24 * len as u64)];
+    #[allow(clippy::too_many_arguments)]
+    fn crt64(&mut self, res: &[wgpu::Buffer], out: &wgpu::Buffer, len: usize, at: usize, n: usize, crt: &ScaledCrt64, carry: bool) -> Result<(), Declined> {
+        let out_bytes = if carry { carried_bytes(len, self.group64) } else { 24 * len as u64 };
+        let mut bounds = vec![(out.clone(), out_bytes)];
         bounds.extend(res.iter().map(|buffer| (buffer.clone(), 8 * n as u64)));
-        let flags = if crt.signed_parts().is_some() { SIGNED } else { 0 };
+        let flags = if crt.signed_parts().is_some() { SIGNED } else { 0 } | if carry { CARRY } else { 0 };
         self.pass64(Key64 { flags, ..self.key64(Kernel64::Crt) }, bounds, crt_words64(len, at, crt), (len, 1))
     }
 
@@ -2348,15 +2712,16 @@ impl<'g> Job<'g> {
         self.pass(self.key(kernel), bounds, prime.params(0, n, 0), (n, 1))
     }
 
-    fn crt(&mut self, res: &[(wgpu::Buffer, usize)], out: &wgpu::Buffer, len: usize, at: usize, crt: &ScaledCrt32) -> Result<(), Declined> {
+    fn crt(&mut self, res: &[(wgpu::Buffer, usize)], out: &wgpu::Buffer, len: usize, at: usize, crt: &ScaledCrt32, carry: bool) -> Result<(), Declined> {
         // Every prime's residues (five primes bind the first again as the sixth), then the limbs.
         let mut bounds: Vec<Bound> = (0..NTT_MAX_PRIMES).map(|at| res.get(at).unwrap_or(&res[0])).map(|(buffer, n)| (buffer.clone(), 4 * *n as u64)).collect();
-        bounds.push((out.clone(), 24 * len as u64));
+        let out_bytes = if carry { carried_bytes(len, self.group) } else { 24 * len as u64 };
+        bounds.push((out.clone(), out_bytes));
         let binds = Binds { access: CRT_ACCESS, at: 8, words: CRT_WORDS, bounds };
         let mut words = vec![0u32; CRT_WORDS];
         words[2] = at as u32;
         words[4..].copy_from_slice(&crt.device_words());
-        let flags = if crt.is_signed() { SIGNED } else { 0 };
+        let flags = if crt.is_signed() { SIGNED } else { 0 } | if carry { CARRY } else { 0 };
         self.push(Pipe::Pool(Key { primes: crt.primes() as u32, flags, ..self.key(Kernel::Crt) }), binds, words, 0, (len, 1))
     }
 
@@ -2496,6 +2861,16 @@ thread_local! {
     pub(crate) static REACHED64: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static MODE64: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
     pub(crate) static PIECE64: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Storage buffers a fused terms pass may bind, under the device's own limit.
+    pub(crate) static TERMS_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+// Storage buffers a fused terms pass may bind.
+fn terms_storage(gpu: &Gpu) -> usize {
+    let most = gpu.limits.max_storage_buffers_per_shader_stage as usize;
+    #[cfg(test)]
+    let most = most.min(TERMS_CAP.get());
+    most
 }
 
 // Ways through a split product the tests must reach, as bits of `REACHED64`.
@@ -2549,8 +2924,12 @@ fn run(t: &Tuning, bytes: u64, work: impl FnOnce(&Gpu, &mut State, &mut Job) -> 
 
 /// a b (a squared) on the device's pool tier at `sizes`, into `out`; untouched where declined.
 pub(crate) fn product(sizes: &NttSizes, a: &[u64], b: Option<&[u64]>, out: Out<'_>, t: &Tuning) -> Result<(), Declined> {
+    let gpu = device()?;
     let len = out.coefficients();
     debug_assert!(sizes.sizes().iter().all(|&n| len <= n));
+    let carry = matches!(out, Out::Carried(_));
+    let group = t.device_group.min(max_group(gpu));
+    let bytes = if carry { carried_bytes(len, group) } else { 24 * len as u64 };
     let crt = CRT32.scaled(sizes);
     // Buffers sized by the longest transform, so growing products remake them only as sizes grow.
     let most = sizes.sizes().iter().copied().max().unwrap_or(1) as u64;
@@ -2564,10 +2943,10 @@ pub(crate) fn product(sizes: &NttSizes, a: &[u64], b: Option<&[u64]>, out: Out<'
             res.push((x, n));
         }
         let limbs = limbs_out(gpu, state, most as usize)?;
-        job.crt(&res, &limbs, len, 0, &crt)?;
+        job.crt(&res, &limbs, len, 0, &crt, carry)?;
         Ok(limbs)
     };
-    run(t, 24 * len as u64, work, |limbs| land(limbs, out))
+    run(t, bytes, work, |limbs| land(limbs, out, group as usize))
 }
 
 // A product's operands on the device: a's limbs, and b's with a buffer of `y` bytes for its points.
@@ -2688,22 +3067,29 @@ fn tables64<Q: NTTPrime64>(gpu: &Gpu, state: &mut State, n: usize, t: &Tuning) -
 }
 
 fn whole_product64(n: usize, a: &[u64], b: Option<&[u64]>, out: Out<'_>, t: &Tuning) -> Result<(), Declined> {
+    let gpu = device()?;
     let len = out.coefficients();
+    let carry = matches!(out, Out::Carried(_));
+    let group = t.device_group64.min(max_group(gpu));
+    let bytes = if carry { carried_bytes(len, group) } else { 24 * len as u64 };
     let crt = CRT64.scaled(n);
     let work = |gpu: &Gpu, state: &mut State, job: &mut Job| {
         let ops = Operands::up(gpu, state, a, b, 8 * n as u64, 8 * n as u64)?;
         let (first, b) = ((&ops.a, a.len()), ops.b());
         let res = [prime64::<Q1>(gpu, state, job, first, b, n)?, prime64::<Q2>(gpu, state, job, first, b, n)?, prime64::<Q3>(gpu, state, job, first, b, n)?];
         let limbs = limbs_out(gpu, state, n)?;
-        job.crt64(&res, &limbs, len, 0, n, &crt)?;
+        job.crt64(&res, &limbs, len, 0, n, &crt, carry)?;
         Ok(limbs)
     };
-    run(t, 24 * len as u64, work, |limbs| land(limbs, out))
+    run(t, bytes, work, |limbs| land(limbs, out, group as usize))
 }
 
 fn one_table_product64(n: usize, a: &[u64], b: Option<&[u64]>, out: Out<'_>, t: &Tuning) -> Result<(), Declined> {
     let len = out.coefficients();
+    let carry = matches!(out, Out::Carried(_));
     stream(|gpu, state| {
+        let group = t.device_group64.min(max_group(gpu));
+        let bytes = if carry { carried_bytes(len, group) } else { 24 * len as u64 };
         let ops = Operands::up(gpu, state, a, b, 8 * n as u64, 8 * n as u64)?;
         let (first, b) = ((&ops.a, a.len()), ops.b());
         state.tables64 = Default::default();
@@ -2721,9 +3107,9 @@ fn one_table_product64(n: usize, a: &[u64], b: Option<&[u64]>, out: Out<'_>, t: 
         }
         let out_buffer = limbs_out(gpu, state, n)?;
         let mut job = Job::new(gpu, t);
-        job.crt64(&res, &out_buffer, len, 0, n, &CRT64.scaled(n))?;
-        let mapped = job.submit(state, &out_buffer, 24 * len as u64)?;
-        read(&mapped, 24 * len as u64, |limbs| land(limbs, out))
+        job.crt64(&res, &out_buffer, len, 0, n, &CRT64.scaled(n), carry)?;
+        let mapped = job.submit(state, &out_buffer, bytes)?;
+        read(&mapped, bytes, |limbs| land(limbs, out, group as usize))
     })
 }
 
@@ -2746,20 +3132,41 @@ fn spread(limbs: &[u8], out: [&mut [u64]; 3]) {
     }
 }
 
-// The CRT's limbs (lo, mid, hi in turn) into `out`: apart, or carried straight from the device's bytes.
-fn land(limbs: &[u8], out: Out<'_>) {
+// The CRT's limbs into `out`: apart (lo, mid, hi in turn), or carried on the device (one limb a
+// coefficient, then each workgroup's two-limb carry tail).
+fn land(limbs: &[u8], out: Out<'_>, group: usize) {
     match out {
         Out::Split(out) => spread(limbs, out),
         Out::Carried(out) => {
             let len = out.len() - 1;
-            let (lo, rest) = limbs[..24 * len].split_at(8 * len);
-            let (mid, hi) = rest.split_at(8 * len);
-            let (lo, mid, hi) = (lo.as_chunks::<8>().0, mid.as_chunks::<8>().0, hi.as_chunks::<8>().0);
-            let mut carry = Carry::default();
-            for (limb, ((&lo, &mid), &hi)) in out.iter_mut().zip(lo.iter().zip(mid).zip(hi)) {
-                *limb = carry.step([u64::from_le_bytes(lo), u64::from_le_bytes(mid), u64::from_le_bytes(hi)]);
+            let groups = len.div_ceil(group);
+            as_bytes_mut(&mut out[..len]).copy_from_slice(&limbs[..8 * len]);
+            out[len] = 0;
+            let tails = limbs[8 * len..8 * (len + 2 * groups)].as_chunks::<8>().0;
+            for g in 0..groups {
+                let (t0, t1) = (u64::from_le_bytes(tails[2 * g]), u64::from_le_bytes(tails[2 * g + 1]));
+                let mut i = ((g + 1) * group).min(len);
+                let (s0, c0) = out[i].overflowing_add(t0);
+                out[i] = s0;
+                let mut carry = c0 as u64;
+                if t1 != 0 || carry != 0 {
+                    i += 1;
+                    if i < out.len() {
+                        let (s1, c1) = out[i].overflowing_add(t1);
+                        let (s1, c2) = s1.overflowing_add(carry);
+                        out[i] = s1;
+                        carry = (c1 | c2) as u64;
+                        while carry != 0 {
+                            i += 1;
+                            let (s, c) = out[i].overflowing_add(1);
+                            out[i] = s;
+                            carry = c as u64;
+                        }
+                    } else {
+                        debug_assert!(t1 == 0 && carry == 0, "a product carried past its limbs");
+                    }
+                }
             }
-            out[len] = carry.top();
         }
     }
 }
@@ -3116,7 +3523,7 @@ impl Rows64 {
                 batches.push(batch);
             }
             let out = gpu.ensure(&mut state.batch_out64[set], 3 * bytes, USAGE)?;
-            job.crt64(&batches, &out, points, 0, points, &crt)?;
+            job.crt64(&batches, &out, points, 0, points, &crt, false)?;
             if !host {
                 let mapped = job.submit(state, &out, 3 * bytes)?;
                 read(&mapped, 3 * bytes, |got| put(&mut landing, res, j0, got))?;
@@ -3457,6 +3864,193 @@ pub(crate) fn spectrum_term64(n: usize, acc: &DeviceSpectrum, x: &DeviceSpectrum
     })
 }
 
+struct TermsChunk<'a> {
+    ops: Vec<&'a DeviceSpectrum>,
+    terms: Vec<(usize, u8, u8)>,
+    fresh: bool,
+}
+
+fn chunk_terms<'a, T>(items: &[(&'a DeviceSpectrum, &'a DeviceSpectrum, &[DeviceTerm<T>])], fresh: bool, max_storage: usize) -> Vec<TermsChunk<'a>> {
+    let limit = max_storage.min(READ_ACCESS.len());
+    let mut chunks = Vec::new();
+    let mut ops: Vec<&'a DeviceSpectrum> = Vec::new();
+    let mut terms: Vec<(usize, u8, u8)> = Vec::new();
+    let mut twisted = false;
+    let mut chunk_fresh = fresh;
+    for (ti, &(x, y, per_prime)) in items.iter().enumerate() {
+        let item_twisted = per_prime.iter().any(|t| t.twist.is_some());
+        let find = |ops: &[&DeviceSpectrum], s: &DeviceSpectrum| ops.iter().position(|&o| std::ptr::eq(o, s));
+        let xi_cur = find(&ops, x);
+        let yi_cur = find(&ops, y);
+        let added = xi_cur.is_none() as usize + (yi_cur.is_none() && !std::ptr::eq(x, y)) as usize;
+        let new_ops = ops.len() + added;
+        let new_twisted = twisted || item_twisted;
+        let needed = 1 + new_ops + 1 + if new_twisted { 2 } else { 0 };
+        if !terms.is_empty() && (terms.len() == MAX_FUSED_TERMS || new_ops > MAX_FUSED_OPS || needed > limit) {
+            chunks.push(TermsChunk { ops: std::mem::take(&mut ops), terms: std::mem::take(&mut terms), fresh: chunk_fresh });
+            twisted = false;
+            chunk_fresh = false;
+        }
+        let mut idx = |s: &'a DeviceSpectrum| -> u8 {
+            if let Some(i) = find(&ops, s) {
+                i as u8
+            } else {
+                ops.push(s);
+                (ops.len() - 1) as u8
+            }
+        };
+        let xi = idx(x);
+        let yi = idx(y);
+        terms.push((ti, xi, yi));
+        twisted |= item_twisted;
+    }
+    if !terms.is_empty() {
+        chunks.push(TermsChunk { ops, terms, fresh: chunk_fresh });
+    }
+    chunks
+}
+
+/// acc ±= sum_j x_j y_j in fused passes over `acc`, deduplicating shared operands within the
+/// device's storage-buffer limit.
+pub(crate) fn spectrum_terms32(
+    sizes: &NttSizes,
+    acc: &DeviceSpectrum,
+    items: &[(&DeviceSpectrum, &DeviceSpectrum, Vec<DeviceTerm<u32>>)],
+    fresh: bool,
+    t: &Tuning,
+) -> Result<(), Declined> {
+    stream(|gpu, state| {
+        let refs: Vec<(&DeviceSpectrum, &DeviceSpectrum, &[DeviceTerm<u32>])> = items.iter().map(|(x, y, v)| (*x, *y, v.as_slice())).collect();
+        let chunks = chunk_terms(&refs, fresh, terms_storage(gpu));
+        let (mut meta, mut table, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+        let mut meta_offs = Vec::with_capacity(chunks.len() * sizes.cnt);
+        for chunk in &chunks {
+            for slot in 0..sizes.cnt {
+                meta_offs.push(meta.len());
+                for &(ti, ..) in &chunk.terms {
+                    let term = &items[ti].2[slot];
+                    if let Some((w, r, log)) = &term.twist {
+                        meta.extend_from_slice(&[*log, table.len() as u32, runs.len() as u32, 0]);
+                        table.extend_from_slice(w);
+                        runs.extend_from_slice(r);
+                    } else if let Some([k, kp]) = term.scale {
+                        meta.extend_from_slice(&[k, kp, 0, 0]);
+                    } else {
+                        meta.extend_from_slice(&[0, 0, 0, 0]);
+                    }
+                }
+            }
+        }
+        let meta_buf = (gpu.write(&mut state.terms_meta, &meta)?, size_of_val(&meta[..]) as u64);
+        let twist = if table.is_empty() {
+            None
+        } else {
+            let [w, r] = &mut state.twist;
+            Some([(gpu.write(w, &table)?, size_of_val(&table[..]) as u64), (gpu.write(r, &runs)?, size_of_val(&runs[..]) as u64)])
+        };
+        let mut job = Job::new(gpu, t);
+        let mut off_i = 0;
+        for chunk in &chunks {
+            for (slot, (&idx, &n)) in sizes.primes().iter().zip(sizes.sizes()).enumerate() {
+                let meta_at = meta_offs[off_i];
+                off_i += 1;
+                let points = |s: &DeviceSpectrum| (s.buffers[slot].clone(), 4 * n as u64);
+                let mut term_ops = [TermOp::default(); MAX_FUSED_TERMS];
+                let mut slot_twisted = false;
+                for (j, &(ti, xi, yi)) in chunk.terms.iter().enumerate() {
+                    let tf = items[ti].2[slot].flags();
+                    slot_twisted |= tf & TWISTED != 0;
+                    term_ops[j] = TermOp { x: xi, y: yi, flags: (tf & !FRESH) as u8 };
+                }
+                let mut bounds = Vec::with_capacity(2 + chunk.ops.len() + if slot_twisted { 2 } else { 0 });
+                bounds.push(points(acc));
+                bounds.extend(chunk.ops.iter().map(|s| points(s)));
+                bounds.push(meta_buf.clone());
+                if slot_twisted {
+                    let [tb, rb] = twist.as_ref().unwrap();
+                    bounds.extend([tb.clone(), rb.clone()]);
+                }
+                let flags = if chunk.fresh { FRESH } else { 0 } | if slot_twisted { TWISTED } else { 0 };
+                let key = Key { flags, ops: chunk.ops.len() as u8, terms_len: chunk.terms.len() as u8, terms: term_ops, ..job.key(Kernel::Terms) };
+                let params = with_ntt_prime(idx, PrimeOf).params(0, 0, meta_at);
+                job.pass(key, bounds, params, (n, 1))?;
+            }
+        }
+        job.send(state).map(|_| ())
+    })
+}
+
+/// The same on the three 60-bit primes at n points.
+pub(crate) fn spectrum_terms64(
+    n: usize,
+    acc: &DeviceSpectrum,
+    items: &[(&DeviceSpectrum, &DeviceSpectrum, [DeviceTerm<u64>; 3])],
+    fresh: bool,
+    t: &Tuning,
+) -> Result<(), Declined> {
+    stream(|gpu, state| {
+        let refs: Vec<(&DeviceSpectrum, &DeviceSpectrum, &[DeviceTerm<u64>])> = items.iter().map(|(x, y, v)| (*x, *y, v.as_slice())).collect();
+        let chunks = chunk_terms(&refs, fresh, terms_storage(gpu));
+        let (mut meta, mut table, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+        let mut meta_offs = Vec::with_capacity(chunks.len() * 3);
+        for chunk in &chunks {
+            for p in 0..3 {
+                meta_offs.push(meta.len());
+                for &(ti, ..) in &chunk.terms {
+                    let term = &items[ti].2[p];
+                    if let Some((w, r, log)) = &term.twist {
+                        meta.extend_from_slice(&[*log, (table.len() / 2) as u32, (runs.len() / 2) as u32, 0]);
+                        table.extend_from_slice(w);
+                        runs.extend_from_slice(r);
+                    } else if let Some([w, q]) = term.scale {
+                        meta.extend_from_slice(&[w as u32, (w >> 32) as u32, q as u32, (q >> 32) as u32]);
+                    } else {
+                        meta.extend_from_slice(&[0, 0, 0, 0]);
+                    }
+                }
+            }
+        }
+        let meta_buf = (gpu.write(&mut state.terms_meta, &meta)?, size_of_val(&meta[..]) as u64);
+        let twist = if table.is_empty() {
+            None
+        } else {
+            let [w, r] = &mut state.twist;
+            Some([(gpu.write(w, &table)?, size_of_val(&table[..]) as u64), (gpu.write(r, &runs)?, size_of_val(&runs[..]) as u64)])
+        };
+        let mut job = Job::new(gpu, t);
+        let base_words = primes_words64();
+        let mut off_i = 0;
+        for chunk in &chunks {
+            for (p, &base) in base_words.iter().enumerate() {
+                let meta_at = meta_offs[off_i];
+                off_i += 1;
+                let points = |s: &DeviceSpectrum| (s.buffers[p].clone(), 8 * n as u64);
+                let mut term_ops = [TermOp::default(); MAX_FUSED_TERMS];
+                let mut slot_twisted = false;
+                for (j, &(ti, xi, yi)) in chunk.terms.iter().enumerate() {
+                    let tf = items[ti].2[p].flags();
+                    slot_twisted |= tf & TWISTED != 0;
+                    term_ops[j] = TermOp { x: xi, y: yi, flags: (tf & !FRESH) as u8 };
+                }
+                let mut bounds = Vec::with_capacity(2 + chunk.ops.len() + if slot_twisted { 2 } else { 0 });
+                bounds.push(points(acc));
+                bounds.extend(chunk.ops.iter().map(|s| points(s)));
+                bounds.push(meta_buf.clone());
+                if slot_twisted {
+                    let [tb, rb] = twist.as_ref().unwrap();
+                    bounds.extend([tb.clone(), rb.clone()]);
+                }
+                let flags = if chunk.fresh { FRESH } else { 0 } | if slot_twisted { TWISTED } else { 0 };
+                let key = Key64 { flags, ops: chunk.ops.len() as u8, terms_len: chunk.terms.len() as u8, terms: term_ops, ..job.key64(Kernel64::Terms) };
+                let mut words = base;
+                words[3] = meta_at as u32;
+                job.pass64(key, bounds, words, (n, 1))?;
+            }
+        }
+        job.send(state).map(|_| ())
+    })
+}
+
 /// acc = acc y, or acc squared with no y, on the pool's primes at their sizes.
 pub(crate) fn spectrum_times32(sizes: &NttSizes, acc: &DeviceSpectrum, y: Option<&DeviceSpectrum>, t: &Tuning) -> Result<(), Declined> {
     stream(|gpu, state| {
@@ -3497,7 +4091,7 @@ pub(crate) fn spectrum_invert32(sizes: &NttSizes, s: &DeviceSpectrum, crt: &Scal
             res.push((buffer.clone(), n));
         }
         let limbs = limbs_out(gpu, state, len)?;
-        job.crt(&res, &limbs, len, from, crt)?;
+        job.crt(&res, &limbs, len, from, crt, false)?;
         Ok(limbs)
     };
     run(t, 24 * len as u64, work, |limbs| spread(limbs, out))
@@ -3518,7 +4112,7 @@ pub(crate) fn spectrum_invert64(n: usize, s: &DeviceSpectrum, wide: bool, crt: &
             job.network64(&points, n, words, table, true, 4, None, false)?;
         }
         let limbs = limbs_out(gpu, state, len)?;
-        job.crt64(&s.buffers, &limbs, len, from, n, crt)?;
+        job.crt64(&s.buffers, &limbs, len, from, n, crt, false)?;
         Ok(limbs)
     };
     run(t, 24 * len as u64, work, |limbs| spread(limbs, out))

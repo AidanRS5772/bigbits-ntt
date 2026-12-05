@@ -107,6 +107,8 @@ fn main() -> Result<(), bigbits_ntt::NttError> {
   from a coefficient on, as a middle product does.
 - **What a spectrum is.** It is lazy and in the stages' order, on each prime at the plan's size
   for it, so only spectra of one plan combine. It lives in storage the caller lends.
+  `mul_add_terms` combines several shifted, signed terms in one pass over the sum (keeping it
+  and shared operands in cache on the CPU and reading them once per dispatch on a GPU);
   `mul_assign` and `square` take pointwise products of spectra.
 - **On a GPU.** `SpectrumPlan::gpu32` and `gpu64` keep their spectra on the device, each in a
   `DeviceStorage` the caller makes of the plan and holds; every call runs there, and what crosses

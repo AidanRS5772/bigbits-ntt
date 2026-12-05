@@ -265,3 +265,12 @@ fn add_pair(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
     let s = a.x + b.x;
     return vec2<u32>(s, a.y + b.y + u32(s < b.x));
 }
+
+// 64-bit sum as (lo, hi, carry).
+fn add64_c(a: vec2<u32>, b: vec2<u32>) -> vec3<u32> {
+    let lo = a.x + b.x;
+    let c0 = u32(lo < a.x);
+    let s1 = a.y + b.y;
+    let hi = s1 + c0;
+    return vec3<u32>(lo, hi, u32(s1 < a.y) | u32(hi < s1));
+}

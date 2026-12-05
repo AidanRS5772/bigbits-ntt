@@ -587,8 +587,9 @@ fn profile_one() {
         }
         // A batch as BigBits runs one: three operands forward, six shifted signed terms, n coefficients
         // back.
-        "spectrum_batch" | "spectrum_batch64" | "device_spectrum_batch" | "device_spectrum_batch64" => {
-            let (device, wide) = (kind.starts_with("device"), kind.ends_with("64"));
+        "spectrum_batch" | "spectrum_batch64" | "device_spectrum_batch" | "device_spectrum_batch64"
+        | "spectrum_batch_fused" | "spectrum_batch_fused64" | "device_spectrum_batch_fused" | "device_spectrum_batch_fused64" => {
+            let (device, wide, fused) = (kind.starts_with("device"), kind.ends_with("64"), kind.contains("_fused"));
             let (bound, tuning) = (Bound::Signed(170), if std::env::var("NTT_GATED").is_ok() { *OPEN } else { *SERIAL });
             let plan = match (device, wide) {
                 (false, false) => SpectrumPlan::cpu32(n, bound, &tuning),
@@ -601,7 +602,7 @@ fn profile_one() {
             let terms = [(0, 1, 0), (1, 2, 64 * 5 + 1), (2, 0, 64 * 9 + 7), (0, 0, 64 * 3), (1, 1, 13), (2, 2, 64)];
             let mut out = [vec![0u64; n], vec![0u64; n], vec![0u64; n]];
             if device {
-                return_device_batch(&plan, &x, &terms, &mut out)
+                return_device_batch(&plan, &x, &terms, fused, &mut out)
             } else {
                 let w = plan.spectrum_len();
                 let mut store = vec![0u64; 4 * w];
@@ -609,7 +610,7 @@ fn profile_one() {
                     let mut parts = store.chunks_exact_mut(w);
                     let mut next = || parts.next().unwrap();
                     let spectra = [plan.forward(&x[0], next()), plan.forward(&x[1], next()), plan.forward(&x[2], next())];
-                    batch_terms(&plan, spectra, plan.zeroed(next()), &terms, &mut out);
+                    batch_terms(&plan, spectra, plan.zeroed(next()), &terms, fused, &mut out);
                 })
             }
         }
@@ -952,24 +953,29 @@ fn profile_passes64() {
     control();
 }
 
-fn batch_terms(plan: &SpectrumPlan, spectra: [Spectrum; 3], mut sum: Spectrum, terms: &[(usize, usize, u64)], [lo, mid, hi]: &mut [Vec<u64>; 3]) {
-    for &(a, b, shift) in terms {
-        sum.mul_add_shifted(&spectra[a], &spectra[b], shift, Sign::Minus);
+fn batch_terms(plan: &SpectrumPlan, spectra: [Spectrum; 3], mut sum: Spectrum, terms: &[(usize, usize, u64)], fused: bool, [lo, mid, hi]: &mut [Vec<u64>; 3]) {
+    if fused {
+        let list: Vec<_> = terms.iter().map(|&(a, b, shift)| (&spectra[a], &spectra[b], shift, Sign::Minus)).collect();
+        sum.mul_add_terms(&list);
+    } else {
+        for &(a, b, shift) in terms {
+            sum.mul_add_shifted(&spectra[a], &spectra[b], shift, Sign::Minus);
+        }
     }
     plan.invert(sum, lo, mid, hi).unwrap();
 }
 
 #[cfg(feature = "wgpu")]
-fn return_device_batch(plan: &SpectrumPlan, x: &[Vec<u64>], terms: &[(usize, usize, u64)], out: &mut [Vec<u64>; 3]) -> f64 {
+fn return_device_batch(plan: &SpectrumPlan, x: &[Vec<u64>], terms: &[(usize, usize, u64)], fused: bool, out: &mut [Vec<u64>; 3]) -> f64 {
     let mut stores: Vec<DeviceStorage> = (0..4).map(|_| plan.device_storage().unwrap()).collect();
     best(|| {
         let [s0, s1, s2, s3] = &mut stores[..] else { unreachable!() };
         let spectra = [plan.forward(&x[0], &mut *s0), plan.forward(&x[1], &mut *s1), plan.forward(&x[2], &mut *s2)];
-        batch_terms(plan, spectra, plan.zeroed(&mut *s3), terms, out);
+        batch_terms(plan, spectra, plan.zeroed(&mut *s3), terms, fused, out);
     })
 }
 
 #[cfg(not(feature = "wgpu"))]
-fn return_device_batch(_: &SpectrumPlan, _: &[Vec<u64>], _: &[(usize, usize, u64)], _: &mut [Vec<u64>; 3]) -> f64 {
+fn return_device_batch(_: &SpectrumPlan, _: &[Vec<u64>], _: &[(usize, usize, u64)], _: bool, _: &mut [Vec<u64>; 3]) -> f64 {
     unreachable!("a GPU plan without the `wgpu` feature")
 }

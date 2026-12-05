@@ -310,14 +310,20 @@ unsafe fn points_on<V: Lanes64, Q: NTTPrime64>(a: *mut u64, b: *const u64, mut a
     at
 }
 
+// a b / 2^64 for a under 16p and b under 2p: under 3p (under 2p where a is under 2p too).
+#[inline(always)]
+pub(crate) fn point_settled_on<V: Lanes64, Q: NTTPrime64>(a: V, b: V) -> V {
+    let p = V::splat(Q::P);
+    debug_assert!(a.top() < 16 * Q::P && b.top() < 2 * Q::P);
+    let m = a.mul_lo(b).mul_lo(V::splat(Q::P_INV));
+    a.mul_hi(b).vsub(m.mul_hi(p)).vadd(p)
+}
+
 // a b / 2^64 for points under 16p: b brought under 2p, the product under 3p.
 #[inline(always)]
 pub(crate) fn point_on<V: Lanes64, Q: NTTPrime64>(a: V, b: V) -> V {
-    let p = V::splat(Q::P);
-    debug_assert!(a.top() < 16 * Q::P && b.top() < 16 * Q::P);
-    let b = b.settled::<Q>();
-    let m = a.mul_lo(b).mul_lo(V::splat(Q::P_INV));
-    a.mul_hi(b).vsub(m.mul_hi(p)).vadd(p)
+    debug_assert!(b.top() < 16 * Q::P);
+    point_settled_on::<V, Q>(a, b.settled::<Q>())
 }
 
 /// The 60-bit tier's cyclic convolution mod Q at `res.len()` points, into `res`: each coefficient

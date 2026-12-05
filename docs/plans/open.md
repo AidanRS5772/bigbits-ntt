@@ -30,7 +30,8 @@ on that.
 - **A spectrum past the device's memory** (held as rows, as a product is). Today
   `device_storage` is a `Device` error there.
 - **Lent tables on the device** (`cpu32_in` has no GPU form).
-- **A carrying CRT on the device**, which would bring a third of the bytes down.
+- **A carrying CRT for row-split and out-of-core products on the device** (whole products on both
+  tiers already carry in workgroup shared memory).
 - **Twiddles made on the way.** The first backward pass and the first forward pass after a trip
   read their twiddles at about twice the cost of the other passes. Making them on the way, or the
   60-bit tier's roots as one-word Montgomery values, would halve that traffic and the device's

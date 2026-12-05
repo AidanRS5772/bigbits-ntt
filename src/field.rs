@@ -593,8 +593,16 @@ impl Lanes for Neon {
     #[inline(always)]
     unsafe fn load_limbs(src: *const u64) -> (Self, Self) {
         use core::arch::aarch64::*;
-        let (a, b) = (vld1q_u64(src), vld1q_u64(src.add(2)));
-        (Neon(vmovn_high_u64(vmovn_u64(a), b)), Neon(vshrn_high_n_u64(vshrn_n_u64(a, 32), b, 32)))
+        #[cfg(target_endian = "little")]
+        {
+            let pair = vld2q_u32(src as *const u32);
+            (Neon(pair.0), Neon(pair.1))
+        }
+        #[cfg(target_endian = "big")]
+        {
+            let (a, b) = (vld1q_u64(src), vld1q_u64(src.add(2)));
+            (Neon(vmovn_high_u64(vmovn_u64(a), b)), Neon(vshrn_high_n_u64(vshrn_n_u64(a, 32), b, 32)))
+        }
     }
     #[inline(always)]
     fn reverse(self) -> Self {
@@ -1017,6 +1025,19 @@ pub(crate) trait Reduce {
     // `p_inv` is p's inverse mod 2^32 (minus `P_INV`).
     fn pointwise<V: Lanes>(a: V, b: V, p_inv: V, m: &Modulus<V>) -> V;
 
+    // (a b / 2^32) w in [0, 2p).
+    #[inline(always)]
+    fn pointwise_mul<V: Lanes>(a: V, b: V, p_inv: V, w: V, f: V, m: &Modulus<V>) -> V {
+        Self::mul_wide(Self::pointwise(a, b, p_inv, m), w, f, m)
+    }
+
+    // (a b / 2^32) w1 w2 in [0, 2p).
+    #[inline(always)]
+    fn pointwise_mul2<V: Lanes>(a: V, b: V, p_inv: V, (w1, f1): (V, V), (w2, f2): (V, V), m: &Modulus<V>) -> V {
+        let turned = Self::pointwise_mul(a, b, p_inv, w1, f1, m);
+        Self::mul_wide(turned, w2, f2, m)
+    }
+
     #[inline(always)]
     fn gs<V: Lanes>(x: V, y: V, w: V, f: V, m: &Modulus<V>) -> (V, V) {
         (Self::fold(Self::add(x, y, m), m), Self::mul_diff(x, y, w, f, m))
@@ -1104,6 +1125,15 @@ impl Rounded {
     fn signed<V: Lanes>(d: V, w: V, f: V, m: &Modulus<V>) -> V {
         w.mul_lo(d).vsub(d.mul_hi_rd(f).mul_lo(m.p))
     }
+
+    // Montgomery's reduction on the doubling high multiply, signed in (-p/2, 3p/2).
+    #[cfg_attr(all(not(target_arch = "aarch64"), not(test)), allow(dead_code))]
+    #[inline(always)]
+    fn pointwise_signed<V: Lanes>(a: V, b: V, p_inv: V, m: &Modulus<V>) -> V {
+        debug_assert!(a.all_lt(2 * m.q) && b.all_lt(2 * m.q));
+        let quotient = a.mul_lo(b).mul_lo(p_inv);
+        a.mul_hi_dbl(b).half_sub(quotient.mul_hi_dbl(m.p))
+    }
 }
 
 impl Reduce for Rounded {
@@ -1130,15 +1160,24 @@ impl Reduce for Rounded {
     #[inline(always)]
     fn sub_mul<V: Lanes>(acc: V, x: V, w: V, f: V, m: &Modulus<V>) -> V {
         debug_assert!(acc.all_lt(2 * m.q) && x.all_lt(1 << 31));
-        acc.vadd(m.p).vsub(Self::signed(x, w, f, m))
+        acc.vadd(m.p).vsub(w.mul_lo(x)).vadd(x.mul_hi_rd(f).mul_lo(m.p))
     }
 
     // Montgomery's reduction on the doubling high multiply: (-p/2, 3p/2), plus p is wide.
     #[inline(always)]
     fn pointwise<V: Lanes>(a: V, b: V, p_inv: V, m: &Modulus<V>) -> V {
-        debug_assert!(a.all_lt(2 * m.q) && b.all_lt(2 * m.q));
-        let quotient = a.mul_lo(b).mul_lo(p_inv);
-        a.mul_hi_dbl(b).half_sub(quotient.mul_hi_dbl(m.p)).vadd(m.p)
+        Self::pointwise_signed(a, b, p_inv, m).vadd(m.p)
+    }
+
+    #[inline(always)]
+    fn pointwise_mul<V: Lanes>(a: V, b: V, p_inv: V, w: V, f: V, m: &Modulus<V>) -> V {
+        Self::signed(Self::pointwise_signed(a, b, p_inv, m), w, f, m).vadd(m.p)
+    }
+
+    #[inline(always)]
+    fn pointwise_mul2<V: Lanes>(a: V, b: V, p_inv: V, (w1, f1): (V, V), (w2, f2): (V, V), m: &Modulus<V>) -> V {
+        let turned = Self::signed(Self::pointwise_signed(a, b, p_inv, m), w1, f1, m);
+        Self::signed(turned, w2, f2, m).vadd(m.p)
     }
 
     #[inline(always)]
