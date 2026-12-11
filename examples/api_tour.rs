@@ -41,14 +41,28 @@ fn main() -> Result<(), NttError> {
 // the value into its range; every tuning gives the same results. A plan keeps a copy of the one it
 // was made under.
 fn tunings() {
-    // One thread, the pool never touched: what `Tuning::default()` is.
+    // One thread, the pool never touched: what `Tuning::default()` and `preset(0)` are.
     assert_eq!(Tuning::default(), Tuning::preset(1));
+    assert_eq!(Tuning::preset(0), Tuning::preset(1));
     // What this target measured for a pool this wide: a call with enough work goes to rayon's pool.
-    let pooled = Tuning::preset(rayon::current_num_threads());
+    let pooled = Tuning::preset_for_pool();
+    assert_eq!(pooled, Tuning::preset(rayon::current_num_threads()));
+    assert!(Tuning::min_preset_pool_from().is_none_or(|min| pooled.pool_from().is_none_or(|v| v >= min)));
+    assert!(Tuning::min_preset_pool_from64().is_none_or(|min| pooled.pool_from64().is_none_or(|v| v >= min)));
     println!("preset({}) = {pooled:?}", rayon::current_num_threads());
     // A field that says from what size something is done is an `Option`: `None` is never.
-    let mine = Tuning::default().with_load_top_from(Some(1)).with_named("trip", Some(1 << 20)).unwrap();
-    assert_eq!((mine.load_top_from(), mine.trip(), mine.device_from()), (Some(2), Some(1 << 20), None));
+    let mine = Tuning::default()
+        .with_load_top_from(Some(1))
+        .with_trip(Some(0))
+        .with_line(0)
+        .with_device_group(0)
+        .with_cut_light(Cut { least: 0, count: 0 });
+    assert_eq!(
+        (mine.load_top_from(), mine.trip(), mine.line(), mine.device_group(), mine.cut_light()),
+        (Some(Tuning::LOAD_TOP_FROM_MIN), Some(Tuning::TRIP_MIN), Tuning::LINE_RANGE.0, Tuning::DEVICE_GROUP_RANGE.0, Cut { least: Tuning::CUT_MIN, count: Tuning::CUT_MIN })
+    );
+    let mine = mine.with_named("trip", Some(1 << 20)).unwrap();
+    assert_eq!((mine.load_top_from(), mine.trip(), mine.device_from()), (Some(Tuning::LOAD_TOP_FROM_MIN), Some(1 << 20), None));
     // A cut: how a pass is cut into stretches across the pool (stretches of `least` points, and
     // only where that makes `count` of them). Every field by name, for a tuner.
     let cut = Cut { least: 1 << 13, count: 2 };
@@ -64,7 +78,11 @@ fn tunings() {
 // are the crate's.
 fn product(a: &[u64], b: &[u64]) -> Result<(), NttError> {
     let whole = schoolbook(a, b);
-    let product = Product::new(a.len(), b.len(), &Tuning::default())?;
+    let t = Tuning::default();
+    let (tables, scratch_need) = Product::lens(a.len(), b.len(), &t)?;
+    let product = Product::new(a.len(), b.len(), &t)?;
+    assert_eq!((tables, scratch_need), (Product::table_len(a.len(), b.len(), &t)?, Product::scratch_len_for(a.len(), b.len(), &t)?));
+    assert_eq!(scratch_need, product.scratch_len());
     let mut scratch = vec![0u64; product.scratch_len()];
     // In the least limbs, `out_len` (`a.len() + b.len() - 1`), the top limb is returned.
     let mut out = vec![0u64; product.out_len()];
@@ -74,10 +92,10 @@ fn product(a: &[u64], b: &[u64]) -> Result<(), NttError> {
     let mut out = vec![u64::MAX; a.len() + b.len() + 2];
     assert!(product.mul(a, b, &mut out, &mut scratch) == 0);
     assert!(out[..whole.len()] == whole && out[whole.len()..] == [0, 0]);
-    // A square: a plan of one length twice.
-    let square = Product::new(a.len(), a.len(), &Tuning::default())?;
+    // A square: a plan of one length twice, taking `sqr_scratch_len()` limbs of scratch.
+    let square = Product::new(a.len(), a.len(), &t)?;
     let mut out = vec![0u64; 2 * a.len()];
-    square.sqr(a, &mut out, &mut vec![0u64; square.scratch_len()]);
+    square.sqr(a, &mut out, &mut vec![0u64; square.sqr_scratch_len()]);
     assert!(out == schoolbook(a, a));
     // A plan takes every pair of lengths its transforms hold, so one made for the longest operands
     // serves the shorter ones, in its own scratch and at its own cost: `takes` says which.
@@ -103,6 +121,9 @@ fn convolutions(a: &[u64], b: &[u64]) -> Result<(), NttError> {
     let want = coefficients(a, b, None);
     for conv in [Convolution::cpu32(shape, &t)?, Convolution::cpu64(shape, &t)?] {
         assert!(convolved(&conv, a, b)? == want, "{conv:?}");
+        let (mut lo, mut mid, mut hi) = (vec![0; conv.len()], vec![0; conv.len()], vec![0; conv.len()]);
+        conv.sqr(b, &mut lo, &mut mid, &mut hi, &mut vec![0; conv.sqr_scratch_len()])?;
+        assert!((0..2 * b.len() - 1).all(|k| [lo[k], mid[k], hi[k]] == coefficients(b, b, None)[k]));
     }
     // The 32-bit primes on twiddle tables built in memory the caller lends, not the process's.
     let mut tables = vec![0u64; Convolution::table_len32(shape)?];
@@ -136,17 +157,28 @@ fn batch() -> Result<(), NttError> {
     let (x, y, z) = (limbs(300, 3), limbs(250, 4), limbs(200, 5));
     // out = x y - 2^(64 10 + 5) z^2 + y z: each term under 2^(128 + 9 + 5) by its limb products.
     let len = 600;
-    let plan = SpectrumPlan::cpu64(len, Bound::Signed(176), &Tuning::default())?;
+    let bound = Bound::Signed(176);
+    const {
+        assert!(176 <= SpectrumPlan::MAX_SIGNED_BITS32 && 176 <= SpectrumPlan::MAX_SIGNED_BITS64);
+        assert!(SpectrumPlan::MAX_LEN32_SIX <= SpectrumPlan::MAX_LEN32_FIVE && SpectrumPlan::MAX_LEN32_FIVE <= SpectrumPlan::MAX_LEN64);
+    }
+    assert!(len <= SpectrumPlan::MAX_LEN32_SIX);
+    let plan = SpectrumPlan::cpu(len, bound, &Tuning::preset_for_pool())?;
     let words = plan.spectrum_len();
     let mut store = vec![0u64; 4 * words];
     let mut parts = store.chunks_exact_mut(words);
     let sx = plan.forward(&x, parts.next().unwrap());
-    let sy = plan.forward(&y, parts.next().unwrap());
-    let sz = plan.forward(&z, parts.next().unwrap());
-    let mut out = plan.zeroed(parts.next().unwrap());
-    out.mul_add_terms(&[(&sx, &sy, 0, Sign::Plus), (&sz, &sz, 64 * 10 + 5, Sign::Minus), (&sy, &sz, 0, Sign::Plus)]);
+    assert!(sx.error().is_none());
     let (mut lo, mut mid, mut hi) = (vec![0; len], vec![0; len], vec![0; len]);
-    plan.invert(out, &mut lo, &mut mid, &mut hi)?;
+    // Outer (`sx`) and scoped (`sy`, `sz`, `out`) spectra interoperate inside `scope`.
+    plan.scope(4, |scoped| -> Result<(), NttError> {
+        let sy = scoped.forward(&y, parts.next().unwrap());
+        let sz = scoped.forward(&z, parts.next().unwrap());
+        let mut out = scoped.zeroed(parts.next().unwrap());
+        out.mul_add_terms(&[(&sx, &sy, 0, Sign::Plus), (&sz, &sz, 64 * 10 + 5, Sign::Minus), (&sy, &sz, 0, Sign::Plus)]);
+        assert!(out.error().is_none());
+        scoped.invert(out, &mut lo, &mut mid, &mut hi)
+    })?;
     // The same sums by schoolbook, in 192-bit two's complement.
     let mut want = vec![[0u64; 3]; len];
     let mut add = |k: usize, c: [u64; 3], minus: bool| {
@@ -270,6 +302,12 @@ fn lent_tables(a: &[u64], b: &[u64]) -> Result<(), NttError> {
     assert!(under(Convolution::cpu64(shape, &Tuning::default())?.scratch_len(), Convolution::SCRATCH_SLOPE64, Convolution::SCRATCH_EXTRA64));
     assert!(under(conv64.scratch_len(), Convolution::SCRATCH_TURN_SLOPE64, Convolution::SCRATCH_TURN_EXTRA64));
     let (plan32, plan64) = (SpectrumPlan::cpu32(l, bound, &t)?, SpectrumPlan::cpu64(l, bound, &t)?);
+    assert_eq!(SpectrumPlan::lens32(l, bound)?, (SpectrumPlan::table_len32(l, bound)?, SpectrumPlan::spectrum_len32(l, bound)?));
+    assert_eq!(SpectrumPlan::lens64(l, bound)?, (SpectrumPlan::table_len64(l, bound)?, SpectrumPlan::spectrum_len64(l, bound)?));
+    assert!(SpectrumPlan::table_len32(l, bound)? <= SpectrumPlan::max_table_len32(l));
+    assert!(plan32.spectrum_len() <= SpectrumPlan::max_spectrum_len32(l));
+    assert!(SpectrumPlan::table_len64(l, bound)? <= SpectrumPlan::max_table_len64(l));
+    assert!(plan64.spectrum_len() <= SpectrumPlan::max_spectrum_len64(l));
     assert!(under(SpectrumPlan::table_len32(l, bound)?, SpectrumPlan::TABLE_SLOPE32, SpectrumPlan::TABLE_EXTRA32));
     assert!(under(plan32.spectrum_len(), SpectrumPlan::SPECTRUM_SLOPE32, SpectrumPlan::SPECTRUM_EXTRA32));
     assert!(under(SpectrumPlan::table_len64(l, bound)?, SpectrumPlan::TABLE_SLOPE64, SpectrumPlan::TABLE_EXTRA64));

@@ -584,6 +584,91 @@ pub(crate) fn size64_holding(n: usize, bound: Bound) -> Option<usize> {
 // Every 60-bit plan's tables (6 * n u64 words) must fit in one Rust slice (<= isize::MAX bytes).
 pub(crate) const MAX_SIZE64: usize = (isize::MAX as usize) / (6 * core::mem::size_of::<u64>());
 
+// The largest valid 60-bit transform size on this target: `135 << 41` on 64-bit,
+// `21 << 21 = 44_040_192` on 32-bit (`MAX_SIZE64 = 44_739_242` is not a smooth size).
+const fn max_size64() -> usize {
+    let (mut best, mut part) = (0usize, 0);
+    while part < NTT_ODD_PARTS64.len() {
+        let odd = NTT_ODD_PARTS64[part];
+        let mut twos = 0u32;
+        while twos <= NTT_MAX_TWOS64 as u32 {
+            if let Some(two) = 1usize.checked_shl(twos) {
+                if let Some(size) = odd.checked_mul(two) {
+                    if size <= MAX_SIZE64 && size > best {
+                        best = size;
+                    }
+                }
+            }
+            twos += 1;
+        }
+        part += 1;
+    }
+    best
+}
+
+pub(crate) const MAX_LEN32_FIVE: usize = 15 << 21;
+pub(crate) const MAX_LEN32_SIX: usize = 9 << 21;
+pub(crate) const MAX_LEN64: usize = max_size64();
+pub(crate) const MAX_SIGNED_BITS32: u32 = 177;
+pub(crate) const MAX_SIGNED_BITS64: u32 = 177;
+
+const fn product_of_const(primes: &[usize], cnt: usize) -> [u64; 3] {
+    let mut prod = [1u64, 0, 0];
+    let mut at = 0;
+    while at < cnt {
+        let p = NTT_POOL[primes[at]] as u128;
+        let mut carry = 0u128;
+        let mut i = 0;
+        while i < 3 {
+            let t = prod[i] as u128 * p + carry;
+            prod[i] = t as u64;
+            carry = t >> 64;
+            i += 1;
+        }
+        at += 1;
+    }
+    prod
+}
+
+// Prove every exported tier ceiling and signed bit bound at compile time on every target.
+const _: () = {
+    assert!(found32(MAX_LEN32_FIVE).1 == NTT_MIN_PRIMES);
+    assert!(found32(MAX_LEN32_FIVE + 1).1 < NTT_MIN_PRIMES);
+    let (found_six, cnt_six) = found32(MAX_LEN32_SIX);
+    assert!(cnt_six == NTT_MAX_PRIMES);
+    assert!(found32(MAX_LEN32_SIX + 1).1 < NTT_MAX_PRIMES);
+    let mut six_primes = [0usize; NTT_MAX_PRIMES];
+    let mut i = 0;
+    while i < NTT_MAX_PRIMES {
+        six_primes[i] = found_six[i].2;
+        i += 1;
+    }
+    assert!(Bound::Signed(MAX_SIGNED_BITS32).held_by(product_of_const(&six_primes, NTT_MAX_PRIMES)));
+    // Largest six primes in the pool still cannot hold MAX_SIGNED_BITS32 + 1.
+    let mut largest = [0usize; NTT_POOL_CNT];
+    let mut k = 0;
+    while k < NTT_POOL_CNT {
+        largest[k] = k;
+        let mut j = k;
+        while j > 0 && NTT_POOL[largest[j]] > NTT_POOL[largest[j - 1]] {
+            let tmp = largest[j];
+            largest[j] = largest[j - 1];
+            largest[j - 1] = tmp;
+            j -= 1;
+        }
+        k += 1;
+    }
+    assert!(!Bound::Signed(MAX_SIGNED_BITS32 + 1).held_by(product_of_const(&largest, NTT_MAX_PRIMES)));
+    assert!(matches!(least_size64(MAX_LEN64), Some(n) if n == MAX_LEN64));
+    assert!(least_size64(MAX_LEN64 + 1).is_none());
+    #[cfg(target_pointer_width = "64")]
+    assert!(MAX_LEN64 == 135 << 41);
+    #[cfg(target_pointer_width = "32")]
+    assert!(MAX_LEN64 == 21 << 21);
+    assert!(Bound::Signed(MAX_SIGNED_BITS64).held_by(MODULUS64));
+    assert!(!Bound::Signed(MAX_SIGNED_BITS64 + 1).held_by(MODULUS64));
+};
+
 // The least of the 60-bit tier's sizes with n points, where there is one.
 const fn least_size64(n: usize) -> Option<usize> {
     let (mut least, mut part): (Option<usize>, usize) = (None, 0);

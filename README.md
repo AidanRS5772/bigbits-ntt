@@ -6,8 +6,8 @@ exact integer convolutions, and batches of products kept as spectra, on the CPU 
 the transform core of BigBits, a big-integer library, split out as a crate of its own, and it is
 made for large operands: about 2^14 limbs and up.
 
-**Status.** The API below is settled for now. The crate is not on crates.io, and BigBits, its one
-user, is still pinned to the 63-bit crate this one replaced and does not yet build against it.
+**Status.** The 12-type public API is settled (additive methods and constants only). The crate is
+not on crates.io; BigBits, its one user, depends on it by git revision (`docs/plans/bigbits.md`).
 
 ## Two levels
 
@@ -59,9 +59,10 @@ worth a plan of their own.
 The pool of 30-bit primes runs it where it reaches and the 60-bit primes past it (or from
 `Tuning::wide`). Built with the `wgpu` feature, a product of at least the tuning's
 `device_from` coefficients runs on a GPU, and on the CPU where there is none or it declines:
-the same limbs either way. `Product::new(n, n, ..)` and `sqr` square.
-`Product::new_in(a, b, &mut tables, ..)` builds its twiddle tables in memory the caller lends
-(`Product::table_len(a, b, &tuning)` words) instead of the process's ("Static callers" below).
+the same limbs either way. `Product::new(n, n, ..)` and `sqr` (taking `sqr_scratch_len()` limbs
+of scratch) square. `Product::new_in(a, b, &mut tables, ..)` builds its twiddle tables in memory
+the caller lends (`Product::table_len(a, b, &tuning)`, `Product::scratch_len_for`, or
+`Product::lens` for `(table_len, scratch_len)` in one pass; "Static callers" below).
 
 ### A convolution
 
@@ -119,9 +120,16 @@ fn main() -> Result<(), bigbits_ntt::NttError> {
 }
 ```
 
-- **The plan.** A plan is made for the coefficients its results span (each prime runs at a size
-  of at least that many) and what they are under (`Bound::Terms`, `Bits` or `Signed`), which
-  sets how many primes it takes. A signed bound gives 192-bit two's complement.
+- **The plan.** `SpectrumPlan::cpu(len, bound, &tuning)` chooses 30-bit or 60-bit automatically
+  from `tuning.wide()` and tier reach (or name `cpu32` / `cpu64` explicitly). A plan is made for
+  the coefficients its results span (each prime runs at a size of at least that many) and what
+  they are under (`Bound::Terms`, `Bits` or `Signed`), which sets how many primes it takes. A
+  signed bound gives 192-bit two's complement. Exported capacity constants (`MAX_LEN32_FIVE`,
+  `MAX_LEN32_SIX`, `MAX_LEN64`, `MAX_SIGNED_BITS32`, `MAX_SIGNED_BITS64`) give each tier's limits.
+- **Sessions on the pool.** `plan.scope(ops, |scoped| ...)` runs a multi-call session (`ops`
+  transform-equivalents) under one rayon pool hand-off when `ops * plan_points` reaches
+  `pool_from`/`pool_from64`; outer and scoped spectra share the same plan identity and combine
+  freely.
 - **What is exact.** Both tiers hold a coefficient to 2^177 either side of zero. A result is exact
   where nothing wraps onto it, which `invert` and `invert_band` assert: `invert_band` reads
   from a coefficient on, as a middle product does.
@@ -131,10 +139,12 @@ fn main() -> Result<(), bigbits_ntt::NttError> {
   and shared operands in cache on the CPU and reading them once per dispatch on a GPU);
   `mul_assign` and `square` take pointwise products of spectra.
 - **On lent tables.** `SpectrumPlan::cpu32_in` and `cpu64_in` build the plan's twiddle tables in
-  memory the caller lends (`table_len32(len, bound)` or `table_len64` words).
+  memory the caller lends (`table_len32`/`64`, `spectrum_len32`/`64`, `lens32`/`64`, plus `const
+  fn` upper bounds `max_table_len32`/`64` and `max_spectrum_len32`/`64`).
 - **On a GPU.** `SpectrumPlan::gpu32` and `gpu64` keep their spectra on the device, each in a
   `DeviceStorage` the caller makes of the plan and holds; every call runs there, and what crosses
-  is the limbs each way and a shifted term's small tables. `invert` returns the device's first
+  is the limbs each way and a shifted term's small tables. `Spectrum::error()` inspects any
+  recorded device fault without consuming the spectrum, and `invert` returns the device's first
   fault in any call that made the spectrum (a CPU plan's is always `Ok`). On an M1 a batch like
   the one above, at 2^20 points, took 24 ms on the device against 79 on one thread and 32 on
   eight.
@@ -332,8 +342,8 @@ twiddle tables the caller lends ("Static callers" above sizes them):
 
 | | Without `std` |
 |---|---|
-| There | `Product::new_in`; `Convolution::cpu32_in` and `cpu64_in`; `SpectrumPlan::cpu32_in` and `cpu64_in`, their spectra in `&mut [u64]` or `&mut [u64; N]`; every `table_len`, constant and call of a plan; `Tuning`, `Bound`, `NttError` |
-| Not there | the plans on the process's tables (`Product::new`, `cpu32`, `cpu64`: with no heap there is no process's table); a spectrum in a `&mut Vec<u64>`; `NttError::Device` and `Io`; the `wgpu` and `files` features. The `gpu` constructors are there and say `NoDevice` |
+| There | `Product::new_in`; `Convolution::cpu32_in` and `cpu64_in`; `SpectrumPlan::cpu32_in` and `cpu64_in`, their spectra in `&mut [u64]` or `&mut [u64; N]`, and `scope` (runs inline); every static sizing query (`table_len*`, `scratch_len_for`, `lens*`, `spectrum_len*`, `max_*_len*`), constant, and call of a plan (`sqr_scratch_len`, `Spectrum::error`); `Tuning` (including `min_preset_pool_from*` and clamp constants), `Bound`, `NttError` |
+| Not there | the plans on the process's tables (`Product::new`, `Convolution::cpu32`/`cpu64`, `SpectrumPlan::cpu`/`cpu32`/`cpu64`: with no heap there is no process's table); `Tuning::preset_for_pool`; a spectrum in a `&mut Vec<u64>`; `NttError::Device` and `Io`; the `wgpu` and `files` features. The `gpu` constructors are there and say `NoDevice` |
 
 - **The plan is what is kept.** Nothing shares tables between plans, so make a plan once, for the
   longest operands, and keep it or copy it: it takes every length its tables hold
@@ -343,17 +353,28 @@ twiddle tables the caller lends ("Static callers" above sizes them):
   it change nothing but one length: under a tuning that would take a 60-bit plan to the pool,
   `scratch_len` is the longer one its primes side by side take. `Tuning::preset(1)` (or
   `Tuning::default()`) is the tuning to give.
-- **The lanes are the build's, as in any build**: NEON on AArch64, `simd128` on WebAssembly, and
+- **Internal stack footprint.** Even when caller buffers live off the stack, the kernels allocate
+  fixed stack scratch:
+  - 30-bit CRT (`crt_on`): 5–6 KiB digit buffer (~8 KiB total frame on AArch64) at the presets'
+    default `crt_block = 256` (up to 24 KiB buffer / ~26.5 KiB frame at `1024`). 60-bit CRT uses
+    < 1 KiB.
+  - Plain (`shift == 0`) `Spectrum::mul_add` and unshifted `mul_add_terms` batches: < 1 KiB (zero
+    `Twist` tables on the stack).
+  - Single shifted term (`mul_add_shifted`): ~9.2 KiB frame (~10.1 KiB peak with `Twist32::init`)
+    on 30-bit, ~18.2 KiB (~19.9 KiB peak with `Twist64::init`) on 60-bit.
+  - Shifted `mul_add_terms` batches: capped at 4 concurrent 30-bit twists or 2 concurrent 60-bit
+    twists (~37–39 KiB peak on either tier).
+- **The lanes are the build's, as in any build**: NEON on AArch64 (when `target_feature = "neon"`
+  is enabled; scalar otherwise), `simd128` on WebAssembly, and
   on x86-64 AVX2 or AVX-512 compiled in or found by asking the CPU, which needs nothing of `std`.
 - **A wrong length panics**, as in any build, so the program brings its `#[panic_handler]`.
 - **The same words.** `tests/no_std.rs` runs every level on both tiers against the crate built
   without `std` and holds every word it writes, by a digest, to the build with it; a `no_std`
   static library with its own panic handler links against it.
 
-Not run: a target with no operating system. Two things are known of them. The crate takes NEON
-by the architecture alone, so an AArch64 target without it (`aarch64-unknown-none-softfloat`)
-does not build. And `x86_64-unknown-none` has no SSE unless the build turns it on; AVX2 there is
-`-C target-feature=+avx2`.
+Not run: a target with no operating system. AArch64 softfloat targets without NEON
+(`-C target-feature=-neon`) compile on the scalar backend. `x86_64-unknown-none` has no SSE unless
+the build turns it on; AVX2 there is `-C target-feature=+avx2`.
 
 ## The primes
 
@@ -407,18 +428,22 @@ at all; an AVX-512 machine runs the i7's presets, in its wider lanes.
 Every number in the crate that changes speed and nothing else, and that differs from one
 machine to another, is a field of `Tuning`, which each call takes. Nothing has to be set: `Tuning::preset(threads)` is what this target has
 measured for a pool of that many threads, the row for the greatest thread count measured at
-or under the one asked for. A preset is right on any machine and tuned on the one it was
+or under the one asked for (`threads <= 1`, including `0`, selects the one-thread serial preset;
+use `Tuning::preset_for_pool()` to match the active rayon pool). `Tuning::min_preset_pool_from()`
+and `min_preset_pool_from64()` give the lowest multi-thread pool floors across this target's
+presets, and `TRIP_MIN`, `CUT_MIN`, `LOAD_TOP_FROM_MIN`, `LINE_RANGE` and `DEVICE_GROUP_RANGE`
+export the public setter clamp bounds. A preset is right on any machine and tuned on the one it was
 measured on.
 
 ```rust
 use bigbits_ntt::{Cut, Tuning};
 
 // This pool's preset, then two fields of our own.
-let tuning = Tuning::preset(rayon::current_num_threads())
+let tuning = Tuning::preset_for_pool()
     .with_pool_from(Some(1 << 18))
     .with_cut_light(Cut { least: 1 << 13, count: 2 });
-// No preset sends a product to a GPU, and one thread's never touches the pool.
-assert_eq!((tuning.device_from(), Tuning::preset(1).pool_from()), (None, None));
+// No preset sends a product to a GPU, and one thread's (or `preset(0)`) never touches the pool.
+assert_eq!((tuning.device_from(), Tuning::preset(0).pool_from()), (None, None));
 // By name, for a tuner or a tuning kept as text.
 let tuning = tuning.with_named("trip", Some(1 << 20)).unwrap();
 println!("{tuning:?}"); // the preset it comes from and the calls that change it

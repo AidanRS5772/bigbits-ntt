@@ -3182,11 +3182,16 @@ fn test_plans_are_within_their_linear_bounds() {
                 (fives, sixes) = (fives + (sizes.cnt == 5) as usize, sixes + (sizes.cnt == 6) as usize);
                 on_the_line += (sizes.points() == POINTS32.0 * n + POINTS32.1) as usize;
                 let plan = SpectrumPlan::cpu32(n, bound, &ON_POOL).unwrap();
-                assert!(SpectrumPlan::table_len32(n, bound).unwrap() == sizes.points() && within(plan.spectrum_len(), spectrum32, n), "spectra of {n} coefficients under {bound:?}");
+                let (tbl, sp) = SpectrumPlan::lens32(n, bound).unwrap();
+                assert_eq!((tbl, sp), (SpectrumPlan::table_len32(n, bound).unwrap(), SpectrumPlan::spectrum_len32(n, bound).unwrap()));
+                assert!(tbl == sizes.points() && sp == plan.spectrum_len() && within(sp, spectrum32, n), "spectra of {n} coefficients under {bound:?}");
+                assert!(tbl <= SpectrumPlan::max_table_len32(n) && sp <= SpectrumPlan::max_spectrum_len32(n), "max_*_len32 at {n}");
             }
             if let Ok(plan) = SpectrumPlan::cpu64(n, bound, &ON_POOL) {
-                let tables = SpectrumPlan::table_len64(n, bound).unwrap();
-                assert!(tables == 2 * plan.spectrum_len() && within(tables, table64, n) && within(plan.spectrum_len(), spectrum64, n), "60-bit spectra of {n} coefficients");
+                let (tables, sp) = SpectrumPlan::lens64(n, bound).unwrap();
+                assert_eq!((tables, sp), (SpectrumPlan::table_len64(n, bound).unwrap(), SpectrumPlan::spectrum_len64(n, bound).unwrap()));
+                assert!(sp == plan.spectrum_len() && tables == 2 * sp && within(tables, table64, n) && within(sp, spectrum64, n), "60-bit spectra of {n} coefficients");
+                assert!(tables <= SpectrumPlan::max_table_len64(n) && sp <= SpectrumPlan::max_spectrum_len64(n), "max_*_len64 at {n}");
             }
         }
         // Convolutions and products of n coefficients: L = a + b = n + 1, or n points mod z^n - 1.
@@ -3199,9 +3204,11 @@ fn test_plans_are_within_their_linear_bounds() {
             for t in [SERIAL, ON_POOL, in_turn] {
                 if let Ok(conv) = Convolution::cpu32(shape, &t) {
                     assert!(within(Convolution::table_len32(shape).unwrap(), table32, l) && within(conv.scratch_len(), scratch32, l), "{shape:?} on the pool's primes");
+                    assert!(conv.sqr_scratch_len() <= conv.scratch_len());
                 }
                 if let Ok(conv) = Convolution::cpu64(shape, &t) {
                     assert!(within(Convolution::table_len64(shape).unwrap(), table64, l) && within(conv.scratch_len(), scratch64, l), "{shape:?} on the 60-bit primes");
+                    assert!(conv.sqr_scratch_len() <= conv.scratch_len());
                     let turned = t == SERIAL || t == in_turn;
                     assert!(!turned || within(conv.scratch_len(), turn64, l), "{shape:?} with its primes in turn, {t:?}");
                     apart += (!turned && !within(conv.scratch_len(), turn64, l)) as usize;
@@ -3209,8 +3216,11 @@ fn test_plans_are_within_their_linear_bounds() {
                 if let Shape::Linear { a, b } = shape {
                     for t in [t, t.with_wide(Some(0))] {
                         if let Ok(product) = Product::new(a, b, &t) {
-                            let tables = Product::table_len(a, b, &t).unwrap();
-                            assert!(within(tables, product_tables, l) && within(product.scratch_len(), product_scratch, l), "a product of {a} by {b} limbs, {t:?}");
+                            let (tables, scratch) = Product::lens(a, b, &t).unwrap();
+                            assert_eq!((tables, scratch), (Product::table_len(a, b, &t).unwrap(), Product::scratch_len_for(a, b, &t).unwrap()));
+                            assert_eq!(scratch, product.scratch_len());
+                            assert!(product.sqr_scratch_len() <= product.scratch_len());
+                            assert!(within(tables, product_tables, l) && within(scratch, product_scratch, l), "a product of {a} by {b} limbs, {t:?}");
                         }
                     }
                 }
@@ -3270,16 +3280,24 @@ fn works(t: &Tuning, seed: u64) -> Vec<Vec<u64>> {
         for other in [Some(&b[..]), None] {
             out.push(product_limbs(&a, other, None, t));
         }
+        let (tbl_need, scr_need) = Product::lens(la, lb, t).unwrap();
+        assert_eq!((tbl_need, scr_need), (Product::table_len(la, lb, t).unwrap(), Product::scratch_len_for(la, lb, t).unwrap()));
         let product = Product::new(la, lb, t).unwrap();
+        assert_eq!(product.scratch_len(), scr_need);
         let mut limbs = vec![7u64; product.out_len()];
-        let top = product.mul(&a, &b, &mut limbs, &mut vec![0u64; product.scratch_len()]);
+        let top = product.mul(&a, &b, &mut limbs, &mut vec![0u64; scr_need]);
         limbs.push(top);
-        // The same plan on shorter operands.
+        // The same plan on shorter operands, and a square using `sqr_scratch_len`.
         let (sa, sb) = (la - la / 4, lb - lb / 3);
         let mut short = vec![7u64; sa + sb];
         product.mul(&a[..sa], &b[..sb], &mut short, &mut vec![0u64; product.scratch_len()]);
         assert!(short == schoolbook(&a[..sa], &b[..sb])[..sa + sb], "{sa} by {sb} limbs on a plan made for {la} by {lb}, {t:?}");
         out.push(short);
+        let s = sa.min(sb);
+        let mut sq = vec![7u64; 2 * s];
+        product.sqr(&a[..s], &mut sq, &mut vec![0u64; product.sqr_scratch_len()]);
+        assert!(sq == schoolbook(&a[..s], &a[..s])[..2 * s], "{s} limbs squared on a plan made for {la} by {lb}, {t:?}");
+        out.push(sq);
         // On lent tables, on the tier the tuning picks and on the 60-bit one.
         for t in [*t, t.with_wide(Some(0))] {
             assert!(lent_product_limbs(&a, Some(&b), &t) == limbs, "{la} by {lb} limbs on lent tables, {t:?}");
@@ -3294,8 +3312,12 @@ fn works(t: &Tuning, seed: u64) -> Vec<Vec<u64>> {
         let (a, b): (Vec<u64>, Vec<u64>) = ((0..la).map(|_| rng.gen()).collect(), (0..lb).map(|_| rng.gen()).collect());
         for conv in [Convolution::cpu32(shape, t).unwrap(), Convolution::cpu64(shape, t).unwrap()] {
             out.push(convolved(&conv, &a, Some(&b)).concat());
-            // The same plan on shorter sequences.
+            // The same plan on shorter sequences, and a square using `sqr_scratch_len`.
             out.push(convolved(&conv, &a[..la - la / 4], Some(&b[..lb / 2])).concat());
+            let s = la.min(lb);
+            let (mut lo, mut mid, mut hi) = (vec![DIRTY; conv.len()], vec![DIRTY; conv.len()], vec![DIRTY; conv.len()]);
+            conv.sqr(&b[..s], &mut lo, &mut mid, &mut hi, &mut vec![DIRTY; conv.sqr_scratch_len()]).unwrap();
+            out.push(lo);
         }
         let (mut tables32, mut tables64) = (vec![DIRTY; Convolution::table_len32(shape).unwrap()], vec![DIRTY; Convolution::table_len64(shape).unwrap()]);
         for conv in [Convolution::cpu32_in(shape, &mut tables32, t).unwrap(), Convolution::cpu64_in(shape, &mut tables64, t).unwrap()] {
@@ -3305,10 +3327,14 @@ fn works(t: &Tuning, seed: u64) -> Vec<Vec<u64>> {
     let len = 3000;
     let bound = Bound::Signed(170);
     let (mut tables32, mut tables64) = (vec![DIRTY; SpectrumPlan::table_len32(len, bound).unwrap()], vec![DIRTY; SpectrumPlan::table_len64(len, bound).unwrap()]);
-    let mut plans = vec![SpectrumPlan::cpu32(len, Bound::Signed(170), t).unwrap(), SpectrumPlan::cpu64(len, Bound::Signed(170), t).unwrap()];
+    let mut plans = vec![
+        SpectrumPlan::cpu(len, bound, t).unwrap(),
+        SpectrumPlan::cpu32(len, bound, t).unwrap(),
+        SpectrumPlan::cpu64(len, bound, t).unwrap(),
+    ];
     plans.extend([SpectrumPlan::cpu32_in(len, bound, &mut tables32, t).unwrap(), SpectrumPlan::cpu64_in(len, bound, &mut tables64, t).unwrap()]);
     if cfg!(feature = "wgpu") {
-        plans.extend([SpectrumPlan::gpu32(len, Bound::Signed(170), t), SpectrumPlan::gpu64(len, Bound::Signed(170), t)].into_iter().flatten());
+        plans.extend([SpectrumPlan::gpu32(len, bound, t), SpectrumPlan::gpu64(len, bound, t)].into_iter().flatten());
     }
     for plan in plans {
         let x: Vec<Vec<u64>> = (0..3).map(|i| (0..[900, 1000, 1100][i]).map(|_| rng.gen()).collect()).collect();
@@ -3317,8 +3343,14 @@ fn works(t: &Tuning, seed: u64) -> Vec<Vec<u64>> {
             BatchTerm { a: 2, b: 2, shift: 64 * 7, minus: true },
             BatchTerm { a: 1, b: 0, shift: 31, minus: true },
         ];
+        // Also cover unshifted-only batches (`on_plain`) and > TWISTS_BATCH64 shifted batches via `scope`.
+        let plain_terms = vec![
+            BatchTerm { a: 0, b: 1, shift: 0, minus: false },
+            BatchTerm { a: 1, b: 2, shift: 5, minus: true },
+            BatchTerm { a: 2, b: 0, shift: 17, minus: false },
+        ];
         out.push(run_batch(&plan, &x, std::slice::from_ref(&terms), len)[0].concat());
-        out.push(run_batch_as(&plan, &x, &[terms], len, true)[0].concat());
+        out.push(plan.scope(4, |scoped| run_batch_as(scoped, &x, &[terms, plain_terms], len, true)).into_iter().flatten().flatten().collect());
     }
     out
 }
@@ -3537,6 +3569,10 @@ fn test_presets_names_and_ranges() {
         assert!(Tuning::preset(threads) == want, "the preset for {threads} threads");
     }
     let one = Tuning::preset(1);
+    assert_eq!(Tuning::preset(0), one);
+    assert_eq!(Tuning::preset_for_pool(), Tuning::preset(rayon::current_num_threads()));
+    assert_eq!(Tuning::min_preset_pool_from(), rows[1..].iter().filter_map(|(_, row)| row.pool_from()).min());
+    assert_eq!(Tuning::min_preset_pool_from64(), rows[1..].iter().filter_map(|(_, row)| row.pool_from64()).min());
     assert!(one.pool_from().is_none() && one.pool_from64().is_none() && one.device_from().is_none() && rows.iter().all(|(_, row)| !row.on_pool));
 
     for name in Tuning::ALL_NAMES {
@@ -3570,12 +3606,14 @@ fn test_presets_names_and_ranges() {
     assert_eq!([one.with_leaf64(0).leaf64(), one.with_leaf64(5000).leaf64(), one.with_leaf64(usize::MAX).leaf64()], [4, 4096, 1 << (usize::BITS - 2)]);
     assert_eq!([one.with_crt_block(0).crt_block(), one.with_crt_block(300).crt_block(), one.with_crt_block(usize::MAX).crt_block()], [64, 256, 1024]);
     assert_eq!([one.with_leaf_log(0).leaf_log(), one.with_leaf_log(99).leaf_log()], [6, 30]);
-    assert_eq!([one.with_trip(Some(0)).trip(), one.with_top8_min(Some(0)).top8_min(), one.with_trip9(Some(0)).trip9(), one.with_load_top_from(Some(0)).load_top_from()], [Some(16), Some(8), Some(9), Some(2)]);
+    assert_eq!([one.with_trip(Some(0)).trip(), one.with_top8_min(Some(0)).top8_min(), one.with_trip9(Some(0)).trip9(), one.with_load_top_from(Some(0)).load_top_from()], [Some(Tuning::TRIP_MIN), Some(8), Some(9), Some(Tuning::LOAD_TOP_FROM_MIN)]);
     assert_eq!([one.with_device_chunk64(Some(0)).device_chunk64(), one.with_device_batch64(Some(0)).device_batch64(), one.with_trip(None).trip(), one.with_device_batch64(None).device_batch64()], [Some(16), Some(1), None, None]);
     assert!(reaches(Some(0), 0) && reaches(Some(7), 7) && !reaches(Some(8), 7) && !reaches(None, usize::MAX));
     assert_eq!([capped(9, None), capped(9, Some(4)), capped(3, Some(4)), capped(0, Some(0))], [9, 4, 3, 0]);
-    assert_eq!([one.with_line(0).line(), one.with_tile_ahead(1000).tile_ahead(), one.with_prefetch_ahead(usize::MAX).prefetch_ahead(), one.with_tile64(0).tile64()], [8, 64, 1 << 20, 1]);
-    assert_eq!(one.with_cut_core(Cut { least: 0, count: 0 }).cut_core(), Cut { least: 1, count: 1 });
+    assert_eq!([one.with_line(0).line(), one.with_line(usize::MAX).line(), one.with_tile_ahead(1000).tile_ahead(), one.with_prefetch_ahead(usize::MAX).prefetch_ahead(), one.with_tile64(0).tile64()], [Tuning::LINE_RANGE.0, Tuning::LINE_RANGE.1, 64, 1 << 20, 1]);
+    assert_eq!([one.with_device_group(0).device_group(), one.with_device_group(u32::MAX).device_group()], [Tuning::DEVICE_GROUP_RANGE.0, Tuning::DEVICE_GROUP_RANGE.1]);
+    assert_eq!(one.with_cut_core(Cut { least: 0, count: 0 }).cut_core(), Cut { least: Tuning::CUT_MIN, count: Tuning::CUT_MIN });
+    assert_eq!(one.with_cut_light(Cut { least: 0, count: 0 }).cut_light(), Cut { least: Tuning::CUT_MIN, count: Tuning::CUT_MIN });
 
     // A tuning prints as the preset whose row it comes from and the public calls that change it; the
     // crate's own tunings, from no row, list the crate's numbers that differ.
@@ -4644,27 +4682,44 @@ mod device {
         let mut stores: Vec<DeviceStorage> = (0..5).map(|_| plan.device_storage().unwrap()).collect();
         let [a, b, c, d, e] = &mut stores[..] else { unreachable!() };
         let (empty, one) = (plan.forward(&[], a), plan.forward(&[3], b));
+        assert!(empty.error().is_none() && one.error().is_none());
         let mut sum = plan.zeroed(&mut *c);
         sum.mul_add(&empty, &one);
+        assert!(sum.error().is_none());
         assert!(band(&plan, sum, 0, 8) == (vec![0; 8], vec![0; 8], vec![0; 8]));
+        // `scope` on a GPU plan runs inline and preserves outer/inner interoperability.
+        let scoped_ok = plan.scope(4, |scoped| {
+            let mut s = scoped.zeroed(&mut *c);
+            s.mul_add(&one, &one);
+            assert!(s.error().is_none());
+            band(scoped, s, 0, 8)
+        });
+        assert_eq!(scoped_ok.0[0], 9);
         gpu::DECLINE.set(true);
         let mut failed = plan.forward(&[3, 4], d);
         gpu::DECLINE.set(false);
+        assert!(matches!(failed.error(), Some(NttError::Device(why)) if why == "the test asked"));
+        assert!(matches!(failed.error(), Some(NttError::Device(why)) if why == "the test asked"));
         let mut sum = plan.zeroed(&mut *c);
         sum.mul_add(&failed, &one);
+        assert!(matches!(sum.error(), Some(NttError::Device(why)) if why == "the test asked"));
         let (mut lo, mut mid, mut hi) = ([0u64; 8], [0u64; 8], [0u64; 8]);
         let got = plan.invert(sum, &mut lo, &mut mid, &mut hi);
         assert!(matches!(got, Err(NttError::Device(ref why)) if why == "the test asked"), "{got:?}");
         // Multiply faulted spectrum by empty -> `failed` becomes `fresh` while keeping its `fault`.
         failed.mul_assign(&empty);
+        assert!(matches!(failed.error(), Some(NttError::Device(why)) if why == "the test asked"));
         let mut sum = plan.zeroed(&mut *c);
         sum.mul_add(&failed, &one);
+        assert!(matches!(sum.error(), Some(NttError::Device(why)) if why == "the test asked"));
         assert!(matches!(plan.invert(sum, &mut lo, &mut mid, &mut hi), Err(NttError::Device(ref why)) if why == "the test asked"));
         let mut sum = plan.zeroed(&mut *c);
         sum.mul_add_terms(&[(&failed, &one, 0, Sign::Plus), (&one, &one, 0, Sign::Plus)]);
+        assert!(matches!(sum.error(), Some(NttError::Device(why)) if why == "the test asked"));
         assert!(matches!(plan.invert(sum, &mut lo, &mut mid, &mut hi), Err(NttError::Device(ref why)) if why == "the test asked"));
         let mut z = plan.zeroed(e);
         z.mul_assign(&failed);
+        assert!(matches!(z.error(), Some(NttError::Device(why)) if why == "the test asked"));
         assert!(matches!(plan.invert(z, &mut lo, &mut mid, &mut hi), Err(NttError::Device(ref why)) if why == "the test asked"));
 
         let refused = |what: &str, f: &mut dyn FnMut()| assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err(), "{what} was not refused");
@@ -5675,4 +5730,382 @@ fn test_spectrum_65536_term_batch_runs_cleanly() {
     let (mut lo, mut mid, mut hi) = (vec![0u64; 1], vec![0u64; 1], vec![0u64; 1]);
     plan.invert_band(acc, 0, &mut lo, &mut mid, &mut hi).unwrap();
     assert_eq!((lo[0], mid[0], hi[0]), (65_536, 0, 0));
+}
+
+// Phase 2 (API-03 & INT-09): exported tier capacity & signed bit constants match exact acceptance
+// boundaries on both 64-bit and 32-bit (wasm32) targets, and `max_*_len*` const fns hold and saturate.
+#[test]
+fn test_phase2_tier_capacity_and_signed_bounds() {
+    let t = Tuning::preset(1);
+    assert_eq!(SpectrumPlan::MAX_LEN32_FIVE, 15 << 21);
+    assert_eq!(SpectrumPlan::MAX_LEN32_SIX, 9 << 21);
+    assert_eq!(SpectrumPlan::MAX_SIGNED_BITS32, 177);
+    assert_eq!(SpectrumPlan::MAX_SIGNED_BITS64, 177);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(SpectrumPlan::MAX_LEN64, 135 << 41);
+    #[cfg(target_pointer_width = "32")]
+    assert_eq!(SpectrumPlan::MAX_LEN64, 21 << 21);
+
+    // Exact 30-bit 5-prime, 6-prime, and signed boundaries.
+    assert!(SpectrumPlan::cpu32(SpectrumPlan::MAX_LEN32_FIVE, Bound::Terms(1), &t).is_ok());
+    assert!(matches!(SpectrumPlan::cpu32(SpectrumPlan::MAX_LEN32_FIVE + 1, Bound::Terms(1), &t), Err(NttError::TooLarge { .. })));
+    assert!(SpectrumPlan::cpu32(SpectrumPlan::MAX_LEN32_SIX, Bound::Signed(SpectrumPlan::MAX_SIGNED_BITS32), &t).is_ok());
+    assert!(matches!(
+        SpectrumPlan::cpu32(SpectrumPlan::MAX_LEN32_SIX + 1, Bound::Signed(SpectrumPlan::MAX_SIGNED_BITS32), &t),
+        Err(NttError::TooLarge { .. })
+    ));
+    assert!(matches!(
+        SpectrumPlan::cpu32(1024, Bound::Signed(SpectrumPlan::MAX_SIGNED_BITS32 + 1), &t),
+        Err(NttError::TooLarge { .. })
+    ));
+
+    // Exact 60-bit length and signed boundaries (on wasm32, `MAX_LEN64 == 21 << 21` succeeds and `+ 1` fails).
+    let max64 = SpectrumPlan::cpu64(SpectrumPlan::MAX_LEN64, Bound::Signed(SpectrumPlan::MAX_SIGNED_BITS64), &t).unwrap();
+    assert_eq!(max64.len(), SpectrumPlan::MAX_LEN64);
+    assert_eq!(
+        SpectrumPlan::lens64(SpectrumPlan::MAX_LEN64, Bound::Signed(SpectrumPlan::MAX_SIGNED_BITS64)).unwrap(),
+        (SpectrumPlan::table_len64(SpectrumPlan::MAX_LEN64, Bound::Signed(SpectrumPlan::MAX_SIGNED_BITS64)).unwrap(), max64.spectrum_len())
+    );
+    assert!(matches!(
+        SpectrumPlan::cpu64(SpectrumPlan::MAX_LEN64 + 1, Bound::Signed(SpectrumPlan::MAX_SIGNED_BITS64), &t),
+        Err(NttError::TooLarge { .. })
+    ));
+    assert!(matches!(
+        SpectrumPlan::cpu64(1024, Bound::Signed(SpectrumPlan::MAX_SIGNED_BITS64 + 1), &t),
+        Err(NttError::TooLarge { .. })
+    ));
+
+    // `const fn` per-coefficient sizing helpers match `SLOPE / 2 * n + EXTRA` and saturate cleanly.
+    const T32_0: usize = SpectrumPlan::max_table_len32(0);
+    const S32_0: usize = SpectrumPlan::max_spectrum_len32(0);
+    const T64_0: usize = SpectrumPlan::max_table_len64(0);
+    const S64_0: usize = SpectrumPlan::max_spectrum_len64(0);
+    assert_eq!((T32_0, S32_0, T64_0, S64_0), (SpectrumPlan::TABLE_EXTRA32, SpectrumPlan::SPECTRUM_EXTRA32, SpectrumPlan::TABLE_EXTRA64, SpectrumPlan::SPECTRUM_EXTRA64));
+    assert_eq!(SpectrumPlan::max_table_len32(usize::MAX), usize::MAX);
+    assert_eq!(SpectrumPlan::max_spectrum_len32(usize::MAX), usize::MAX);
+    assert_eq!(SpectrumPlan::max_table_len64(usize::MAX), usize::MAX);
+    assert_eq!(SpectrumPlan::max_spectrum_len64(usize::MAX), usize::MAX);
+}
+
+// Phase 2 (API-04): `SpectrumPlan::cpu` tier selection & fallback, and `SpectrumPlan::scope`
+// single-handoff placement, 1-thread pool adherence (COR-10), and outer/inner spectrum interop.
+#[test]
+fn test_phase2_spectrum_cpu_and_scope() {
+    let t = SERIAL.with_wide(Some(500));
+    let p_small = SpectrumPlan::cpu(499, Bound::Signed(170), &t).unwrap();
+    let p_wide = SpectrumPlan::cpu(500, Bound::Signed(170), &t).unwrap();
+    let p_zero = SpectrumPlan::cpu(0, Bound::Bits(64), &t).unwrap();
+    let p_zero_wide = SpectrumPlan::cpu(0, Bound::Bits(64), &SERIAL.with_wide(Some(0))).unwrap();
+    assert!(!p_small.is_wide() && p_wide.is_wide() && !p_zero.is_wide() && p_zero_wide.is_wide());
+
+    // Falls back to 60-bit past 30-bit 5-prime and 6-prime length reach.
+    let past32 = SpectrumPlan::cpu(SpectrumPlan::MAX_LEN32_FIVE + 1, Bound::Terms(1), &SERIAL.with_wide(None)).unwrap();
+    assert!(past32.is_wide());
+    let past32_six = SpectrumPlan::cpu(SpectrumPlan::MAX_LEN32_SIX + 1, Bound::Signed(SpectrumPlan::MAX_SIGNED_BITS32), &SERIAL.with_wide(None)).unwrap();
+    assert!(past32_six.is_wide());
+
+    // Falls back to 30-bit when `wide` prefers 60-bit but a 6-prime 30-bit bound exceeds `MODULUS64`.
+    let big_terms = Bound::Terms(super::size::NTT_MAX_TERMS64 + 1000);
+    assert!(SpectrumPlan::cpu64(64, big_terms, &SERIAL).is_err());
+    assert!(SpectrumPlan::cpu32(64, big_terms, &SERIAL).is_ok());
+    let fallback32 = SpectrumPlan::cpu(64, big_terms, &SERIAL.with_wide(Some(0))).unwrap();
+    assert!(!fallback32.is_wide());
+
+    // Both tiers reject out-of-range bounds.
+    assert!(matches!(SpectrumPlan::cpu(64, Bound::Signed(178), &SERIAL), Err(NttError::TooLarge { .. })));
+
+    // `scope`: placement threshold, single hand-off, outer/inner interop, and 1-thread pool guard.
+    let mut rng = StdRng::seed_from_u64(0x5c09e);
+    let (x, y): (Vec<u64>, Vec<u64>) = ((0..200).map(|_| rng.gen()).collect(), (0..150).map(|_| rng.gen()).collect());
+    let len = 400;
+    let bound = Bound::Signed(170);
+    let want = coefficient_sums(&x, &y, None);
+
+    for wide in [false, true] {
+        let base = if wide { SERIAL.with_wide(Some(0)) } else { SERIAL.with_wide(None) };
+        let plan_pts = if wide {
+            SpectrumPlan::cpu64(len, bound, &base).unwrap().spectrum_len()
+        } else {
+            SpectrumPlan::table_len32(len, bound).unwrap()
+        };
+        // Set pool floor strictly between `2 * plan_pts` and `3 * plan_pts`.
+        let floor = 2 * plan_pts + 1;
+        let t_gated = if wide { base.with_pool_from64(Some(floor)) } else { base.with_pool_from(Some(floor)) };
+        let plan = SpectrumPlan::cpu(len, bound, &t_gated).unwrap();
+        assert_eq!(plan.is_wide(), wide);
+
+        let here = std::thread::current().id();
+        let (below_pool, below_same_thread) = plan.scope(2, |scoped| (scoped.on_pool(), std::thread::current().id() == here));
+        assert!(!below_pool && below_same_thread, "ops=2 should stay off pool (wide={wide})");
+
+        // `ops == 0` must never enter the pool even when `pool_from == Some(0)`, while preserving
+        // `on_pool` when nested inside an already-active `scope`.
+        let on_pool_plan = SpectrumPlan::cpu(len, bound, &if wide { ON_POOL.with_wide(Some(0)) } else { ON_POOL.with_wide(None) }).unwrap();
+        let (zero_pool, zero_same_thread) = on_pool_plan.scope(0, |scoped| (scoped.on_pool(), std::thread::current().id() == here));
+        assert!(!zero_pool && zero_same_thread, "ops=0 must not enter pool even with pool_from=Some(0) (wide={wide})");
+
+        if rayon::current_num_threads() > 1 {
+            let (above_pool, on_worker, nested_zero_pool) = plan.scope(3, |scoped| {
+                let nested = scoped.scope(0, |inner| inner.on_pool());
+                (scoped.on_pool(), rayon::current_thread_index().is_some(), nested)
+            });
+            assert!(above_pool && on_worker && nested_zero_pool, "ops=3 should enter pool once and nested ops=0 keep on_pool (wide={wide})");
+        }
+
+        // Outer spectrum (`sx`) combined with inner scoped spectra (`sy`, `acc`) and inverted by `scoped`,
+        // AND an outer spectrum inverted directly by `scoped`.
+        let w = plan.spectrum_len();
+        let mut store = vec![DIRTY; 4 * w];
+        let (xs, rest) = store.split_at_mut(w);
+        let (ys, rest) = rest.split_at_mut(w);
+        let (acc_buf, outer_acc_buf) = rest.split_at_mut(w);
+        let sx = plan.forward(&x, xs);
+        let mut outer_acc = plan.zeroed(outer_acc_buf);
+        outer_acc.mul_add(&sx, &sx);
+
+        let (lo, mid, hi, sq_lo) = plan.scope(4, |scoped| {
+            let sy = scoped.forward(&y, ys);
+            let mut acc = scoped.zeroed(acc_buf);
+            acc.mul_add(&sx, &sy);
+            let (mut lo, mut mid, mut hi) = (vec![DIRTY; len], vec![DIRTY; len], vec![DIRTY; len]);
+            scoped.invert(acc, &mut lo, &mut mid, &mut hi).unwrap();
+            let (mut slo, mut smid, mut shi) = (vec![DIRTY; len], vec![DIRTY; len], vec![DIRTY; len]);
+            scoped.invert(outer_acc, &mut slo, &mut smid, &mut shi).unwrap();
+            (lo, mid, hi, slo)
+        });
+        assert!((0..want.len()).all(|k| [lo[k], mid[k], hi[k]] == want[k]), "scope outer+inner mul_add failed (wide={wide})");
+        assert!((want.len()..len).all(|k| [lo[k], mid[k], hi[k]] == [0; 3]));
+        let want_sq = coefficient_sums(&x, &x, None);
+        assert!((0..want_sq.len()).all(|k| sq_lo[k] == want_sq[k][0]), "scope invert of outer spectrum failed (wide={wide})");
+
+        // Also test lent plan `scope` (cpu32_in / cpu64_in).
+        let (tbl, sp) = if wide { SpectrumPlan::lens64(len, bound) } else { SpectrumPlan::lens32(len, bound) }.unwrap();
+        let mut tables = vec![DIRTY; tbl];
+        let lent = if wide {
+            SpectrumPlan::cpu64_in(len, bound, &mut tables, &t_gated)
+        } else {
+            SpectrumPlan::cpu32_in(len, bound, &mut tables, &t_gated)
+        }
+        .unwrap();
+        let mut lstore = vec![DIRTY; 3 * sp];
+        let (lxs, lrest) = lstore.split_at_mut(sp);
+        let (lys, lacc) = lrest.split_at_mut(sp);
+        let lsx = lent.forward(&x, lxs);
+        let (llo, lmid, lhi) = lent.scope(3, |scoped| {
+            let lsy = scoped.forward(&y, lys);
+            let mut acc = scoped.zeroed(lacc);
+            acc.mul_add(&lsx, &lsy);
+            let (mut lo, mut mid, mut hi) = (vec![DIRTY; len], vec![DIRTY; len], vec![DIRTY; len]);
+            scoped.invert(acc, &mut lo, &mut mid, &mut hi).unwrap();
+            (lo, mid, hi)
+        });
+        assert_eq!((llo, lmid, lhi), (lo, mid, hi));
+    }
+
+    // COR-10 parity: inside a 1-thread rayon pool, `scope` keeps `on_pool == false`.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        pool.install(|| {
+            let plan = SpectrumPlan::cpu32(64, Bound::Bits(70), &ON_POOL).unwrap();
+            assert!(!plan.scope(8, |scoped| scoped.on_pool()), "1-thread pool set scoped.on_pool = true");
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let plan = SpectrumPlan::cpu32(64, Bound::Bits(70), &ON_POOL).unwrap();
+        assert!(!plan.scope(8, |scoped| scoped.on_pool()), "1-thread wasm pool set scoped.on_pool = true");
+    }
+}
+
+// Phase 2 (API-08): verify `AddTerm*::on_plain/on_twisted` and `AddTerms*::on_plain/on_twisted`
+// (including batch splits across `TWISTS_BATCH64 = 2`, `TWISTS_BATCH32 = 4`, `TERMS_BATCH = 8`,
+// `wide = true` forward accumulators, and shifts that are exact multiples of prime size `n`).
+#[test]
+fn test_phase2_add_terms_unshifted_and_multi_shifted_batches() {
+    let mut rng = StdRng::seed_from_u64(0xadd73264);
+    let ops: Vec<Vec<u64>> = (0..4).map(|i| (0..[30, 45, 50, 20][i]).map(|_| rng.gen()).collect()).collect();
+    let base_op: Vec<u64> = (0..60).map(|_| rng.gen()).collect();
+    let len = 256;
+    let bound = Bound::Signed(170);
+
+    // 1. All-unshifted batches (1, 2, 8, 11 terms -> exercises `on_plain` + `TERMS_BATCH` split).
+    let unshifted_11: Vec<(usize, usize, u64, Sign)> = vec![
+        (0, 1, 0, Sign::Plus),
+        (1, 2, 1, Sign::Minus),
+        (2, 3, 5, Sign::Plus),
+        (3, 0, 0, Sign::Minus),
+        (0, 0, 3, Sign::Plus),
+        (1, 1, 7, Sign::Minus),
+        (2, 2, 0, Sign::Plus),
+        (3, 3, 2, Sign::Plus),
+        (0, 2, 4, Sign::Minus),
+        (1, 3, 0, Sign::Plus),
+        (0, 3, 6, Sign::Minus),
+    ];
+    // 2. Multi-shifted batches (2, 3, 4, 5, 9 shifted terms -> crosses TWISTS_BATCH64=2, TWISTS_BATCH32=4, TERMS_BATCH=8).
+    let multi_shifted_9: Vec<(usize, usize, u64, Sign)> = vec![
+        (0, 1, 64, Sign::Plus),
+        (1, 2, 64 * 2 + 3, Sign::Minus),
+        (2, 3, 64 * 3, Sign::Plus),
+        (3, 0, 64 * 4 + 5, Sign::Minus),
+        (0, 0, 64 * 5 + 1, Sign::Plus),
+        (1, 1, 64 * 6, Sign::Minus),
+        (2, 2, 64 * 7 + 2, Sign::Plus),
+        (3, 3, 64 * 8 + 4, Sign::Minus),
+        (0, 2, 64 * 9, Sign::Plus),
+    ];
+    // 3. Interleaved unshifted + shifted terms (crosses both TWISTS_BATCH64 and TWISTS_BATCH32).
+    let interleaved: Vec<(usize, usize, u64, Sign)> = vec![
+        (0, 1, 0, Sign::Plus),
+        (1, 2, 64 * 2 + 1, Sign::Minus),
+        (2, 3, 64 * 3, Sign::Plus),
+        (3, 0, 4, Sign::Minus),
+        (0, 0, 64 * 4 + 2, Sign::Plus),
+        (1, 1, 64 * 5, Sign::Minus),
+        (2, 2, 0, Sign::Plus),
+        (3, 3, 64 * 6 + 3, Sign::Minus),
+        (0, 2, 7, Sign::Plus),
+        (1, 3, 64 * 7, Sign::Minus),
+    ];
+
+    for t in [SERIAL, ON_POOL] {
+        for pool in [true, false] {
+            let plan = if pool { SpectrumPlan::cpu32(len, bound, &t) } else { SpectrumPlan::cpu64(len, bound, &t) }.unwrap();
+            let w = plan.spectrum_len();
+            let mut store = vec![DIRTY; 7 * w];
+            let mut chunks = store.chunks_exact_mut(w);
+            let s: Vec<_> = (0..4).map(|i| plan.forward(&ops[i], chunks.next().unwrap())).collect();
+            let empty_s = plan.forward(&[], chunks.next().unwrap());
+            let (acc_seq_buf, acc_fused_buf) = (chunks.next().unwrap(), chunks.next().unwrap());
+
+            for &start_from_forward in &[false, true] {
+                for case in [
+                    &unshifted_11[..1],
+                    &unshifted_11[..2],
+                    &unshifted_11[..8],
+                    &unshifted_11[..],
+                    &multi_shifted_9[..2],
+                    &multi_shifted_9[..3],
+                    &multi_shifted_9[..4],
+                    &multi_shifted_9[..5],
+                    &multi_shifted_9[..],
+                    &interleaved[..],
+                ] {
+                    let mut seq = if start_from_forward { plan.forward(&base_op, &mut *acc_seq_buf) } else { plan.zeroed(&mut *acc_seq_buf) };
+                    let mut fused = if start_from_forward { plan.forward(&base_op, &mut *acc_fused_buf) } else { plan.zeroed(&mut *acc_fused_buf) };
+                    let terms: Vec<_> = case.iter().map(|&(a, b, sh, sg)| (&s[a], &s[b], sh, sg)).collect();
+                    for &(x, y, sh, sg) in &terms {
+                        seq.mul_add_shifted(x, y, sh, sg);
+                    }
+                    fused.mul_add_terms(&terms);
+                    let (mut lo1, mut mid1, mut hi1) = (vec![DIRTY; len], vec![DIRTY; len], vec![DIRTY; len]);
+                    let (mut lo2, mut mid2, mut hi2) = (vec![DIRTY; len], vec![DIRTY; len], vec![DIRTY; len]);
+                    plan.invert(seq, &mut lo1, &mut mid1, &mut hi1).unwrap();
+                    plan.invert(fused, &mut lo2, &mut mid2, &mut hi2).unwrap();
+                    assert_eq!(
+                        (lo1, mid1, hi1),
+                        (lo2, mid2, hi2),
+                        "fused != sequential (pool={pool}, forward={start_from_forward}, terms={})",
+                        terms.len()
+                    );
+                }
+
+                // 4. Fresh (empty) terms interleaved with shifted terms across TWISTS_BATCH splits.
+                let mut seq = if start_from_forward { plan.forward(&base_op, &mut *acc_seq_buf) } else { plan.zeroed(&mut *acc_seq_buf) };
+                let mut fused = if start_from_forward { plan.forward(&base_op, &mut *acc_fused_buf) } else { plan.zeroed(&mut *acc_fused_buf) };
+                let with_fresh = [
+                    (&empty_s, &s[0], 64, Sign::Plus),
+                    (&s[0], &s[1], 64 * 2, Sign::Plus),
+                    (&s[1], &empty_s, 64 * 3, Sign::Minus),
+                    (&s[2], &s[3], 64 * 4 + 1, Sign::Minus),
+                    (&s[0], &s[2], 0, Sign::Plus),
+                    (&empty_s, &empty_s, 64 * 5, Sign::Plus),
+                    (&s[1], &s[3], 64 * 5 + 3, Sign::Plus),
+                    (&s[2], &s[0], 64 * 6, Sign::Minus),
+                    (&s[3], &s[1], 64 * 7, Sign::Plus),
+                ];
+                for &(x, y, sh, sg) in &with_fresh {
+                    seq.mul_add_shifted(x, y, sh, sg);
+                }
+                fused.mul_add_terms(&with_fresh);
+                let (mut lo1, mut mid1, mut hi1) = (vec![DIRTY; len], vec![DIRTY; len], vec![DIRTY; len]);
+                let (mut lo2, mut mid2, mut hi2) = (vec![DIRTY; len], vec![DIRTY; len], vec![DIRTY; len]);
+                plan.invert(seq, &mut lo1, &mut mid1, &mut hi1).unwrap();
+                plan.invert(fused, &mut lo2, &mut mid2, &mut hi2).unwrap();
+                assert_eq!((lo1, mid1, hi1), (lo2, mid2, hi2), "fresh-interleaved fused != sequential (pool={pool}, forward={start_from_forward})");
+
+                // 5. Exact `n`-limb wrap shift (`shift = 64 * 256`, so `is_shifted = true` at the
+                // batcher while `term.shift(256) == 0` routes n=256 primes onto `on_plain`).
+                let (mut u_buf, mut v_buf) = (vec![DIRTY; w], vec![DIRTY; w]);
+                let (su, sv) = (plan.forward(&[ops[0][0], ops[0][1]], &mut u_buf), plan.forward(&[ops[1][0]], &mut v_buf));
+                let wrap_terms = [
+                    (&su, &sv, 64 * 256, Sign::Plus),
+                    (&sv, &sv, 64 * 256 + 3, Sign::Minus),
+                    (&su, &su, 64 * 256 + 1, Sign::Plus),
+                ];
+                let mut seq = if start_from_forward { plan.forward(&base_op, &mut *acc_seq_buf) } else { plan.zeroed(&mut *acc_seq_buf) };
+                let mut fused = if start_from_forward { plan.forward(&base_op, &mut *acc_fused_buf) } else { plan.zeroed(&mut *acc_fused_buf) };
+                for &(x, y, sh, sg) in &wrap_terms {
+                    seq.mul_add_shifted(x, y, sh, sg);
+                }
+                fused.mul_add_terms(&wrap_terms);
+                // `su * su` shifted by 256 limbs has reach = 2 + 2 - 1 + 256 = 259; band from 3..256 is exact.
+                let band_from = 3;
+                let band_len = len - band_from;
+                let (mut lo1, mut mid1, mut hi1) = (vec![DIRTY; band_len], vec![DIRTY; band_len], vec![DIRTY; band_len]);
+                let (mut lo2, mut mid2, mut hi2) = (vec![DIRTY; band_len], vec![DIRTY; band_len], vec![DIRTY; band_len]);
+                plan.invert_band(seq, band_from, &mut lo1, &mut mid1, &mut hi1).unwrap();
+                plan.invert_band(fused, band_from, &mut lo2, &mut mid2, &mut hi2).unwrap();
+                assert_eq!((lo1, mid1, hi1), (lo2, mid2, hi2), "exact-wrap shift fused != sequential (pool={pool}, forward={start_from_forward})");
+            }
+        }
+    }
+}
+
+// Phase 2 (API-01, API-05, API-06): `Spectrum::error()`, `Product::lens`/`scratch_len_for`/`sqr_scratch_len`,
+// and `Convolution::sqr_scratch_len` across empty, overflow, and normal cases.
+#[test]
+fn test_phase2_spectrum_error_and_static_sizing() {
+    let t = SERIAL;
+    // Empty and overflow edge cases for `Product::lens` and `scratch_len_for`.
+    for (la, lb) in [(0, 0), (0, 5), (5, 0)] {
+        assert_eq!(Product::lens(la, lb, &t).unwrap(), (0, 0));
+        assert_eq!(Product::scratch_len_for(la, lb, &t).unwrap(), 0);
+        let p = Product::new(la, lb, &t).unwrap();
+        assert_eq!(p.sqr_scratch_len(), 0);
+    }
+    for (la, lb) in [(usize::MAX, 2), (usize::MAX / 2 + 2, usize::MAX / 2 + 2)] {
+        assert!(matches!(Product::lens(la, lb, &t), Err(NttError::TooLarge { .. })));
+        assert!(matches!(Product::scratch_len_for(la, lb, &t), Err(NttError::TooLarge { .. })));
+    }
+    // `SpectrumPlan::lens32/64` and `spectrum_len32/64` at `min_len = 0`.
+    let p32_0 = SpectrumPlan::cpu32(0, Bound::Bits(64), &t).unwrap();
+    assert_eq!(SpectrumPlan::lens32(0, Bound::Bits(64)).unwrap(), (SpectrumPlan::table_len32(0, Bound::Bits(64)).unwrap(), p32_0.spectrum_len()));
+    assert_eq!(SpectrumPlan::spectrum_len32(0, Bound::Bits(64)).unwrap(), p32_0.spectrum_len());
+    let p64_0 = SpectrumPlan::cpu64(0, Bound::Bits(64), &t).unwrap();
+    assert_eq!(SpectrumPlan::lens64(0, Bound::Bits(64)).unwrap(), (SpectrumPlan::table_len64(0, Bound::Bits(64)).unwrap(), p64_0.spectrum_len()));
+    assert_eq!(SpectrumPlan::spectrum_len64(0, Bound::Bits(64)).unwrap(), p64_0.spectrum_len());
+
+    // `Spectrum::error()` on CPU (always `None`) and with an injected fault (non-consuming + propagates).
+    let plan = SpectrumPlan::cpu64(8, Bound::Terms(8), &t).unwrap();
+    let w = plan.spectrum_len();
+    let (mut b1, mut b2, mut b3, mut b4) = (vec![0u64; w], vec![0u64; w], vec![0u64; w], vec![0u64; w]);
+    let mut bad = plan.forward(&[3, 4], &mut b1);
+    let good = plan.forward(&[5], &mut b2);
+    assert!(bad.error().is_none() && good.error().is_none());
+    bad.inject_fault("simulated device fault");
+    assert!(matches!(bad.error(), Some(NttError::Device(why)) if why == "simulated device fault"));
+    // Non-consuming and idempotent.
+    assert!(matches!(bad.error(), Some(NttError::Device(why)) if why == "simulated device fault"));
+    let mut acc = plan.zeroed(&mut b3);
+    assert!(acc.error().is_none());
+    acc.mul_add(&bad, &good);
+    assert!(matches!(acc.error(), Some(NttError::Device(why)) if why == "simulated device fault"));
+    let (mut lo, mut mid, mut hi) = ([0u64; 8], [0u64; 8], [0u64; 8]);
+    assert!(matches!(plan.invert(acc, &mut lo, &mut mid, &mut hi), Err(NttError::Device(why)) if why == "simulated device fault"));
+    let mut acc2 = plan.zeroed(&mut b4);
+    acc2.mul_add_terms(&[(&good, &good, 0, Sign::Plus), (&bad, &good, 64, Sign::Minus)]);
+    assert!(matches!(acc2.error(), Some(NttError::Device(why)) if why == "simulated device fault"));
+    assert!(matches!(plan.invert(acc2, &mut lo, &mut mid, &mut hi), Err(NttError::Device(why)) if why == "simulated device fault"));
 }

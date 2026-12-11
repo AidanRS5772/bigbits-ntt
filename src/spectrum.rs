@@ -8,7 +8,10 @@ use super::field::{
     shoup_under, size_parts64, splat2, with_ntt_prime, Kernel64, Lanes, Lanes64, Modulus, NTTPrime32, NTTPrime64, NTTPrimeFn, Off, On, Red,
     Reduce, Shoup, NTT_ODD_PARTS64, Q1, Q2, Q3,
 };
-use super::size::{Bound, NttError, NttSizes, NTT_MAX_PRIMES, POINTS32, SPECTRUM_POINTS64, TABLE_POINTS64};
+use super::size::{
+    Bound, NttError, NttSizes, MAX_LEN32_FIVE, MAX_LEN32_SIX, MAX_LEN64, MAX_SIGNED_BITS32, MAX_SIGNED_BITS64, NTT_MAX_PRIMES, POINTS32,
+    SPECTRUM_POINTS64, TABLE_POINTS64,
+};
 use super::transform::{each_stretch, pass64, pool_grain, stretches, transform32_on, transform64, under, Reduced, Shared, BLOCK_RESIDUES, ODD_MAX};
 use super::twiddles::{
     factor_of, factors, ntt_root32, ntt_root64, scale, times_steps64, with_tables32, with_tables64, Lent, LentTables32, LentTables64,
@@ -70,6 +73,21 @@ pub struct SpectrumPlan<'t> {
 }
 
 impl SpectrumPlan<'static> {
+    /// On the CPU, choosing the 30-bit or 60-bit tier from `tuning.wide()` and each tier's reach,
+    /// matching [`Product::new`](crate::Product::new). On the process's twiddle tables: in a build
+    /// with `std`.
+    #[cfg(feature = "std")]
+    pub fn cpu(min_len: usize, bound: Bound, tuning: &Tuning) -> Result<Self, NttError> {
+        if super::reaches(tuning.wide, min_len) {
+            if let Ok(plan) = Self::cpu64(min_len, bound, tuning) {
+                return Ok(plan);
+            }
+            Self::cpu32(min_len, bound, tuning)
+        } else {
+            Self::cpu32(min_len, bound, tuning).or_else(|_| Self::cpu64(min_len, bound, tuning))
+        }
+    }
+
     /// On the CPU, on the pool of 30-bit primes: five or six, each at the cheapest of its sizes from
     /// `min_len` points, whose product holds `bound`. On the process's twiddle tables: in a build
     /// with `std` (without it, [`cpu32_in`](SpectrumPlan::cpu32_in)).
@@ -110,14 +128,50 @@ impl SpectrumPlan<'static> {
     /// The `u64` words of tables [`cpu32_in`](SpectrumPlan::cpu32_in) takes for these: a
     /// transform's length for each prime.
     pub fn table_len32(min_len: usize, bound: Bound) -> Result<usize, NttError> {
-        Ok(plan_holding(true, min_len.max(1), bound)?.table_len())
+        Ok(Self::lens32(min_len, bound)?.0)
     }
 
     /// The `u64` words of tables [`cpu64_in`](SpectrumPlan::cpu64_in) takes for these: two a point
     /// of the transform for each of the three primes.
     pub fn table_len64(min_len: usize, bound: Bound) -> Result<usize, NttError> {
-        Ok(plan_holding(false, min_len.max(1), bound)?.table_len())
+        Ok(Self::lens64(min_len, bound)?.0)
     }
+
+    /// The `u64` words one 30-bit spectrum takes for these: the same as
+    /// [`spectrum_len`](Self::spectrum_len) of a 30-bit plan made for them.
+    pub fn spectrum_len32(min_len: usize, bound: Bound) -> Result<usize, NttError> {
+        Ok(Self::lens32(min_len, bound)?.1)
+    }
+
+    /// The `u64` words one 60-bit spectrum takes for these: the same as
+    /// [`spectrum_len`](Self::spectrum_len) of a 60-bit plan made for them.
+    pub fn spectrum_len64(min_len: usize, bound: Bound) -> Result<usize, NttError> {
+        Ok(Self::lens64(min_len, bound)?.1)
+    }
+
+    /// Returns `(table_len, spectrum_len)` for a 30-bit plan in a single planning pass.
+    pub fn lens32(min_len: usize, bound: Bound) -> Result<(usize, usize), NttError> {
+        let plan = plan_holding(true, min_len.max(1), bound)?;
+        Ok((plan.table_len(), plan.spectrum_len()))
+    }
+
+    /// Returns `(table_len, spectrum_len)` for a 60-bit plan in a single planning pass.
+    pub fn lens64(min_len: usize, bound: Bound) -> Result<(usize, usize), NttError> {
+        let plan = plan_holding(false, min_len.max(1), bound)?;
+        Ok((plan.table_len(), plan.spectrum_len()))
+    }
+
+    /// Max coefficients held by 5 primes of the 30-bit pool (`15 << 21 = 31_457_280`).
+    pub const MAX_LEN32_FIVE: usize = MAX_LEN32_FIVE;
+    /// Max coefficients held by 6 primes of the 30-bit pool (`9 << 21 = 18_874_368`).
+    pub const MAX_LEN32_SIX: usize = MAX_LEN32_SIX;
+    /// Max coefficients held by the 60-bit tier (`135 << 41` on 64-bit; `21 << 21 = 44_040_192` on
+    /// 32-bit targets so `6 * n` words fit one slice).
+    pub const MAX_LEN64: usize = MAX_LEN64;
+    /// Max signed bit bound (`Bound::Signed(bits)`) held by six 30-bit primes (`177`).
+    pub const MAX_SIGNED_BITS32: u32 = MAX_SIGNED_BITS32;
+    /// Max signed bit bound (`Bound::Signed(bits)`) held by the three 60-bit primes (`177`).
+    pub const MAX_SIGNED_BITS64: u32 = MAX_SIGNED_BITS64;
 
     /// With [`TABLE_EXTRA32`](Self::TABLE_EXTRA32), the line a 30-bit plan's tables are under:
     /// [`table_len32`](Self::table_len32) is at most `TABLE_SLOPE32 * min_len / 2 +
@@ -151,6 +205,30 @@ impl SpectrumPlan<'static> {
     pub const SPECTRUM_SLOPE64: usize = 2 * SPECTRUM_POINTS64.0;
     /// See [`SPECTRUM_SLOPE64`](Self::SPECTRUM_SLOPE64).
     pub const SPECTRUM_EXTRA64: usize = SPECTRUM_POINTS64.1;
+
+    /// Worst-case [`table_len32`](Self::table_len32) for `min_len` coefficients:
+    /// `(TABLE_SLOPE32 / 2) * min_len + TABLE_EXTRA32`.
+    pub const fn max_table_len32(min_len: usize) -> usize {
+        min_len.saturating_mul(Self::TABLE_SLOPE32 / 2).saturating_add(Self::TABLE_EXTRA32)
+    }
+
+    /// Worst-case [`spectrum_len32`](Self::spectrum_len32) for `min_len` coefficients:
+    /// `(SPECTRUM_SLOPE32 / 2) * min_len + SPECTRUM_EXTRA32`.
+    pub const fn max_spectrum_len32(min_len: usize) -> usize {
+        min_len.saturating_mul(Self::SPECTRUM_SLOPE32 / 2).saturating_add(Self::SPECTRUM_EXTRA32)
+    }
+
+    /// Worst-case [`table_len64`](Self::table_len64) for `min_len` coefficients (to 135 2^38):
+    /// `(TABLE_SLOPE64 / 2) * min_len + TABLE_EXTRA64`.
+    pub const fn max_table_len64(min_len: usize) -> usize {
+        min_len.saturating_mul(Self::TABLE_SLOPE64 / 2).saturating_add(Self::TABLE_EXTRA64)
+    }
+
+    /// Worst-case [`spectrum_len64`](Self::spectrum_len64) for `min_len` coefficients (to 135 2^38):
+    /// `(SPECTRUM_SLOPE64 / 2) * min_len + SPECTRUM_EXTRA64`.
+    pub const fn max_spectrum_len64(min_len: usize) -> usize {
+        min_len.saturating_mul(Self::SPECTRUM_SLOPE64 / 2).saturating_add(Self::SPECTRUM_EXTRA64)
+    }
 }
 
 impl<'t> SpectrumPlan<'t> {
@@ -194,10 +272,28 @@ impl<'t> SpectrumPlan<'t> {
     /// ([`SPECTRUM_SLOPE32`](SpectrumPlan::SPECTRUM_SLOPE32),
     /// [`SPECTRUM_SLOPE64`](SpectrumPlan::SPECTRUM_SLOPE64)); storage may be longer.
     pub fn spectrum_len(&self) -> usize {
-        match self.plan {
-            Plan::Pool(sizes) => sizes.points().div_ceil(2),
-            Plan::Wide(n) => 3 * n,
+        self.plan.spectrum_len()
+    }
+
+    /// Runs a multi-call spectrum session (`ops` transform-equivalents) under a single rayon pool
+    /// hand-off when `ops * plan_points` reaches the tier's pool floor (`pool_from` / `pool_from64`),
+    /// passing a scoped plan whose pool placement is already active. Spectra made on the outer plan
+    /// and on the scoped plan share the same plan identity and combine freely.
+    ///
+    /// On GPU plans, when `ops == 0`, in `no_std`, or on a 1-thread pool, runs `f(self)` directly
+    /// where called.
+    pub fn scope<R: Send>(&self, ops: usize, f: impl FnOnce(&Self) -> R + Send) -> R {
+        if self.device == Device::Gpu || ops == 0 {
+            return f(self);
         }
+        let (points, floor) = match self.plan {
+            Plan::Pool(sizes) => (sizes.points(), self.tuning.pool_from),
+            Plan::Wide(n) => (n.saturating_mul(3), self.tuning.pool_from64),
+        };
+        placed(floor, points.saturating_mul(ops), &self.tuning, |t| {
+            let scoped = SpectrumPlan { tuning: *t, ..*self };
+            f(&scoped)
+        })
     }
 
     /// One spectrum's room on a GPU plan's device, which the caller holds and lends to
@@ -337,6 +433,16 @@ impl<'t> SpectrumPlan<'t> {
             (Words::Host(_), Device::Gpu) => panic!("a GPU plan's spectra are in its `DeviceStorage`, not in host words"),
             (Words::Device(_), Device::Cpu) => panic!("a CPU plan's spectra are in host words, not in `DeviceStorage`"),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_pool(&self) -> bool {
+        self.tuning.on_pool
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_wide(&self) -> bool {
+        matches!(self.plan, Plan::Wide(_))
     }
 
     #[cfg(all(test, feature = "wgpu"))]
@@ -508,6 +614,12 @@ impl<'a> storage::Lent<'a> for &'a mut DeviceStorage {
 impl<'a, T: storage::Lent<'a>> SpectrumStorage<'a> for T {}
 
 impl Spectrum<'_> {
+    /// The first device error recorded while building this spectrum, if any (always `None` on CPU
+    /// plans). Does not consume the spectrum or clear the error.
+    pub fn error(&self) -> Option<NttError> {
+        self.fault.clone().map(device_error)
+    }
+
     /// `self` += x y.
     pub fn mul_add(&mut self, x: &Spectrum<'_>, y: &Spectrum<'_>) {
         self.mul_add_shifted(x, y, 0, Sign::Plus)
@@ -627,10 +739,17 @@ impl Spectrum<'_> {
                     placed(t.pool_from, work, t, |t| {
                         let mut batch = [(&[][..], &[][..], Term::EMPTY); TERMS_BATCH];
                         let mut count = 0;
+                        let mut shifted = 0;
                         let mut is_first = true;
                         for &(x, y, shift, sign) in terms {
                             if x.fresh || y.fresh {
                                 continue;
+                            }
+                            let is_shifted = shift >= 64;
+                            if count == TERMS_BATCH || (is_shifted && shifted == TWISTS_BATCH32) {
+                                primes32(plan, &sizes, points, &AddTerms32 { items: &batch[..count] }, t);
+                                count = 0;
+                                shifted = 0;
                             }
                             let (Words::Host(xw), Words::Host(yw)) = (&x.words, &y.words) else {
                                 unreachable!("the spectra of one plan are all in its kind of storage")
@@ -638,10 +757,7 @@ impl Spectrum<'_> {
                             batch[count] = (points32_of(xw, &sizes), points32_of(yw, &sizes), Term::new(x, y, shift, sign, into, self.fresh && is_first));
                             is_first = false;
                             count += 1;
-                            if count == TERMS_BATCH {
-                                primes32(plan, &sizes, points, &AddTerms32 { items: &batch[..count] }, t);
-                                count = 0;
-                            }
+                            shifted += is_shifted as usize;
                         }
                         if count > 0 {
                             primes32(plan, &sizes, points, &AddTerms32 { items: &batch[..count] }, t);
@@ -653,11 +769,19 @@ impl Spectrum<'_> {
                     placed(t.pool_from64, work, t, |t| {
                         let mut batch = [(&[][..], &[][..], Term::EMPTY); TERMS_BATCH];
                         let mut count = 0;
+                        let mut shifted = 0;
                         let mut is_first = true;
                         let mut first_batch = true;
                         for &(x, y, shift, sign) in terms {
                             if x.fresh || y.fresh {
                                 continue;
+                            }
+                            let is_shifted = shift >= 64;
+                            if count == TERMS_BATCH || (is_shifted && shifted == TWISTS_BATCH64) {
+                                primes64(plan, n, acc, &AddTerms64 { items: &batch[..count], wide: wide && first_batch }, t);
+                                first_batch = false;
+                                count = 0;
+                                shifted = 0;
                             }
                             let (Words::Host(xw), Words::Host(yw)) = (&x.words, &y.words) else {
                                 unreachable!("the spectra of one plan are all in its kind of storage")
@@ -665,11 +789,7 @@ impl Spectrum<'_> {
                             batch[count] = (&**xw, &**yw, Term::new(x, y, shift, sign, into, self.fresh && is_first));
                             is_first = false;
                             count += 1;
-                            if count == TERMS_BATCH {
-                                primes64(plan, n, acc, &AddTerms64 { items: &batch[..count], wide: wide && first_batch }, t);
-                                first_batch = false;
-                                count = 0;
-                            }
+                            shifted += is_shifted as usize;
                         }
                         if count > 0 {
                             primes64(plan, n, acc, &AddTerms64 { items: &batch[..count], wide: wide && first_batch }, t);
@@ -771,6 +891,11 @@ impl Spectrum<'_> {
         }
         self.wide = false;
         self.reach = self.reach.saturating_add(reach.saturating_sub(1));
+    }
+
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) fn inject_fault(&mut self, msg: &str) {
+        self.fault = Some(msg.to_string());
     }
 
     #[cfg(test)]
@@ -1103,31 +1228,60 @@ struct AddTerm32<'s> {
     term: Term,
 }
 
+impl AddTerm32<'_> {
+    #[inline(never)]
+    fn on_plain<P: NTTPrime32>(&self, points: &mut [u32], x: &[u32], y: &[u32], k: u32, t: &Tuning) {
+        let n = points.len();
+        let acc = Shared(points.as_mut_ptr());
+        let grain = pool_grain(n, t);
+        let (fresh, minus) = (self.term.fresh, self.term.minus());
+        let k = Shoup::new(k, P::P);
+        typed!(F = fresh, M = minus, K = k.w != 1 => stretches(n, grain, &|from, to| add_stretch::<P, F, M, K>(acc, x, y, k, from, to)));
+    }
+
+    #[inline(never)]
+    fn on_twisted<P: NTTPrime32>(&self, points: &mut [u32], x: &[u32], y: &[u32], shift: usize, k: u32, t: &Tuning) {
+        let n = points.len();
+        let acc = Shared(points.as_mut_ptr());
+        let grain = pool_grain(n, t);
+        let (fresh, minus) = (self.term.fresh, self.term.minus());
+        let mut twist = MaybeUninit::<Twist32>::uninit();
+        let twist = Twist32::init::<Red, P>(&mut twist, n, shift, k, t.twist_run);
+        typed!(F = fresh, M = minus => stretches(n, grain, &|from, to| twisted_stretch::<P, F, M>(acc, x, y, twist, from, to)));
+    }
+}
+
 impl PrimeOp32 for AddTerm32<'_> {
     fn on<P: NTTPrime32>(&self, at: usize, points: &mut [u32], _: Option<LentTables32<'_>>, t: &Tuning) {
         let n = points.len();
         let (x, y) = (&self.x[at..at + n], &self.y[at..at + n]);
-        let term = self.term;
-        let (k, shift) = (term.scale32::<P>(), term.shift(n));
-        let acc = Shared(points.as_mut_ptr());
-        let grain = pool_grain(n, t);
-        // F fresh, M minus, K a scale not 1.
-        let (fresh, minus) = (term.fresh, term.minus());
+        let (k, shift) = (self.term.scale32::<P>(), self.term.shift(n));
         if shift == 0 {
-            let k = Shoup::new(k, P::P);
-            return typed!(F = fresh, M = minus, K = k.w != 1 => stretches(n, grain, &|from, to| add_stretch::<P, F, M, K>(acc, x, y, k, from, to)));
+            self.on_plain::<P>(points, x, y, k, t);
+        } else {
+            self.on_twisted::<P>(points, x, y, shift, k, t);
         }
-        let twist = Twist32::new::<Red, P>(n, shift, k, t.twist_run);
-        typed!(F = fresh, M = minus => stretches(n, grain, &|from, to| twisted_stretch::<P, F, M>(acc, x, y, &twist, from, to)))
     }
 }
 
 // Terms fused into one pass over the accumulator on the CPU: kept on the stack so lent plans take
-// nothing from the heap and a build without `std` runs the same code.
+// nothing from the heap and a build without `std` runs the same code. Shifted terms are capped per
+// batch (`TWISTS_BATCH*`) to keep peak stack to ~37–39 KiB, and unshifted batches allocate no
+// `Twist` tables on the stack at all.
 const TERMS_BATCH: usize = 8;
+const TWISTS_BATCH32: usize = 4;
+const TWISTS_BATCH64: usize = 2;
 
 struct AddTerms32<'s> {
     items: &'s [(&'s [u32], &'s [u32], Term)],
+}
+
+struct PreparedPlain32<'s> {
+    x: &'s [u32],
+    y: &'s [u32],
+    k: Shoup,
+    fresh: bool,
+    minus: bool,
 }
 
 struct Prepared32<'s> {
@@ -1139,11 +1293,39 @@ struct Prepared32<'s> {
     minus: bool,
 }
 
-impl PrimeOp32 for AddTerms32<'_> {
-    fn on<P: NTTPrime32>(&self, at: usize, points: &mut [u32], _: Option<LentTables32<'_>>, t: &Tuning) {
+impl AddTerms32<'_> {
+    #[inline(never)]
+    fn on_plain<P: NTTPrime32>(&self, at: usize, points: &mut [u32], t: &Tuning) {
         let n = points.len();
         debug_assert!(self.items.len() <= TERMS_BATCH);
-        let mut twists = [const { MaybeUninit::<Twist32>::uninit() }; TERMS_BATCH];
+        let mut prepared = [const { MaybeUninit::<PreparedPlain32<'_>>::uninit() }; TERMS_BATCH];
+        for (slot, &(xs, ys, term)) in self.items.iter().enumerate() {
+            let (x, y) = (&xs[at..at + n], &ys[at..at + n]);
+            let k = Shoup::new(term.scale32::<P>(), P::P);
+            prepared[slot].write(PreparedPlain32 { x, y, k, fresh: term.fresh, minus: term.minus() });
+        }
+        // SAFETY: `self.items.len()` entries of `prepared` are initialized.
+        let prepared = unsafe { core::slice::from_raw_parts(prepared.as_ptr().cast::<PreparedPlain32<'_>>(), self.items.len()) };
+        let acc = Shared(points.as_mut_ptr());
+        let grain = pool_grain(n, t);
+        let chunk = t.twist_run.max(256);
+        stretches(n, grain, &|from, to| {
+            let mut c = from;
+            while c < to {
+                let end = ((c / chunk + 1) * chunk).min(to);
+                for term in prepared {
+                    typed!(F = term.fresh, M = term.minus, K = term.k.w != 1 => add_stretch::<P, F, M, K>(acc, term.x, term.y, term.k, c, end));
+                }
+                c = end;
+            }
+        });
+    }
+
+    #[inline(never)]
+    fn on_twisted<P: NTTPrime32>(&self, at: usize, points: &mut [u32], t: &Tuning) {
+        let n = points.len();
+        debug_assert!(self.items.len() <= TERMS_BATCH);
+        let mut twists = [const { MaybeUninit::<Twist32>::uninit() }; TWISTS_BATCH32];
         let mut prepared = [const { MaybeUninit::<Prepared32<'_>>::uninit() }; TERMS_BATCH];
         let mut twists_len = 0;
         for (slot, &(xs, ys, term)) in self.items.iter().enumerate() {
@@ -1153,7 +1335,7 @@ impl PrimeOp32 for AddTerms32<'_> {
             let entry = if shift == 0 {
                 Prepared32 { x, y, k: Shoup::new(k, P::P), twist: None, fresh, minus }
             } else {
-                twists[twists_len].write(Twist32::new::<Red, P>(n, shift, k, t.twist_run));
+                Twist32::init::<Red, P>(&mut twists[twists_len], n, shift, k, t.twist_run);
                 let idx = twists_len;
                 twists_len += 1;
                 Prepared32 { x, y, k: Shoup { w: 1, wp: 0 }, twist: Some(idx), fresh, minus }
@@ -1180,6 +1362,17 @@ impl PrimeOp32 for AddTerms32<'_> {
                 c = end;
             }
         });
+    }
+}
+
+impl PrimeOp32 for AddTerms32<'_> {
+    fn on<P: NTTPrime32>(&self, at: usize, points: &mut [u32], _: Option<LentTables32<'_>>, t: &Tuning) {
+        let n = points.len();
+        if self.items.iter().all(|(_, _, term)| term.shift(n) == 0) {
+            self.on_plain::<P>(at, points, t);
+        } else {
+            self.on_twisted::<P>(at, points, t);
+        }
     }
 }
 
@@ -1224,6 +1417,8 @@ pub(crate) const TWIST_MOST: usize = 1024;
 // Shifts a product up by d at n = a 2^t points. Slot s = b 2^t + q holds frequency e_b + a rev_t(q), to
 // multiply by W^f, W = w^(n - d). With q = h L + l, W^f(s) = T[l] R(b, h): T a table of the run, R one
 // constant a run (the scale k folded in).
+// 64-byte aligned with `w`/`wp` first so both run tables stay cache-line and SIMD aligned.
+#[repr(C, align(64))]
 struct Twist32 {
     w: [u32; TWIST_MOST],
     wp: [u32; TWIST_MOST],
@@ -1236,7 +1431,7 @@ struct Twist32 {
 }
 
 impl Twist32 {
-    fn new<R: Reduce, P: NTTPrime32>(n: usize, d: usize, k: u32, run: usize) -> Twist32 {
+    fn init<R: Reduce, P: NTTPrime32>(slot: &mut MaybeUninit<Twist32>, n: usize, d: usize, k: u32, run: usize) -> &Twist32 {
         let p = P::P;
         let Some((part, twos)) = size_parts64(n) else { unreachable!("{n} is no pool size") };
         let odd = NTT_ODD_PARTS64[part];
@@ -1249,7 +1444,14 @@ impl Twist32 {
         for i in 1..=twos {
             up[i] = mod_mul32(up[i - 1], up[i - 1], p);
         }
-        let mut twist = Twist32 { w: [0; TWIST_MOST], wp: [0; TWIST_MOST], log_run, twos: twos as u32, block: [0; ODD_MAX], steps: [(0, 0); 64] };
+        // SAFETY: `Twist32` holds only integer primitives and arrays/tuples of them, so all-zero
+        // bytes is valid. Initializing in place avoids a second ~9 KiB stack copy.
+        let twist = unsafe {
+            slot.as_mut_ptr().write_bytes(0, 1);
+            slot.assume_init_mut()
+        };
+        twist.log_run = log_run;
+        twist.twos = twos as u32;
         // T by doubling: T[2^m + j] = T[j] V^(2^(λ - 1 - m)).
         twist.w[0] = 1;
         for m in 0..log_run as usize {
@@ -1339,35 +1541,77 @@ struct AddTerm64<'s> {
     wide: bool,
 }
 
-impl PrimeOp64 for AddTerm64<'_> {
-    fn on<Q: NTTPrime64>(&self, j: usize, points: &mut [u64], _: Option<LentTables64<'_>>, t: &Tuning) {
+impl AddTerm64<'_> {
+    #[inline(never)]
+    fn on_plain<Q: NTTPrime64>(&self, points: &mut [u64], x: &[u64], y: &[u64], k: u64, t: &Tuning) {
         let n = points.len();
-        let (x, y) = (&self.x[j * n..(j + 1) * n], &self.y[j * n..(j + 1) * n]);
-        let term = self.term;
-        let (k, shift) = (term.scale64::<Q>(), term.shift(n));
-        let twist = (shift != 0).then(|| Twist64::new::<Q>(n, shift, k, t.twist_run));
-        let plain = shift == 0 && k == 1;
+        let plain = k == 1;
         let k = shoup_of64::<Q>(k);
         let grain = pool_grain(n, t);
-        let (fresh, minus, wide) = (term.fresh, term.minus(), self.wide && !term.fresh);
+        let (fresh, minus, wide) = (self.term.fresh, self.term.minus(), self.wide && !self.term.fresh);
         if fresh {
             typed!(M = minus, K = !plain => each_stretch([points], grain, 0, &|at, [acc]| {
                 let (x, y) = (&x[at..at + acc.len()], &y[at..at + acc.len()]);
-                let kernel = AddKernel64::<On, M, K, Off> { acc, x, y, at, k, twist: twist.as_ref(), flags: PhantomData };
+                let kernel = AddKernel64::<On, M, K, Off> { acc, x, y, at, k, twist: None, flags: PhantomData };
                 on_lanes64::<Q, _>(kernel)
             }))
         } else {
             typed!(M = minus, K = !plain, W = wide => each_stretch([points], grain, 0, &|at, [acc]| {
                 let (x, y) = (&x[at..at + acc.len()], &y[at..at + acc.len()]);
-                let kernel = AddKernel64::<Off, M, K, W> { acc, x, y, at, k, twist: twist.as_ref(), flags: PhantomData };
+                let kernel = AddKernel64::<Off, M, K, W> { acc, x, y, at, k, twist: None, flags: PhantomData };
+                on_lanes64::<Q, _>(kernel)
+            }))
+        }
+    }
+
+    #[inline(never)]
+    fn on_twisted<Q: NTTPrime64>(&self, points: &mut [u64], x: &[u64], y: &[u64], shift: usize, k: u64, t: &Tuning) {
+        let n = points.len();
+        let mut twist = MaybeUninit::<Twist64>::uninit();
+        let twist = Twist64::init::<Q>(&mut twist, n, shift, k, t.twist_run);
+        let grain = pool_grain(n, t);
+        let (fresh, minus, wide) = (self.term.fresh, self.term.minus(), self.wide && !self.term.fresh);
+        if fresh {
+            typed!(M = minus => each_stretch([points], grain, 0, &|at, [acc]| {
+                let (x, y) = (&x[at..at + acc.len()], &y[at..at + acc.len()]);
+                let kernel = AddKernel64::<On, M, On, Off> { acc, x, y, at, k: [0, 0], twist: Some(twist), flags: PhantomData };
+                on_lanes64::<Q, _>(kernel)
+            }))
+        } else {
+            typed!(M = minus, W = wide => each_stretch([points], grain, 0, &|at, [acc]| {
+                let (x, y) = (&x[at..at + acc.len()], &y[at..at + acc.len()]);
+                let kernel = AddKernel64::<Off, M, On, W> { acc, x, y, at, k: [0, 0], twist: Some(twist), flags: PhantomData };
                 on_lanes64::<Q, _>(kernel)
             }))
         }
     }
 }
 
+impl PrimeOp64 for AddTerm64<'_> {
+    fn on<Q: NTTPrime64>(&self, j: usize, points: &mut [u64], _: Option<LentTables64<'_>>, t: &Tuning) {
+        let n = points.len();
+        let (x, y) = (&self.x[j * n..(j + 1) * n], &self.y[j * n..(j + 1) * n]);
+        let (k, shift) = (self.term.scale64::<Q>(), self.term.shift(n));
+        if shift == 0 {
+            self.on_plain::<Q>(points, x, y, k, t);
+        } else {
+            self.on_twisted::<Q>(points, x, y, shift, k, t);
+        }
+    }
+}
+
 struct AddTerms64<'s> {
     items: &'s [(&'s [u64], &'s [u64], Term)],
+    wide: bool,
+}
+
+struct PreparedPlain64<'s> {
+    x: &'s [u64],
+    y: &'s [u64],
+    k: [u64; 2],
+    plain: bool,
+    fresh: bool,
+    minus: bool,
     wide: bool,
 }
 
@@ -1382,27 +1626,69 @@ struct Prepared64<'s> {
     wide: bool,
 }
 
-impl PrimeOp64 for AddTerms64<'_> {
-    fn on<Q: NTTPrime64>(&self, j: usize, points: &mut [u64], _: Option<LentTables64<'_>>, t: &Tuning) {
+impl AddTerms64<'_> {
+    #[inline(never)]
+    fn on_plain<Q: NTTPrime64>(&self, j: usize, points: &mut [u64], t: &Tuning) {
         let n = points.len();
         debug_assert!(self.items.len() <= TERMS_BATCH);
-        let mut twists = [const { MaybeUninit::<Twist64>::uninit() }; TERMS_BATCH];
+        let mut prepared = [const { MaybeUninit::<PreparedPlain64<'_>>::uninit() }; TERMS_BATCH];
+        for (slot, &(xs, ys, term)) in self.items.iter().enumerate() {
+            let (x, y) = (&xs[j * n..(j + 1) * n], &ys[j * n..(j + 1) * n]);
+            let k = term.scale64::<Q>();
+            let plain = k == 1;
+            let wide = self.wide && slot == 0 && !term.fresh;
+            prepared[slot].write(PreparedPlain64 { x, y, k: shoup_of64::<Q>(k), plain, fresh: term.fresh, minus: term.minus(), wide });
+        }
+        // SAFETY: `self.items.len()` entries of `prepared` are initialized.
+        let prepared = unsafe { core::slice::from_raw_parts(prepared.as_ptr().cast::<PreparedPlain64<'_>>(), self.items.len()) };
+        let grain = pool_grain(n, t);
+        let chunk = t.twist_run.clamp(256, 512);
+        each_stretch([points], grain, 0, &|base, [stretch]| {
+            let mut off = 0;
+            while off < stretch.len() {
+                let abs = base + off;
+                let end_abs = ((abs / chunk + 1) * chunk).min(base + stretch.len());
+                let len = end_abs - abs;
+                let acc = &mut stretch[off..off + len];
+                for term in prepared {
+                    let (x, y) = (&term.x[abs..end_abs], &term.y[abs..end_abs]);
+                    if term.fresh {
+                        typed!(M = term.minus, K = !term.plain => {
+                            let kernel = AddKernel64::<On, M, K, Off> { acc, x, y, at: abs, k: term.k, twist: None, flags: PhantomData };
+                            on_lanes64::<Q, _>(kernel);
+                        });
+                    } else {
+                        typed!(M = term.minus, K = !term.plain, W = term.wide => {
+                            let kernel = AddKernel64::<Off, M, K, W> { acc, x, y, at: abs, k: term.k, twist: None, flags: PhantomData };
+                            on_lanes64::<Q, _>(kernel);
+                        });
+                    }
+                }
+                off += len;
+            }
+        });
+    }
+
+    #[inline(never)]
+    fn on_twisted<Q: NTTPrime64>(&self, j: usize, points: &mut [u64], t: &Tuning) {
+        let n = points.len();
+        debug_assert!(self.items.len() <= TERMS_BATCH);
+        let mut twists = [const { MaybeUninit::<Twist64>::uninit() }; TWISTS_BATCH64];
         let mut prepared = [const { MaybeUninit::<Prepared64<'_>>::uninit() }; TERMS_BATCH];
         let mut twists_len = 0;
         for (slot, &(xs, ys, term)) in self.items.iter().enumerate() {
             let (x, y) = (&xs[j * n..(j + 1) * n], &ys[j * n..(j + 1) * n]);
             let (k, shift) = (term.scale64::<Q>(), term.shift(n));
-            let twist = if shift != 0 {
-                twists[twists_len].write(Twist64::new::<Q>(n, shift, k, t.twist_run));
+            let (k_shoup, plain, twist) = if shift != 0 {
+                Twist64::init::<Q>(&mut twists[twists_len], n, shift, k, t.twist_run);
                 let idx = twists_len;
                 twists_len += 1;
-                Some(idx)
+                ([0, 0], false, Some(idx))
             } else {
-                None
+                (shoup_of64::<Q>(k), k == 1, None)
             };
-            let plain = shift == 0 && k == 1;
             let wide = self.wide && slot == 0 && !term.fresh;
-            prepared[slot].write(Prepared64 { x, y, k: shoup_of64::<Q>(k), plain, twist, fresh: term.fresh, minus: term.minus(), wide });
+            prepared[slot].write(Prepared64 { x, y, k: k_shoup, plain, twist, fresh: term.fresh, minus: term.minus(), wide });
         }
         // SAFETY: `self.items.len()` entries of `prepared` and `twists_len` entries of `twists` are initialized.
         let prepared = unsafe { core::slice::from_raw_parts(prepared.as_ptr().cast::<Prepared64<'_>>(), self.items.len()) };
@@ -1437,6 +1723,18 @@ impl PrimeOp64 for AddTerms64<'_> {
     }
 }
 
+impl PrimeOp64 for AddTerms64<'_> {
+    fn on<Q: NTTPrime64>(&self, j: usize, points: &mut [u64], _: Option<LentTables64<'_>>, t: &Tuning) {
+        let n = points.len();
+        if self.items.iter().all(|(_, _, term)| term.shift(n) == 0) {
+            self.on_plain::<Q>(j, points, t);
+        } else {
+            self.on_twisted::<Q>(j, points, t);
+        }
+    }
+}
+
+#[repr(C, align(64))]
 struct Twist64 {
     w: [u64; TWIST_MOST],
     wq: [u64; TWIST_MOST],
@@ -1447,7 +1745,7 @@ struct Twist64 {
 }
 
 impl Twist64 {
-    fn new<Q: NTTPrime64>(n: usize, d: usize, k: u64, run: usize) -> Twist64 {
+    fn init<Q: NTTPrime64>(slot: &mut MaybeUninit<Twist64>, n: usize, d: usize, k: u64, run: usize) -> &Twist64 {
         let p = Q::P;
         let Some((part, twos)) = size_parts64(n) else { unreachable!("{n} is no 60-bit size") };
         let odd = NTT_ODD_PARTS64[part];
@@ -1461,7 +1759,14 @@ impl Twist64 {
         for i in 1..=twos {
             up[i] = under(mul_shoup64(up[i - 1], shoup_of64::<Q>(up[i - 1]), p), p);
         }
-        let mut twist = Twist64 { w: [0; TWIST_MOST], wq: [0; TWIST_MOST], log_run, twos: twos as u32, block: [0; ODD_MAX], steps: [[0; 2]; 64] };
+        // SAFETY: `Twist64` holds only integer primitives and arrays of them, so all-zero bytes is
+        // valid. Initializing in place avoids a second ~18 KiB stack copy.
+        let twist = unsafe {
+            slot.as_mut_ptr().write_bytes(0, 1);
+            slot.assume_init_mut()
+        };
+        twist.log_run = log_run;
+        twist.twos = twos as u32;
         twist.w[0] = 1;
         for m in 0..log_run as usize {
             let step = shoup_of64::<Q>(up[twos - 1 - m]);
@@ -1747,7 +2052,8 @@ mod device {
             if shift == 0 {
                 return DeviceTerm { fresh, minus, scale: (k != 1).then(|| [k, shoup_pre(k, P::P)]), twist: None };
             }
-            let twist = Twist32::new::<Lazy, P>(n, shift, k, run);
+            let mut twist = MaybeUninit::<Twist32>::uninit();
+            let twist = Twist32::init::<Lazy, P>(&mut twist, n, shift, k, run);
             let len = 1usize << twist.log_run;
             let table = twist.w[..len].iter().chain(&twist.wp[..len]).copied().collect();
             let runs = (0..n / len)
@@ -1766,7 +2072,8 @@ mod device {
         if shift == 0 {
             return DeviceTerm { fresh, minus, scale: (k != 1).then(|| shoup_of64::<Q>(k)), twist: None };
         }
-        let twist = Twist64::new::<Q>(n, shift, k, run);
+        let mut twist = MaybeUninit::<Twist64>::uninit();
+        let twist = Twist64::init::<Q>(&mut twist, n, shift, k, run);
         let len = 1usize << twist.log_run;
         let table = (0..len).flat_map(|l| [twist.w[l], twist.wq[l]]).collect();
         let runs = (0..n / len).flat_map(|g| twist.run_constant::<Q>(g)).collect();

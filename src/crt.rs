@@ -285,14 +285,19 @@ pub(crate) fn assemble<const K: usize>(crt: &ScaledCrt32, x: [u32; K]) -> [u64; 
 // A block size as a type: as a variable stride it cost 11%.
 use super::Tuning;
 
+// 64-byte aligned so every prime's block starts on a cache line (and every SIMD lane width).
+#[repr(C, align(64))]
+pub(crate) struct Aligned<const N: usize>([u32; N]);
+
 pub(crate) trait Block {
     const N: usize;
+    type Buf;
 }
 pub(crate) struct Blk<const N: usize>;
 impl<const N: usize> Block for Blk<N> {
     const N: usize = N;
+    type Buf = Aligned<N>;
 }
-const BLOCK_MOST: usize = 1024;
 
 // Digit J over a block, coefficient t's digit i at `digit[i B::N + t]`.
 #[inline(always)]
@@ -336,10 +341,13 @@ unsafe fn crt_on<V: Lanes, B: Block, G: Flag, S: Sink, const K: usize>(
     sink: &mut S,
 ) {
     let out = [lo.as_mut_ptr(), mid.as_mut_ptr(), hi.as_mut_ptr()];
-    // Every entry read is written in the same block.
-    debug_assert!(B::N <= BLOCK_MOST);
-    let mut digit = core::mem::MaybeUninit::<[[u32; BLOCK_MOST]; K]>::uninit();
-    let block = digit.as_mut_ptr() as *mut u32;
+    // Every entry read is written in the same block; stack space is sized to `B::N` (`K * B::N * 4` bytes).
+    const {
+        assert!(core::mem::size_of::<B::Buf>() == B::N * core::mem::size_of::<u32>());
+        assert!(core::mem::align_of::<B::Buf>() >= core::mem::align_of::<u32>());
+    }
+    let mut digit = core::mem::MaybeUninit::<[B::Buf; K]>::uninit();
+    let block = digit.as_mut_ptr().cast::<u32>();
     let mut at = 0;
     while at < len {
         let cnt = (len - at).min(B::N);
@@ -383,7 +391,7 @@ unsafe fn crt_any_on<V: Lanes, B: Block, G: Flag, S: Sink>(
     }
 }
 
-by_arch!(fn crt_any<B: Block, G: Flag, S: Sink>(crt: &ScaledCrt32, res: &[&[u32]], len: usize, lo: &mut [u64], mid: &mut [u64], hi: &mut [u64], sink: &mut S) => crt_any_on);
+by_arch!(#[inline(never)] fn crt_any<B: Block, G: Flag, S: Sink>(crt: &ScaledCrt32, res: &[&[u32]], len: usize, lo: &mut [u64], mid: &mut [u64], hi: &mut [u64], sink: &mut S) => crt_any_on);
 
 impl ScaledCrt32 {
     // Coefficients under 2^bits either side of zero, left as 192-bit two's complement: 2^bits is added

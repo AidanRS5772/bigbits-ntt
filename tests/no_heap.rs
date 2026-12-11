@@ -118,14 +118,17 @@ fn products_on_lent_tables_take_no_heap() {
             let (mut got, mut got_sq, mut got_top) = (vec![DIRTY; la + lb], vec![DIRTY; 2 * la - 1], DIRTY);
             let (mut got_short, mut got_short_sq, mut took) = (vec![DIRTY; sa + sb], vec![DIRTY; 2 * sa], false);
             let made = allocations(|| {
+                let (tbl, scr) = Product::lens(la, lb, &tuning).unwrap();
+                assert_eq!((tbl, scr), (Product::table_len(la, lb, &tuning).unwrap(), Product::scratch_len_for(la, lb, &tuning).unwrap()));
                 let product = Product::new_in(la, lb, &mut tables, &tuning).unwrap();
-                product.mul(&a, &b, &mut got, &mut scratch);
+                assert_eq!(product.scratch_len(), scr);
+                product.mul(&a, &b, &mut got, &mut scratch[..scr]);
                 // The same plan and tables on the shorter operands, and on the shorter one squared.
                 took = product.takes(sa, sb) && product.takes(sa, sa);
-                product.mul(&a[..sa], &b[..sb], &mut got_short, &mut scratch);
-                product.sqr(&a[..sa], &mut got_short_sq, &mut scratch);
+                product.mul(&a[..sa], &b[..sb], &mut got_short, &mut scratch[..scr]);
+                product.sqr(&a[..sa], &mut got_short_sq, &mut scratch[..product.sqr_scratch_len()]);
                 let square = Product::new_in(la, la, &mut tables, &tuning).unwrap();
-                got_top = square.sqr(&a, &mut got_sq, &mut scratch);
+                got_top = square.sqr(&a, &mut got_sq, &mut scratch[..square.sqr_scratch_len()]);
             });
             assert_eq!(made, 0, "a product of {la} by {lb} limbs on lent tables allocated, {tuning:?}");
             assert!(got == want && (got_sq, got_top) == (want_sq, want_top) && got.iter().any(|&limb| limb != DIRTY), "{la} by {lb} limbs, {tuning:?}");
@@ -138,8 +141,8 @@ fn products_on_lent_tables_take_no_heap() {
 fn convolve(conv: &Convolution, x: &[u64], y: &[u64], out: &mut [u64], scratch: &mut [u64]) {
     let mut runs = out.chunks_exact_mut(conv.len());
     let mut next = || runs.next().unwrap();
-    conv.mul(x, y, next(), next(), next(), scratch).unwrap();
-    conv.sqr(x, next(), next(), next(), scratch).unwrap();
+    conv.mul(x, y, next(), next(), next(), &mut scratch[..conv.scratch_len()]).unwrap();
+    conv.sqr(x, next(), next(), next(), &mut scratch[..conv.sqr_scratch_len()]).unwrap();
 }
 
 #[test]
@@ -187,7 +190,16 @@ fn spectra(plan: &SpectrumPlan, x: &[u64], y: &[u64], store: &mut [u64], out: &m
 
     let mut fused = plan.zeroed(&mut *third);
     fused.mul_add_terms(&[(&fx, &fy, 0, Sign::Plus), (&fx, &fy, 64 * 3 + 5, Sign::Minus)]);
+    assert!(fused.error().is_none());
     plan.invert(fused, next(), next(), next()).unwrap();
+
+    // Unshifted `mul_add_terms` fast path (`on_plain`) and `scope` with outer/inner interop.
+    plan.scope(3, |scoped| {
+        let mut plain = scoped.zeroed(&mut *third);
+        plain.mul_add_terms(&[(&fx, &fy, 0, Sign::Plus), (&fx, &fy, 5, Sign::Minus)]);
+        assert!(plain.error().is_none());
+        scoped.invert(plain, next(), next(), next()).unwrap();
+    });
 
     let mut both = plan.forward(x, &mut *third);
     both.mul_assign(&fy);
@@ -209,13 +221,22 @@ fn spectra_on_lent_tables_take_no_heap() {
         for pool in [true, false] {
             let cached = if pool { SpectrumPlan::cpu32(len, bound, &tuning) } else { SpectrumPlan::cpu64(len, bound, &tuning) }.unwrap();
             let mut store = vec![DIRTY; 3 * cached.spectrum_len()];
-            let (mut want, mut got) = (vec![DIRTY; 12 * len], vec![DIRTY; 12 * len]);
+            let (mut want, mut got) = (vec![DIRTY; 15 * len], vec![DIRTY; 15 * len]);
             spectra(&cached, &x, &y, &mut store, &mut want);
 
             let mut tables = vec![DIRTY; if pool { SpectrumPlan::table_len32(len, bound) } else { SpectrumPlan::table_len64(len, bound) }.unwrap()];
             store.fill(DIRTY);
             let made = allocations(|| {
+                let (tbl, sp) = if pool { SpectrumPlan::lens32(len, bound) } else { SpectrumPlan::lens64(len, bound) }.unwrap();
+                let sp2 = if pool { SpectrumPlan::spectrum_len32(len, bound) } else { SpectrumPlan::spectrum_len64(len, bound) }.unwrap();
+                assert_eq!(sp, sp2);
+                if pool {
+                    assert!(tbl <= SpectrumPlan::max_table_len32(len) && sp <= SpectrumPlan::max_spectrum_len32(len));
+                } else {
+                    assert!(tbl <= SpectrumPlan::max_table_len64(len) && sp <= SpectrumPlan::max_spectrum_len64(len));
+                }
                 let lent = if pool { SpectrumPlan::cpu32_in(len, bound, &mut tables, &tuning) } else { SpectrumPlan::cpu64_in(len, bound, &mut tables, &tuning) }.unwrap();
+                assert_eq!(lent.spectrum_len(), sp);
                 spectra(&lent, &x, &y, &mut store, &mut got);
             });
             assert_eq!(made, 0, "spectra of {len} coefficients on lent tables allocated, on the {} primes", if pool { "pool's" } else { "60-bit" });

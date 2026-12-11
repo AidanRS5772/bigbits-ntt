@@ -7,14 +7,18 @@ runs on a GPU (`wgpu` feature) and from files past memory (`files` feature). The
 every buffer. Without the default `std` feature the crate is `no_std`, with no dependency: plans
 on lent tables, every call where it is made.
 
-**The API and feature set are final for now** (the user's word, 2026-11-30): nothing a caller sees
-changes, but what the user changes (2026-12-01: `Tuning`'s public fields narrowed to the 15 that
-differ by machine; 2026-12-02: lent tables on every level and tier, every buffer's linear bound
-as constants, `Option` thresholds; 2026-12-03: the public slopes doubled, a limb of each of two
-operands, a `Product`'s limbs at least a + b - 1 with its top limb returned, a plan taking
-every length its transforms hold, and the `std` feature, without which the crate is `no_std`).
-Internals still
-change: kernels, backends, structure, the GPU's move to CubeCL.
+**The 12-type public API and feature set are settled** (the user's word, 2026-11-30; strictly
+additive ergonomic methods/constants approved in Phase 2 of the 2026-12-11 audit): nothing breaks a
+caller (2026-12-01: `Tuning`'s public fields narrowed to the 15 that differ by machine; 2026-12-02:
+lent tables on every level and tier, every buffer's linear bound as constants, `Option` thresholds;
+2026-12-03: the public slopes doubled, a limb of each of two operands, a `Product`'s limbs at least
+a + b - 1 with its top limb returned, a plan taking every length its transforms hold, and the `std`
+feature, without which the crate is `no_std`; 2026-12-11: additive sizing queries
+`Product::{scratch_len_for, lens, sqr_scratch_len}`, `Convolution::sqr_scratch_len`,
+`SpectrumPlan::{cpu, scope, spectrum_len32/64, lens32/64, max_table_len32/64, max_spectrum_len32/64,
+MAX_LEN*, MAX_SIGNED_BITS*}`, `Spectrum::error`, `Tuning::{preset_for_pool, min_preset_pool_from*,
+TRIP_MIN, CUT_MIN, LOAD_TOP_FROM_MIN, LINE_RANGE, DEVICE_GROUP_RANGE}`). Internals still change:
+kernels, backends, structure, the GPU's move to CubeCL.
 
 ## Where the detail is
 
@@ -167,9 +171,10 @@ both carries none (`Product`); a name one tier alone has keeps its own (`NttSize
   build with `std`'s (`cargo test --no-default-features` fails in them: run `--test no_std`).
 - `Twidles` in table names is the name, not a typo.
 
-**BigBits** (`../BigBits`) is the one user and does not build against this crate yet: it is pinned
-to `fe508c3`. Moving it, and building it against this checkout, is `docs/plans/bigbits.md`. Keep
-`rayon` at BigBits' version so both share one global pool.
+**BigBits** (`../BigBits`) is the one user and already builds against this crate (including
+`no_std`), pinned to `ce3e1e2`. Follow-up adoption of Phase 1–2 improvements and local path-patch
+testing are in `docs/plans/bigbits.md`. Keep `rayon` at BigBits' version so both share one global
+pool.
 
 ## Rules
 

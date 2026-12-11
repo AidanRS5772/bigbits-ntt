@@ -441,6 +441,15 @@ impl Plan {
         }
     }
 
+    // The `u64` words one spectrum takes: two 32-bit points per word on the pool, three words a
+    // point on the 60-bit tier.
+    pub(crate) fn spectrum_len(&self) -> usize {
+        match self {
+            Plan::Pool(sizes) => sizes.points().div_ceil(2),
+            Plan::Wide(n) => 3 * n,
+        }
+    }
+
     // Its tables, built in `tables`: placed as a call is, by what the build counts for against its
     // tier's floor.
     pub(crate) fn lend<'t>(&self, tables: &'t mut [u64], tuning: &Tuning) -> Lent<'t> {
@@ -583,7 +592,20 @@ impl Product<'static> {
     /// `tuning` (whose [`wide`](Tuning::wide) picks the tier): a word a point of each prime's
     /// transform on the 30-bit tier, two on the 60-bit tier.
     pub fn table_len(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<usize, NttError> {
-        Ok(Product::made(len_a, len_b, tuning)?.plan.map_or(0, |plan| plan.table_len()))
+        Ok(Self::lens(len_a, len_b, tuning)?.0)
+    }
+
+    /// The `u64` limbs of scratch [`mul`](Self::mul) takes for these lengths under `tuning`: the
+    /// same as [`scratch_len`](Self::scratch_len) of a plan made for them.
+    pub fn scratch_len_for(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<usize, NttError> {
+        Ok(Self::lens(len_a, len_b, tuning)?.1)
+    }
+
+    /// Returns `(table_len, scratch_len)` for these lengths under `tuning` in a single planning
+    /// pass.
+    pub fn lens(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<(usize, usize), NttError> {
+        let product = Product::made(len_a, len_b, tuning)?;
+        Ok((product.plan.map_or(0, |plan| plan.table_len()), product.scratch_len()))
     }
 
     /// With [`TABLE_EXTRA`](Self::TABLE_EXTRA), the line every product's tables are under:
@@ -696,6 +718,11 @@ impl<'t> Product<'t> {
         self.plan.map_or(0, |plan| plan.scratch_len(&self.tuning))
     }
 
+    /// The limbs of scratch [`sqr`](Self::sqr) takes: at most [`scratch_len`](Self::scratch_len).
+    pub fn sqr_scratch_len(&self) -> usize {
+        self.scratch_len()
+    }
+
     /// `out` = a b. `a` and `b` are of any lengths the plan [`takes`](Self::takes) (others panic),
     /// `out` is at least `a.len() + b.len() - 1` long ([`out_len`](Self::out_len), for the lengths
     /// the plan was made for) and `scratch` at least [`scratch_len`](Self::scratch_len); neither
@@ -718,7 +745,8 @@ impl<'t> Product<'t> {
     }
 
     /// `out` = a², on a plan that [`takes`](Self::takes) `a.len()` twice: `out` and what is
-    /// returned as [`mul`](Self::mul)'s.
+    /// returned as [`mul`](Self::mul)'s, with `scratch` at least
+    /// [`sqr_scratch_len`](Self::sqr_scratch_len).
     pub fn sqr(&self, a: &[u64], out: &mut [u64], scratch: &mut [u64]) -> u64 {
         assert!(self.takes(a.len(), a.len()), "a product made for {} and {} limbs does not take a square of {}", self.lens.0, self.lens.1, a.len());
         self.run(a, None, out, scratch)
@@ -731,7 +759,8 @@ impl<'t> Product<'t> {
             (len_a, len_b) => len_a + len_b - 1,
         };
         assert!(out.len() >= least, "a product of at least {least} limbs was given {} to write", out.len());
-        assert!(scratch.len() >= self.scratch_len(), "a product takes {} limbs of scratch and was given {}", self.scratch_len(), scratch.len());
+        let need = if b.is_none() { self.sqr_scratch_len() } else { self.scratch_len() };
+        assert!(scratch.len() >= need, "a product takes {need} limbs of scratch and was given {}", scratch.len());
         let (limbs, past) = out.split_at_mut(least);
         let mut top = 0;
         if let (Some(plan), true) = (&self.plan, least > 0) {
@@ -955,6 +984,12 @@ impl<'t> Convolution<'t> {
         self.plan.map_or(0, |plan| plan.scratch_len(&self.tuning))
     }
 
+    /// The `u64` words of scratch [`sqr`](Self::sqr) takes: at most
+    /// [`scratch_len`](Self::scratch_len).
+    pub fn sqr_scratch_len(&self) -> usize {
+        self.scratch_len()
+    }
+
     /// Whether the plan convolves sequences of `x` and `y` points. A cyclic shape takes at most n
     /// of each. A linear one takes its own lengths and every pair no longer than them, and any
     /// other whose `x + y - 1` coefficients are within its [`len`](Self::len) with the shorter
@@ -982,7 +1017,8 @@ impl<'t> Convolution<'t> {
     }
 
     /// The convolution of `x` with itself, on one forward transform a prime: on a plan that
-    /// [`takes`](Self::takes) `x.len()` twice.
+    /// [`takes`](Self::takes) `x.len()` twice, with `scratch` at least
+    /// [`sqr_scratch_len`](Self::sqr_scratch_len).
     pub fn sqr(&self, x: &[u64], lo: &mut [u64], mid: &mut [u64], hi: &mut [u64], scratch: &mut [u64]) -> Result<(), NttError> {
         assert!(self.takes(x.len(), x.len()), "a convolution of {:?} does not take a square of {}", self.shape, x.len());
         self.run(x, None, [lo, mid, hi], scratch)
@@ -990,7 +1026,8 @@ impl<'t> Convolution<'t> {
 
     fn run(&self, x: &[u64], y: Option<&[u64]>, out: [&mut [u64]; 3], scratch: &mut [u64]) -> Result<(), NttError> {
         assert!(out.iter().all(|limbs| limbs.len() == self.len), "a convolution of {} coefficients was given limbs of {} to write", self.len, out[0].len());
-        assert!(scratch.len() >= self.scratch_len(), "a convolution takes {} words of scratch and was given {}", self.scratch_len(), scratch.len());
+        let need = if y.is_none() { self.sqr_scratch_len() } else { self.scratch_len() };
+        assert!(scratch.len() >= need, "a convolution takes {need} words of scratch and was given {}", scratch.len());
         let Some(plan) = &self.plan else {
             return Ok(());
         };

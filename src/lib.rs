@@ -23,6 +23,18 @@
 //! `no_std` and has no dependency: there is no process to keep tables for and no pool, so every plan
 //! is made on tables the caller lends and every call runs where it is made. A plan takes every
 //! length its tables hold ([`Product::takes`]), so it is made once and kept.
+//!
+//! ## Internal stack footprint
+//!
+//! Even when all caller buffers live off the stack, the kernels use fixed stack scratch:
+//! - 30-bit CRT: 5–6 KiB digit buffer (~8 KiB total frame on AArch64) at the presets' default
+//!   block size (`256` coefficients; up to 24 KiB buffer / ~26.5 KiB frame at `1024`). 60-bit CRT
+//!   uses < 1 KiB.
+//! - Shifted spectrum terms: ~9.2 KiB frame (~10.1 KiB peak with `Twist32::init`) for single-term
+//!   30-bit `mul_add_shifted`, and ~18.2 KiB (~19.9 KiB peak with `Twist64::init`) for 60-bit.
+//!   Plain (`shift == 0`) `mul_add` and unshifted `mul_add_terms` batches allocate no twist tables
+//!   on the stack (< 1 KiB). Shifted `mul_add_terms` batches cap concurrent twists to 4 on the
+//!   30-bit tier and 2 on the 60-bit tier (~37–39 KiB peak on either tier).
 
 // Without the `std` feature the crate is `no_std`, with no heap and no dependency: plans on tables
 // the caller lends, every call where it is made. (A test build links `std` for its harness whatever
@@ -121,7 +133,7 @@ const fn within(v: usize, least: usize, most: usize) -> usize {
 }
 
 const fn cut(c: Cut) -> Cut {
-    Cut { least: within(c.least, 1, usize::MAX), count: within(c.count, 1, usize::MAX) }
+    Cut { least: within(c.least, Tuning::CUT_MIN, usize::MAX), count: within(c.count, Tuning::CUT_MIN, usize::MAX) }
 }
 
 // Whether `n` is at or past a threshold; `None` is never.
@@ -425,28 +437,28 @@ tuning! {
         /// side (never a core under 256 points). `None`: no transform splits. Whole transforms
         /// always run side by side there.
         split_from, with_split_from: Option<usize> = |v| v;
-        /// Coefficients from which a [`Product`] takes the 60-bit tier where the 30-bit one also
-        /// reaches (a [`Convolution`] or a [`SpectrumPlan`] names its own). `None`: only past its
-        /// reach.
+        /// Coefficients from which a [`Product`] or [`SpectrumPlan::cpu`] takes the 60-bit tier
+        /// where the 30-bit one also reaches (a [`Convolution`] or explicit `cpu32`/`cpu64` names
+        /// its own). `None`: only past its reach.
         wide, with_wide: Option<usize> = |v| v;
         /// The least block of the 60-bit core whose two-layer pass and its quarters' passes share one
-        /// trip where the core splits. `None`: never. At least 16.
-        trip, with_trip: Option<usize> = |v| at_least(v, 16);
+        /// trip where the core splits. `None`: never. At least [`Tuning::TRIP_MIN`] (16).
+        trip, with_trip: Option<usize> = |v| at_least(v, Tuning::TRIP_MIN);
         /// Points a prime from which a 60-bit product's three primes run in turn on the pool, each
         /// convolution splitting on its own, sharing one buffer for the second operand's points: there
         /// [`Product::scratch_len`] and [`Convolution::scratch_len`] ask 4 words a point, not 6. Off
         /// the pool they always run in turn. `None`: side by side on the pool at every size.
         turn64, with_turn64: Option<usize> = |v| v;
         /// How a load or a pointwise product is cut for the pool, and a 60-bit plan's tables as they
-        /// are built in lent memory there.
+        /// are built in lent memory there. Each field is at least [`Tuning::CUT_MIN`] (1).
         cut_light, with_cut_light: Cut = |v| cut(v);
         /// Points from which a 30-bit convolution loads an operand and runs its widest layer in one
-        /// pass. `None`: never. At least 2.
-        load_top_from, with_load_top_from: Option<usize> = |v| at_least(v, 2);
+        /// pass. `None`: never. At least [`Tuning::LOAD_TOP_FROM_MIN`] (2).
+        load_top_from, with_load_top_from: Option<usize> = |v| at_least(v, Tuning::LOAD_TOP_FROM_MIN);
         /// The bytes of a cache line, how far apart a spectrum's reordering into frequency order asks
-        /// for its runs ahead: 8 to 4,096. Only the crate's own tools reorder a spectrum; no plan reads
-        /// this.
-        line, with_line: usize = |v| within(v, 8, 1 << 12);
+        /// for its runs ahead: [`Tuning::LINE_RANGE`] (8 to 4,096). Only the crate's own tools reorder
+        /// a spectrum; no plan reads this.
+        line, with_line: usize = |v| within(v, Tuning::LINE_RANGE.0, Tuning::LINE_RANGE.1);
         /// Points of a 60-bit product's core from which its leaves make their own roots, of a leaf's
         /// table and a root a layer, and its tables hold only what the passes above them read (a 64th of
         /// a leaf from the top): of the tables' 16 bytes a point a prime, and their reads, nearly
@@ -460,10 +472,11 @@ tuning! {
         /// device declines a product (its limits, its memory, an error), the product runs on the CPU.
         /// A [`Convolution`] made by `gpu32` or `gpu64` runs there at every size.
         device_from, with_device_from: Option<usize> = |v| v;
-        /// The threads a workgroup on the GPU in the 30-bit tier: a power of two from 1 to 256. A
-        /// workgroup's tile in workgroup memory is the points its threads hold, and the core's passes
-        /// take a tile at a time where a block holds one (and the device's workgroup memory does).
-        device_group, with_device_group: u32 = |v| 1 << (usize::BITS - 1 - within(v as usize, 1, 256).leading_zeros());
+        /// The threads a workgroup on the GPU in the 30-bit tier: a power of two in
+        /// [`Tuning::DEVICE_GROUP_RANGE`] (1 to 256). A workgroup's tile in workgroup memory is the
+        /// points its threads hold, and the core's passes take a tile at a time where a block holds one
+        /// (and the device's workgroup memory does).
+        device_group, with_device_group: u32 = |v| 1 << (usize::BITS - 1 - within(v as usize, Tuning::DEVICE_GROUP_RANGE.0 as usize, Tuning::DEVICE_GROUP_RANGE.1 as usize).leading_zeros());
         /// Coefficients from which a product on a GPU runs on the 60-bit tier where the 30-bit tier also
         /// has sizes for it. `None`: only past the 30-bit tier's reach, where the device always
         /// runs the 60-bit tier.
@@ -562,19 +575,42 @@ impl Default for Tuning {
 }
 
 impl Tuning {
+    /// Minimum value [`with_trip`](Self::with_trip) keeps (`Some(v)` clamps up to this).
+    pub const TRIP_MIN: usize = 16;
+    /// Minimum [`Cut::least`] and [`Cut::count`] [`with_cut_light`](Self::with_cut_light) keeps.
+    pub const CUT_MIN: usize = 1;
+    /// Minimum value [`with_load_top_from`](Self::with_load_top_from) keeps.
+    pub const LOAD_TOP_FROM_MIN: usize = 2;
+    /// Inclusive `(min, max)` range [`with_line`](Self::with_line) keeps.
+    pub const LINE_RANGE: (usize, usize) = (8, 4096);
+    /// Inclusive `(min, max)` power-of-two range [`with_device_group`](Self::with_device_group) keeps.
+    pub const DEVICE_GROUP_RANGE: (u32, u32) = (1, 256);
+
     /// This target's measured values for a pool of `threads` threads: the row of the greatest
     /// thread count at or under it (an Apple M1's on AArch64, an Intel Core i7-8750H's on x86-64;
     /// other targets take the M1's).
     ///
-    /// `preset(1)` never touches the pool: pass it where the caller's own threads are at work. A
-    /// wider preset uses the pool from [`pool_from`](Self::pool_from) of work. A build without the
-    /// `std` feature has no pool: every preset's calls run where they are made, on one thread, and
-    /// give the same words.
+    /// `threads <= 1` (including `0`) selects the one-thread serial preset, which never touches the
+    /// pool: pass it where the caller's own threads are at work. Use
+    /// [`Tuning::preset_for_pool`] to match the active rayon pool's thread count instead of passing
+    /// `0`. A wider preset uses the pool from [`pool_from`](Self::pool_from) of work. A build
+    /// without the `std` feature has no pool: every preset's calls run where they are made, on one
+    /// thread, and give the same words.
     ///
     /// Two things are the caller's and matter more than any field. The pool's width: with slow and
     /// fast cores, a pool of all of them is slower than one of the fast cores until calls are large
     /// (on an M1, under about half a million points). And whether the calling thread is one of the
     /// pool's: from outside, each call over its floor is handed over and waited for.
+    ///
+    /// ```
+    /// use bigbits_ntt::Tuning;
+    ///
+    /// // `preset(0)` is the one-thread serial preset, not "all CPUs".
+    /// assert_eq!(Tuning::preset(0), Tuning::preset(1));
+    /// assert_eq!(Tuning::preset(0).pool_from(), None);
+    /// // Match the active rayon pool instead:
+    /// assert_eq!(Tuning::preset_for_pool(), Tuning::preset(rayon::current_num_threads()));
+    /// ```
     pub const fn preset(threads: usize) -> Tuning {
         let rows = preset::PRESETS;
         let (mut best, mut at) = (rows[0].1, 1);
@@ -585,6 +621,47 @@ impl Tuning {
             at += 1;
         }
         best
+    }
+
+    /// This target's [`preset`](Self::preset) for the active rayon pool's thread count
+    /// (`Tuning::preset(rayon::current_num_threads())`).
+    #[cfg(feature = "std")]
+    pub fn preset_for_pool() -> Tuning {
+        Self::preset(rayon::current_num_threads())
+    }
+
+    /// Minimum [`pool_from`](Self::pool_from) across all multi-thread rows of [`Tuning::preset`] on
+    /// this target (`None` on targets whose presets never use the pool, such as WebAssembly).
+    pub const fn min_preset_pool_from() -> Option<usize> {
+        let rows = preset::PRESETS;
+        let (mut least, mut at) = (None, 1);
+        while at < rows.len() {
+            if let Some(v) = rows[at].1.pool_from {
+                least = match least {
+                    Some(cur) if cur <= v => Some(cur),
+                    _ => Some(v),
+                };
+            }
+            at += 1;
+        }
+        least
+    }
+
+    /// Minimum [`pool_from64`](Self::pool_from64) across all multi-thread rows of [`Tuning::preset`]
+    /// on this target (`None` on targets whose presets never use the pool, such as WebAssembly).
+    pub const fn min_preset_pool_from64() -> Option<usize> {
+        let rows = preset::PRESETS;
+        let (mut least, mut at) = (None, 1);
+        while at < rows.len() {
+            if let Some(v) = rows[at].1.pool_from64 {
+                least = match least {
+                    Some(cur) if cur <= v => Some(cur),
+                    _ => Some(v),
+                };
+            }
+            at += 1;
+        }
+        least
     }
 
     #[cfg(feature = "std")]
@@ -644,6 +721,20 @@ impl Tuning {
         on_pool: false,
     };
 }
+
+// Prove the exported public knob range constants match `tuning!`'s actual clamps.
+const _: () = {
+    let one = Tuning::preset(1);
+    assert!(matches!(one.with_trip(Some(0)).trip(), Some(v) if v == Tuning::TRIP_MIN));
+    assert!(matches!(one.with_trip(Some(Tuning::TRIP_MIN)).trip(), Some(v) if v == Tuning::TRIP_MIN));
+    let c = one.with_cut_light(Cut { least: 0, count: 0 }).cut_light();
+    assert!(c.least == Tuning::CUT_MIN && c.count == Tuning::CUT_MIN);
+    assert!(matches!(one.with_load_top_from(Some(0)).load_top_from(), Some(v) if v == Tuning::LOAD_TOP_FROM_MIN));
+    assert!(one.with_line(0).line() == Tuning::LINE_RANGE.0);
+    assert!(one.with_line(usize::MAX).line() == Tuning::LINE_RANGE.1);
+    assert!(one.with_device_group(0).device_group() == Tuning::DEVICE_GROUP_RANGE.0);
+    assert!(one.with_device_group(u32::MAX).device_group() == Tuning::DEVICE_GROUP_RANGE.1);
+};
 
 // Under `floor` the call runs where it is, unsplit; over it, split, on the pool (taken there once from
 // outside it).

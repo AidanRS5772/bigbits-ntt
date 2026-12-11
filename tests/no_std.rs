@@ -14,7 +14,7 @@ const DIRTY: u64 = 0x5ca7_c4ed_5ca7_c4ed;
 
 // The digest of every word the calls below write, the same in every build and on every target; and
 // of the products from 2^14 limbs, which a release build runs.
-const WORDS: u64 = 0x8dbf_d864_d402_7ebf;
+const WORDS: u64 = 0xca4b_c8d4_1f91_475b;
 const LARGE: u64 = 0x4b1a_eb71_8e28_03e2;
 
 // Dense limbs, every one its own.
@@ -92,9 +92,12 @@ fn products(shapes: &[(usize, usize)], words: &mut u64) {
     for &(la, lb) in shapes {
         let (a, b) = (limbs(la, 3), limbs(lb, 5));
         for tuning in tunings() {
-            let mut tables = vec![DIRTY; Product::table_len(la, lb, &tuning).unwrap()];
+            let (tbl, scr) = Product::lens(la, lb, &tuning).unwrap();
+            assert_eq!((tbl, scr), (Product::table_len(la, lb, &tuning).unwrap(), Product::scratch_len_for(la, lb, &tuning).unwrap()));
+            let mut tables = vec![DIRTY; tbl];
             let product = Product::new_in(la, lb, &mut tables, &tuning).unwrap();
-            let mut scratch = vec![DIRTY; product.scratch_len()];
+            assert_eq!(product.scratch_len(), scr);
+            let mut scratch = vec![DIRTY; scr];
             assert!(product.out_len() == la + lb - 1 && product.takes(la, lb));
 
             let (mut whole, mut least) = (vec![DIRTY; la + lb], vec![DIRTY; la + lb - 1]);
@@ -117,7 +120,7 @@ fn products(shapes: &[(usize, usize)], words: &mut u64) {
             assert!(product.takes(sa, sb) && product.takes(s, s) && !product.takes(3 * la, 3 * lb));
             let (mut short, mut square) = (vec![DIRTY; sa + sb], vec![DIRTY; 2 * s]);
             product.mul(&a[..sa], &b[..sb], &mut short, &mut scratch);
-            product.sqr(&a[..s], &mut square, &mut scratch);
+            product.sqr(&a[..s], &mut square, &mut scratch[..product.sqr_scratch_len()]);
             digest(words, &short);
             digest(words, &square);
             if la <= 5003 {
@@ -149,7 +152,7 @@ fn convolutions(words: &mut u64) {
                     // The shorter sequence squared, which either shape takes.
                     let s = &y[..lb.min(la)];
                     assert!(conv.takes(s.len(), s.len()));
-                    conv.sqr(s, &mut lo, &mut mid, &mut hi, &mut scratch).unwrap();
+                    conv.sqr(s, &mut lo, &mut mid, &mut hi, &mut scratch[..conv.sqr_scratch_len()]).unwrap();
                     let mut want = sums(s, s, cyclic);
                     want.resize(len, [0; 3]);
                     assert!(coefficients(&lo, &mid, &hi) == want, "{} points squared, {conv:?}", s.len());
@@ -173,12 +176,22 @@ fn spectra(words: &mut u64) {
         for tuning in tunings() {
             for pool in [true, false] {
                 for bound in [Bound::Terms(la as u64), Bound::Signed(170)] {
-                    let mut tables = vec![DIRTY; if pool { SpectrumPlan::table_len32(len, bound) } else { SpectrumPlan::table_len64(len, bound) }.unwrap()];
+                    let (tbl, sp) = if pool { SpectrumPlan::lens32(len, bound) } else { SpectrumPlan::lens64(len, bound) }.unwrap();
+                    let sp2 = if pool { SpectrumPlan::spectrum_len32(len, bound) } else { SpectrumPlan::spectrum_len64(len, bound) }.unwrap();
+                    assert_eq!((tbl, sp), (if pool { SpectrumPlan::table_len32(len, bound) } else { SpectrumPlan::table_len64(len, bound) }.unwrap(), sp2));
+                    if pool {
+                        assert!(tbl <= SpectrumPlan::max_table_len32(len) && sp <= SpectrumPlan::max_spectrum_len32(len));
+                    } else {
+                        assert!(tbl <= SpectrumPlan::max_table_len64(len) && sp <= SpectrumPlan::max_spectrum_len64(len));
+                    }
+                    let mut tables = vec![DIRTY; tbl];
                     let plan = if pool { SpectrumPlan::cpu32_in(len, bound, &mut tables, &tuning) } else { SpectrumPlan::cpu64_in(len, bound, &mut tables, &tuning) }.unwrap();
-                    let mut store = vec![DIRTY; 3 * plan.spectrum_len()];
-                    let (xs, rest) = store.split_at_mut(plan.spectrum_len());
-                    let (ys, acc) = rest.split_at_mut(plan.spectrum_len());
+                    assert_eq!(plan.spectrum_len(), sp);
+                    let mut store = vec![DIRTY; 3 * sp];
+                    let (xs, rest) = store.split_at_mut(sp);
+                    let (ys, acc) = rest.split_at_mut(sp);
                     let (sx, sy) = (plan.forward(&x, xs), plan.forward(&y, ys));
+                    assert!(sx.error().is_none() && sy.error().is_none());
                     let (mut lo, mut mid, mut hi) = (vec![DIRTY; len], vec![DIRTY; len], vec![DIRTY; len]);
 
                     let mut sum = plan.zeroed(&mut *acc);
@@ -207,15 +220,31 @@ fn spectra(words: &mut u64) {
                         let mut sum = plan.zeroed(&mut *acc);
                         sum.mul_add(&sx, &sy);
                         sum.mul_add_shifted(&sy, &sy, 64, Sign::Minus);
+                        assert!(sum.error().is_none());
                         plan.invert(sum, &mut lo, &mut mid, &mut hi).unwrap();
                         let (mut flo, mut fmid, mut fhi) = (vec![DIRTY; len], vec![DIRTY; len], vec![DIRTY; len]);
-                        let mut fused = plan.zeroed(&mut *acc);
-                        fused.mul_add_terms(&[(&sx, &sy, 0, Sign::Plus), (&sy, &sy, 64, Sign::Minus)]);
-                        plan.invert(fused, &mut flo, &mut fmid, &mut fhi).unwrap();
+                        // Outer (`sx`, `sy`) + scoped plan interop, and both shifted and unshifted `mul_add_terms`.
+                        plan.scope(3, |scoped| {
+                            let mut fused = scoped.zeroed(&mut *acc);
+                            fused.mul_add_terms(&[(&sx, &sy, 0, Sign::Plus), (&sy, &sy, 64, Sign::Minus)]);
+                            assert!(fused.error().is_none());
+                            scoped.invert(fused, &mut flo, &mut fmid, &mut fhi).unwrap();
+                        });
                         assert!((&flo, &fmid, &fhi) == (&lo, &mid, &hi), "{la} by {lb} limbs as fused spectra, {plan:?}");
                         for limbs in [&lo, &mid, &hi] {
                             digest(words, limbs);
                         }
+                        // Unshifted `mul_add_terms` fast path (`on_plain`) vs sequential `mul_add_shifted`.
+                        let mut seq = plan.zeroed(&mut *acc);
+                        seq.mul_add_shifted(&sx, &sy, 0, Sign::Plus);
+                        seq.mul_add_shifted(&sy, &sy, 3, Sign::Minus);
+                        seq.mul_add_shifted(&sx, &sy, 1, Sign::Plus);
+                        plan.invert(seq, &mut lo, &mut mid, &mut hi).unwrap();
+                        let mut plain = plan.zeroed(&mut *acc);
+                        plain.mul_add_terms(&[(&sx, &sy, 0, Sign::Plus), (&sy, &sy, 3, Sign::Minus), (&sx, &sy, 1, Sign::Plus)]);
+                        plan.invert(plain, &mut flo, &mut fmid, &mut fhi).unwrap();
+                        assert!((&flo, &fmid, &fhi) == (&lo, &mid, &hi), "{la} by {lb} limbs as unshifted fused spectra, {plan:?}");
+                        digest(words, &flo);
                     }
                 }
             }
@@ -249,7 +278,24 @@ fn errors_are_said_without_a_heap() {
     assert!(matches!(too_large, NttError::TooLarge { .. }) && !too_large.to_string().is_empty());
     let mut tables = [0u64; 64];
     assert!(matches!(Convolution::cpu32_in(Shape::Cyclic { n: 27 << 4 }, &mut tables, &t), Err(NttError::NotASize { .. })));
-    // A tuning prints as the code that makes it.
+    // A tuning prints as the code that makes it; preset(0), min_preset_pool_from, and clamp/tier constants work without `std`.
+    assert_eq!(Tuning::preset(0), Tuning::preset(1));
     assert_eq!(format!("{:?}", Tuning::preset(1)), "Tuning::preset(1)");
     assert_eq!(format!("{:?}", Tuning::preset(1).with_wide(Some(0))), "Tuning::preset(1).with_wide(Some(0))");
+    assert!(Tuning::min_preset_pool_from().is_none_or(|v| v > 0));
+    assert!(Tuning::min_preset_pool_from64().is_none_or(|v| v > 0));
+    assert_eq!(Tuning::preset(1).with_trip(Some(0)).trip(), Some(Tuning::TRIP_MIN));
+    assert_eq!(Tuning::preset(1).with_load_top_from(Some(0)).load_top_from(), Some(Tuning::LOAD_TOP_FROM_MIN));
+    assert_eq!(Tuning::preset(1).with_line(0).line(), Tuning::LINE_RANGE.0);
+    assert_eq!(Tuning::preset(1).with_line(usize::MAX).line(), Tuning::LINE_RANGE.1);
+    assert_eq!(Tuning::preset(1).with_device_group(0).device_group(), Tuning::DEVICE_GROUP_RANGE.0);
+    assert_eq!(Tuning::preset(1).with_device_group(u32::MAX).device_group(), Tuning::DEVICE_GROUP_RANGE.1);
+    const { assert!(SpectrumPlan::MAX_LEN32_SIX < SpectrumPlan::MAX_LEN32_FIVE && SpectrumPlan::MAX_LEN32_FIVE < SpectrumPlan::MAX_LEN64) };
+    assert_eq!((SpectrumPlan::MAX_SIGNED_BITS32, SpectrumPlan::MAX_SIGNED_BITS64), (177, 177));
+    assert!(SpectrumPlan::lens32(SpectrumPlan::MAX_LEN32_FIVE, Bound::Terms(1)).is_ok());
+    assert!(matches!(SpectrumPlan::lens32(SpectrumPlan::MAX_LEN32_FIVE + 1, Bound::Terms(1)), Err(NttError::TooLarge { .. })));
+    assert!(SpectrumPlan::lens32(SpectrumPlan::MAX_LEN32_SIX, Bound::Signed(SpectrumPlan::MAX_SIGNED_BITS32)).is_ok());
+    assert!(matches!(SpectrumPlan::lens32(SpectrumPlan::MAX_LEN32_SIX + 1, Bound::Signed(SpectrumPlan::MAX_SIGNED_BITS32)), Err(NttError::TooLarge { .. })));
+    assert!(SpectrumPlan::lens64(SpectrumPlan::MAX_LEN64, Bound::Signed(SpectrumPlan::MAX_SIGNED_BITS64)).is_ok());
+    assert!(matches!(SpectrumPlan::lens64(SpectrumPlan::MAX_LEN64 + 1, Bound::Signed(SpectrumPlan::MAX_SIGNED_BITS64)), Err(NttError::TooLarge { .. })));
 }
