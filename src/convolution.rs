@@ -9,8 +9,8 @@ use super::size::{
     cyclic32, cyclic64, least_cyclic32, least_cyclic64, ntt_size64, ntt_sizes32, size64_holding, sizes32_holding, Bound, NttError,
     NttSizes, NttTooLarge, MODULUS64, NTT_MAX_PRIMES, POINTS32, TABLE_POINTS64, TURN_POINTS64,
 };
-use super::transform::{core_halves, each_stretch, fills64, loaded_under, pool_grain, stretches, transform32, transform64, transform64_of, under, Shared};
-use super::twiddles::{lend32, lend64, with_tables32, with_tables64, Lent, LentTables32, LentTables64, NTTBackward, NTTForward, NTTTwidles32, NTTTwidles64};
+use super::transform::{core_halves, each_stretch, fills64, loaded_under, pool_grain, stretches, transform32_on, transform64, transform64_of, under, Shared};
+use super::twiddles::{lend32, lend64, validate_ntt32, validate_ntt64, with_tables32, with_tables64, Lent, LentTables32, LentTables64, NTTBackward, NTTForward, NTTTwidles32, NTTTwidles64};
 use super::{gpu_here, join, join_if, placed, reaches, Device, Tuning};
 
 // Residues of limbs [from, to), limb j at slot `last - j`.
@@ -168,7 +168,7 @@ pub(crate) fn forward32<P: NTTPrime32>(src: &[u64], dst: &mut [u32], tw: &impl N
     let grain = pool_grain(n, tuning);
     if !fused {
         load32::<P>(src, dst, grain);
-        return transform32::<P, NTTForward>(dst, tw, tuning);
+        return transform32_on::<P, NTTForward>(dst, tw, tuning);
     }
     let (w, wp) = tw.core();
     load_top::<P>(src, dst, w, wp, grain);
@@ -187,13 +187,26 @@ pub fn ntt_convolution32<P: NTTPrime32>(
     buf_scratch: &mut [u32],
     tuning: &Tuning,
 ) {
-    placed(tuning.pool_from, res.len().saturating_mul(3), tuning, |tuning| convolution32::<P>(a_buf, Some(b_buf), res, tw, buf_scratch, tuning))
+    let n = res.len();
+    assert!(a_buf.len() <= n && b_buf.len() <= n, "a convolution of {n} points was given {} and {} limbs", a_buf.len(), b_buf.len());
+    assert!(buf_scratch.len() >= n, "a convolution of {n} points takes {n} scratch words and was given {}", buf_scratch.len());
+    if n == 0 {
+        return;
+    }
+    validate_ntt32::<P>(n, tw);
+    placed(tuning.pool_from, n.saturating_mul(3), tuning, |tuning| convolution32::<P>(a_buf, Some(b_buf), res, tw, buf_scratch, tuning))
 }
 
 /// `ntt_convolution32` of `buf` with itself, on one forward transform (work: twice its points).
 #[inline]
 pub fn ntt_sqr_convolution32<P: NTTPrime32>(buf: &[u64], res: &mut [u32], tw: &impl NTTTwidles32<P>, tuning: &Tuning) {
-    placed(tuning.pool_from, res.len().saturating_mul(2), tuning, |tuning| convolution32::<P>(buf, None, res, tw, &mut [], tuning))
+    let n = res.len();
+    assert!(buf.len() <= n, "a square convolution of {n} points was given {} limbs", buf.len());
+    if n == 0 {
+        return;
+    }
+    validate_ntt32::<P>(n, tw);
+    placed(tuning.pool_from, n.saturating_mul(2), tuning, |tuning| convolution32::<P>(buf, None, res, tw, &mut [], tuning))
 }
 
 // a times b, or a squared.
@@ -210,7 +223,7 @@ fn convolution32<P: NTTPrime32>(a: &[u64], b: Option<&[u64]>, res: &mut [u32], t
         None
     };
     pointwise32::<P, Off>(res, second, pool_grain(n, tuning));
-    transform32::<P, NTTBackward>(res, tw, tuning);
+    transform32_on::<P, NTTBackward>(res, tw, tuning);
 }
 
 // Limbs under 4p for a power of two, 2p for a mixed size, so the first step brings nothing into range.
@@ -337,13 +350,25 @@ pub fn ntt_convolution64<Q: NTTPrime64>(
     buf_scratch: &mut [u64],
     tuning: &Tuning,
 ) {
-    debug_assert!(buf_scratch.len() >= res.len());
-    placed(tuning.pool_from64, res.len().saturating_mul(3), tuning, |tuning| convolution64::<Q>(a_buf, Some(b_buf), res, tw, buf_scratch, tuning))
+    let n = res.len();
+    assert!(a_buf.len() <= n && b_buf.len() <= n, "a 60-bit convolution of {n} points was given {} and {} limbs", a_buf.len(), b_buf.len());
+    assert!(buf_scratch.len() >= n, "a 60-bit convolution of {n} points takes {n} scratch words and was given {}", buf_scratch.len());
+    if n == 0 {
+        return;
+    }
+    validate_ntt64::<Q>(n, tw);
+    placed(tuning.pool_from64, n.saturating_mul(3), tuning, |tuning| convolution64::<Q>(a_buf, Some(b_buf), res, tw, buf_scratch, tuning))
 }
 
 /// `ntt_convolution64` of `buf` with itself, on one forward transform.
 pub fn ntt_sqr_convolution64<Q: NTTPrime64>(buf: &[u64], res: &mut [u64], tw: &impl NTTTwidles64<Q>, tuning: &Tuning) {
-    placed(tuning.pool_from64, res.len().saturating_mul(2), tuning, |tuning| convolution64::<Q>(buf, None, res, tw, &mut [], tuning))
+    let n = res.len();
+    assert!(buf.len() <= n, "a 60-bit square convolution of {n} points was given {} limbs", buf.len());
+    if n == 0 {
+        return;
+    }
+    validate_ntt64::<Q>(n, tw);
+    placed(tuning.pool_from64, n.saturating_mul(2), tuning, |tuning| convolution64::<Q>(buf, None, res, tw, &mut [], tuning))
 }
 
 fn convolution64<Q: NTTPrime64>(a: &[u64], b: Option<&[u64]>, res: &mut [u64], tw: &impl NTTTwidles64<Q>, scratch: &mut [u64], tuning: &Tuning) {
@@ -369,7 +394,10 @@ pub(crate) enum Plan {
 
 pub(crate) fn plan(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<Plan, NttTooLarge> {
     debug_assert!(len_a > 0 && len_b > 0);
-    let (len, terms) = (len_a + len_b - 1, len_a.min(len_b));
+    let terms = len_a.min(len_b);
+    let Some(len) = len_a.checked_add(len_b - 1) else {
+        return Err(NttTooLarge { coefficients: usize::MAX, terms });
+    };
     let pool = ntt_sizes32(len, terms);
     if pool.is_err() || reaches(tuning.wide, len) {
         if let Ok(n) = ntt_size64(len, terms) {
@@ -454,6 +482,9 @@ fn in_turn64(n: usize, on_pool: bool, tuning: &Tuning) -> bool {
 /// The limbs of scratch `ntt_product` needs for these operand lengths (twice one length for a
 /// square) under this tuning.
 pub fn ntt_product_scratch_len(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<usize, NttTooLarge> {
+    if len_a == 0 || len_b == 0 {
+        return Ok(0);
+    }
     Ok(plan(len_a, len_b, tuning)?.scratch_len(tuning))
 }
 
@@ -469,7 +500,12 @@ pub fn ntt_product(
     scratch: &mut [u64],
     tuning: &Tuning,
 ) -> Result<(), NttTooLarge> {
-    let plan = plan(a.len(), b.unwrap_or(a).len(), tuning)?;
+    let lb = b.unwrap_or(a).len();
+    if a.is_empty() || lb == 0 {
+        assert!(lo.is_empty() && mid.is_empty() && hi.is_empty(), "an empty product has no coefficients, got {}, {}, {}", lo.len(), mid.len(), hi.len());
+        return Ok(());
+    }
+    let plan = plan(a.len(), lb, tuning)?;
     product_any(&plan, None, a, b, Out::Split([lo, mid, hi]), scratch, tuning);
     Ok(())
 }
@@ -633,7 +669,13 @@ impl<'t> Product<'t> {
     /// # Ok::<(), bigbits_ntt::NttError>(())
     /// ```
     pub fn takes(&self, len_a: usize, len_b: usize) -> bool {
-        len_a == 0 || len_b == 0 || self.plan.is_some_and(|plan| plan.holds(len_a.saturating_add(len_b) - 1, len_a.min(len_b)))
+        if len_a == 0 || len_b == 0 {
+            return true;
+        }
+        let Some(len) = len_a.checked_add(len_b - 1) else {
+            return false;
+        };
+        self.plan.is_some_and(|plan| plan.holds(len, len_a.min(len_b)))
     }
 
     /// The least limbs `out` may be in a call on the lengths the plan was made for: `len_a +
@@ -920,7 +962,12 @@ impl<'t> Convolution<'t> {
     /// at least). An empty sequence is always taken: every coefficient is zero.
     pub fn takes(&self, x: usize, y: usize) -> bool {
         match self.shape {
-            Shape::Linear { .. } => x == 0 || y == 0 || (x.saturating_add(y) - 1 <= self.len && self.plan.is_some_and(|plan| plan.holds(x + y - 1, x.min(y)))),
+            Shape::Linear { .. } => {
+                x == 0
+                    || y == 0
+                    || x.checked_add(y - 1)
+                        .is_some_and(|len| len <= self.len && self.plan.is_some_and(|plan| plan.holds(len, x.min(y))))
+            }
             Shape::Cyclic { n } => x <= n && y <= n,
         }
     }
@@ -947,6 +994,12 @@ impl<'t> Convolution<'t> {
         let Some(plan) = &self.plan else {
             return Ok(());
         };
+        if x.is_empty() || y.is_some_and(|y| y.is_empty()) {
+            for limbs in out {
+                limbs.fill(0);
+            }
+            return Ok(());
+        }
         match self.device {
             Device::Cpu => {
                 convolve_on(plan, self.len, self.lent.as_ref(), x, y, Out::Split(out), scratch, &self.tuning);
@@ -981,8 +1034,11 @@ fn plan_of(pool: bool, shape: Shape) -> Result<(Option<Plan>, usize), NttError> 
             if a == 0 || b == 0 {
                 return Ok((None, 0));
             }
-            let len = a.saturating_add(b) - 1;
-            Ok((Some(plan_holding(pool, len, Bound::Terms(a.min(b) as u64))?), len))
+            let bound = Bound::Terms(a.min(b) as u64);
+            let Some(len) = a.checked_add(b - 1) else {
+                return Err(NttError::TooLarge { coefficients: usize::MAX, bound });
+            };
+            Ok((Some(plan_holding(pool, len, bound)?), len))
         }
         Shape::Cyclic { n } => {
             let bound = Bound::Terms(n as u64);

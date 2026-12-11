@@ -5,11 +5,11 @@ use super::convolution::{crt32_stretches, crt64_stretches, forward32, forward64,
 use super::crt::{pow2_mod32, pow2_mod64, ScaledCrt32, ScaledCrt64, CRT32, CRT64};
 use super::field::{
     as_points, as_points_of, by_arch, typed, Flag, mod_mul32, mod_pow32, mod_pow64, mul_shoup64, on_lanes64, shoup_of64, shoup_on, shoup_pre,
-    shoup_under, size_parts64, splat2, with_ntt_prime, Kernel64, Lanes, Lanes64, Modulus, NTTPrime32, NTTPrime64, NTTPrimeFn, On, Red,
+    shoup_under, size_parts64, splat2, with_ntt_prime, Kernel64, Lanes, Lanes64, Modulus, NTTPrime32, NTTPrime64, NTTPrimeFn, Off, On, Red,
     Reduce, Shoup, NTT_ODD_PARTS64, Q1, Q2, Q3,
 };
 use super::size::{Bound, NttError, NttSizes, NTT_MAX_PRIMES, POINTS32, SPECTRUM_POINTS64, TABLE_POINTS64};
-use super::transform::{each_stretch, pass64, pool_grain, stretches, transform32, transform64, under, Reduced, Shared, BLOCK_RESIDUES, ODD_MAX};
+use super::transform::{each_stretch, pass64, pool_grain, stretches, transform32_on, transform64, under, Reduced, Shared, BLOCK_RESIDUES, ODD_MAX};
 use super::twiddles::{
     factor_of, factors, ntt_root32, ntt_root64, scale, times_steps64, with_tables32, with_tables64, Lent, LentTables32, LentTables64,
     NTTBackward,
@@ -212,7 +212,7 @@ impl<'t> SpectrumPlan<'t> {
     /// plan [`spectrum_len`](Self::spectrum_len) host words, which need not be zeroed, and on a GPU
     /// plan a [`DeviceStorage`] of its own.
     pub fn forward<'a>(&'a self, x: &[u64], storage: impl SpectrumStorage<'a>) -> Spectrum<'a> {
-        assert!(x.len() <= self.min_len.max(1), "a spectrum plan of {} coefficients was given {} limbs", self.min_len, x.len());
+        assert!(x.len() <= self.min_len, "a spectrum plan of {} coefficients was given {} limbs", self.min_len, x.len());
         let mut words = self.storage(storage.words());
         let t = &self.tuning;
         let fault = match &mut words {
@@ -230,7 +230,7 @@ impl<'t> SpectrumPlan<'t> {
             }
             Words::Device(store) => device::forward(self, x, store).err(),
         };
-        Spectrum { plan: self, words, deg: 0, wide: true, reach: x.len(), fresh: x.is_empty(), fault }
+        Spectrum { plan: self, words, deg: 0, wide: !x.is_empty(), reach: x.len(), fresh: x.is_empty(), fault }
     }
 
     /// A spectrum of nothing in `storage` (as [`forward`](Self::forward)'s), to sum terms into: it
@@ -254,12 +254,17 @@ impl<'t> SpectrumPlan<'t> {
     pub fn invert_band(&self, s: Spectrum<'_>, from: usize, lo: &mut [u64], mid: &mut [u64], hi: &mut [u64]) -> Result<(), NttError> {
         let len = lo.len();
         assert!(mid.len() == len && hi.len() == len, "a band's limbs differ in length: {}, {}, {}", len, mid.len(), hi.len());
-        assert!((s.plan.plan, s.plan.device) == (self.plan, self.device), "a spectrum inverted by another plan than its own");
-        assert!(from + len <= self.min_len, "coefficients {from} to {} are past the plan's {}", from + len, self.min_len);
+        assert!(s.plan.key() == self.key(), "a spectrum inverted by another plan than its own");
         assert!(
-            s.fresh || from + self.min_len >= s.reach,
+            from.checked_add(len).is_some_and(|end| end <= self.min_len),
+            "coefficients {from} to {} are past the plan's {}",
+            from.saturating_add(len),
+            self.min_len
+        );
+        assert!(
+            s.fresh || from.saturating_add(self.min_len) >= s.reach,
             "coefficients from {from} take what wraps from {} on, and a term reaches {}",
-            from + self.min_len,
+            from.saturating_add(self.min_len),
             s.reach
         );
         if let Some(fault) = s.fault {
@@ -337,6 +342,10 @@ impl<'t> SpectrumPlan<'t> {
     #[cfg(all(test, feature = "wgpu"))]
     pub(crate) fn on_gpu(&self) -> bool {
         self.device == Device::Gpu
+    }
+
+    fn key(&self) -> (Plan, Device, usize, Bound) {
+        (self.plan, self.device, self.min_len, self.bound)
     }
 
     fn lent_at(&self, at: usize) -> Option<LentTables32<'t>> {
@@ -510,20 +519,21 @@ impl Spectrum<'_> {
     pub fn mul_add_shifted(&mut self, x: &Spectrum<'_>, y: &Spectrum<'_>, shift: u64, sign: Sign) {
         self.same(x);
         self.same(y);
+        if self.fault.is_none() {
+            self.fault = x.fault.clone().or_else(|| y.fault.clone());
+        }
         if x.fresh || y.fresh {
             return;
         }
-        let limbs = usize::try_from(shift / 64).unwrap_or(usize::MAX);
+        let limbs = shift / 64;
         let deg = x.deg + y.deg + 1;
-        let term = Term {
-            deg,
-            limbs,
-            bits: (shift % 64) as u32,
-            sign,
-            reach: (x.reach + y.reach - 1).saturating_add(limbs),
-            into: if self.fresh { deg } else { self.deg },
-            fresh: self.fresh,
+        let into = if self.fresh {
+            if deg > DEG_CAP { 0 } else { deg }
+        } else {
+            self.deg
         };
+        let term = Term::new(x, y, shift, sign, into, self.fresh);
+        let wide = self.wide && !self.fresh;
         let plan = self.plan;
         let t = &plan.tuning;
         match (&mut self.words, &x.words, &y.words) {
@@ -536,14 +546,14 @@ impl Spectrum<'_> {
                     placed(t.pool_from, work, t, |t| primes32(plan, &sizes, points, &op, t));
                 }
                 Plan::Wide(n) => {
-                    let op = AddTerm64 { x: xw, y: yw, term };
-                    let work = 3 * n / if limbs == 0 { PLAIN64 } else { SHIFTED64 };
+                    let op = AddTerm64 { x: xw, y: yw, term, wide };
+                    let work = n.saturating_mul(3) / if limbs == 0 { PLAIN64 } else { SHIFTED64 };
                     placed(t.pool_from64, work, t, |t| primes64(plan, n, acc, &op, t));
                 }
             },
             (Words::Device(acc), Words::Device(xs), Words::Device(ys)) => {
-                let before = self.fault.take().or_else(|| x.fault.clone()).or_else(|| y.fault.clone());
-                self.fault = before.or_else(|| device::term(plan, acc, xs, ys, term).err());
+                let before = self.fault.take();
+                self.fault = before.or_else(|| device::term(plan, acc, xs, ys, term, wide).err());
             }
             _ => unreachable!("the spectra of one plan are all in its kind of storage"),
         }
@@ -582,6 +592,9 @@ impl Spectrum<'_> {
         for (i, &(x, y, _, _)) in terms.iter().enumerate() {
             self.same(x);
             self.same(y);
+            if self.fault.is_none() {
+                self.fault = x.fault.clone().or_else(|| y.fault.clone());
+            }
             if !x.fresh && !y.fresh {
                 if first_active.is_none() {
                     first_active = Some(i);
@@ -598,20 +611,19 @@ impl Spectrum<'_> {
         }
         let (first_x, first_y, _, _) = terms[first_active.unwrap()];
         let first_deg = first_x.deg + first_y.deg + 1;
-        let into = if self.fresh { first_deg } else { self.deg };
+        let into = if self.fresh {
+            if first_deg > DEG_CAP { 0 } else { first_deg }
+        } else {
+            self.deg
+        };
+        let wide = self.wide && !self.fresh;
         let plan = self.plan;
         let t = &plan.tuning;
         match &mut self.words {
             Words::Host(acc) => match plan.plan {
                 Plan::Pool(sizes) => {
                     let points = points32(acc, &sizes);
-                    let mut work = 0usize;
-                    for &(x, y, shift, _) in terms {
-                        if !x.fresh && !y.fresh {
-                            let limbs = usize::try_from(shift / 64).unwrap_or(usize::MAX);
-                            work += points.len() / if limbs == 0 { PLAIN32 } else { SHIFTED32 };
-                        }
-                    }
+                    let work = terms_work32(points.len(), terms);
                     placed(t.pool_from, work, t, |t| {
                         let mut batch = [(&[][..], &[][..], Term::EMPTY); TERMS_BATCH];
                         let mut count = 0;
@@ -637,17 +649,12 @@ impl Spectrum<'_> {
                     });
                 }
                 Plan::Wide(n) => {
-                    let mut work = 0usize;
-                    for &(x, y, shift, _) in terms {
-                        if !x.fresh && !y.fresh {
-                            let limbs = usize::try_from(shift / 64).unwrap_or(usize::MAX);
-                            work += 3 * n / if limbs == 0 { PLAIN64 } else { SHIFTED64 };
-                        }
-                    }
+                    let work = terms_work64(n, terms);
                     placed(t.pool_from64, work, t, |t| {
                         let mut batch = [(&[][..], &[][..], Term::EMPTY); TERMS_BATCH];
                         let mut count = 0;
                         let mut is_first = true;
+                        let mut first_batch = true;
                         for &(x, y, shift, sign) in terms {
                             if x.fresh || y.fresh {
                                 continue;
@@ -659,34 +666,27 @@ impl Spectrum<'_> {
                             is_first = false;
                             count += 1;
                             if count == TERMS_BATCH {
-                                primes64(plan, n, acc, &AddTerms64 { items: &batch[..count] }, t);
+                                primes64(plan, n, acc, &AddTerms64 { items: &batch[..count], wide: wide && first_batch }, t);
+                                first_batch = false;
                                 count = 0;
                             }
                         }
                         if count > 0 {
-                            primes64(plan, n, acc, &AddTerms64 { items: &batch[..count] }, t);
+                            primes64(plan, n, acc, &AddTerms64 { items: &batch[..count], wide: wide && first_batch }, t);
                         }
                     });
                 }
             },
             Words::Device(acc) => {
-                let before = self.fault.take().or_else(|| {
-                    terms.iter().find_map(|&(x, y, _, _)| {
-                        if x.fresh || y.fresh {
-                            None
-                        } else {
-                            x.fault.clone().or_else(|| y.fault.clone())
-                        }
-                    })
-                });
-                self.fault = before.or_else(|| device::terms(plan, acc, terms, into, self.fresh).err());
+                let before = self.fault.take();
+                self.fault = before.or_else(|| device::terms(plan, acc, terms, into, self.fresh, wide).err());
             }
         }
         let mut max_reach = 0usize;
         for &(x, y, shift, _) in terms {
             if !x.fresh && !y.fresh {
-                let limbs = usize::try_from(shift / 64).unwrap_or(usize::MAX);
-                max_reach = max_reach.max((x.reach + y.reach - 1).saturating_add(limbs));
+                let reach_limbs = usize::try_from(shift / 64).unwrap_or(usize::MAX);
+                max_reach = max_reach.max(x.reach.saturating_add(y.reach.saturating_sub(1)).saturating_add(reach_limbs));
             }
         }
         self.deg = into;
@@ -698,11 +698,16 @@ impl Spectrum<'_> {
     /// `self` = `self` y: a pointwise product, the coefficients' convolution.
     pub fn mul_assign(&mut self, y: &Spectrum<'_>) {
         self.same(y);
+        if self.fault.is_none() {
+            self.fault = y.fault.clone();
+        }
         if self.fresh {
             return;
         }
         if y.fresh {
+            self.deg = 0;
             self.fresh = true;
+            self.wide = false;
             self.reach = 0;
             return;
         }
@@ -718,6 +723,7 @@ impl Spectrum<'_> {
 
     fn pointwise(&mut self, y: Option<&Spectrum<'_>>) {
         let (deg, reach) = y.map_or((self.deg, self.reach), |y| (y.deg, y.reach));
+        let new_deg = self.deg + deg + 1;
         let plan = self.plan;
         let t = &plan.tuning;
         match &mut self.words {
@@ -732,7 +738,7 @@ impl Spectrum<'_> {
                         let points = points32(acc, &sizes);
                         placed(t.pool_from, points.len() / PLAIN32, t, |t| primes32(plan, &sizes, points, &Times32 { y: ys }, t));
                     }
-                    Plan::Wide(n) => placed(t.pool_from64, 3 * n / PLAIN64, t, |t| primes64(plan, n, acc, &Times64 { y }, t)),
+                    Plan::Wide(n) => placed(t.pool_from64, n.saturating_mul(3) / PLAIN64, t, |t| primes64(plan, n, acc, &Times64 { y }, t)),
                 }
             }
             Words::Device(acc) => {
@@ -744,9 +750,27 @@ impl Spectrum<'_> {
                 self.fault = before.or_else(|| device::times(plan, acc, ys).err());
             }
         }
-        self.deg += deg + 1;
+        if new_deg > DEG_CAP {
+            match &mut self.words {
+                Words::Host(acc) => match plan.plan {
+                    Plan::Pool(sizes) => {
+                        let points = points32(acc, &sizes);
+                        placed(t.pool_from, points.len() / PLAIN32, t, |t| primes32(plan, &sizes, points, &Scale32 { deg: new_deg }, t));
+                    }
+                    Plan::Wide(n) => placed(t.pool_from64, n.saturating_mul(3) / PLAIN64, t, |t| primes64(plan, n, acc, &Scale64 { deg: new_deg }, t)),
+                },
+                Words::Device(acc) => {
+                    if self.fault.is_none() {
+                        self.fault = device::scale(plan, acc, new_deg).err();
+                    }
+                }
+            }
+            self.deg = 0;
+        } else {
+            self.deg = new_deg;
+        }
         self.wide = false;
-        self.reach = self.reach + reach - 1;
+        self.reach = self.reach.saturating_add(reach.saturating_sub(1));
     }
 
     #[cfg(test)]
@@ -771,15 +795,22 @@ impl Spectrum<'_> {
 
     fn same(&self, other: &Spectrum<'_>) {
         assert!(
-            (self.plan.plan, self.plan.device) == (other.plan.plan, other.plan.device),
-            "spectra of different plans combined: {:?} on the {:?} and {:?} on the {:?}",
+            self.plan.key() == other.plan.key(),
+            "spectra of different plans combined: {:?} (len {}, {:?}) on the {:?} and {:?} (len {}, {:?}) on the {:?}",
             self.plan.plan,
+            self.plan.min_len,
+            self.plan.bound,
             self.plan.device,
             other.plan.plan,
+            other.plan.min_len,
+            other.plan.bound,
             other.plan.device
         );
     }
 }
+
+// Keep every live spectrum's degree <= DEG_CAP so `x.deg + y.deg + 1` never overflows `u32`.
+const DEG_CAP: u32 = 1 << 30;
 
 // A term counts for `placed` as its points over these: its time as a share of a forward transform (M1,
 // one thread).
@@ -788,12 +819,32 @@ const PLAIN32: usize = 5;
 const SHIFTED64: usize = 2;
 const PLAIN64: usize = 3;
 
+pub(crate) fn terms_work32(points: usize, terms: &[(&Spectrum<'_>, &Spectrum<'_>, u64, Sign)]) -> usize {
+    let mut work = 0usize;
+    for &(x, y, shift, _) in terms {
+        if !x.fresh && !y.fresh {
+            work = work.saturating_add(points / if shift / 64 == 0 { PLAIN32 } else { SHIFTED32 });
+        }
+    }
+    work
+}
+
+pub(crate) fn terms_work64(n: usize, terms: &[(&Spectrum<'_>, &Spectrum<'_>, u64, Sign)]) -> usize {
+    let mut work = 0usize;
+    for &(x, y, shift, _) in terms {
+        if !x.fresh && !y.fresh {
+            work = work.saturating_add(n.saturating_mul(3) / if shift / 64 == 0 { PLAIN64 } else { SHIFTED64 });
+        }
+    }
+    work
+}
+
 // x y 2^(64 limbs + bits), its factors, its reach, and the sum it goes into: its factors (`into`) and
 // whether it is the first (`fresh`).
 #[derive(Clone, Copy)]
 struct Term {
     deg: u32,
-    limbs: usize,
+    limbs: u64,
     bits: u32,
     sign: Sign,
     reach: usize,
@@ -805,13 +856,14 @@ impl Term {
     const EMPTY: Term = Term { deg: 0, limbs: 0, bits: 0, sign: Sign::Plus, reach: 0, into: 0, fresh: false };
 
     fn new(x: &Spectrum<'_>, y: &Spectrum<'_>, shift: u64, sign: Sign, into: u32, fresh: bool) -> Term {
-        let limbs = usize::try_from(shift / 64).unwrap_or(usize::MAX);
+        let limbs = shift / 64;
+        let reach_limbs = usize::try_from(limbs).unwrap_or(usize::MAX);
         Term {
             deg: x.deg + y.deg + 1,
             limbs,
             bits: (shift % 64) as u32,
             sign,
-            reach: (x.reach + y.reach - 1).saturating_add(limbs),
+            reach: x.reach.saturating_add(y.reach.saturating_sub(1)).saturating_add(reach_limbs),
             into,
             fresh,
         }
@@ -827,7 +879,7 @@ impl Term {
     }
 
     fn shift(&self, n: usize) -> usize {
-        self.limbs % n
+        (self.limbs % n as u64) as usize
     }
 
     fn minus(&self) -> bool {
@@ -921,7 +973,7 @@ struct Backward32;
 
 impl PrimeOp32 for Backward32 {
     fn on<P: NTTPrime32>(&self, _: usize, points: &mut [u32], lent: Option<LentTables32<'_>>, t: &Tuning) {
-        with_tables32!(P, lent, points.len(), |tw| transform32::<P, NTTBackward>(points, tw, t))
+        with_tables32!(P, lent, points.len(), |tw| transform32_on::<P, NTTBackward>(points, tw, t))
     }
 }
 
@@ -959,6 +1011,89 @@ impl PrimeOp64 for Times64<'_> {
         let n = points.len();
         pointwise64::<Q>(points, self.y.map(|y| &y[j * n..(j + 1) * n]), pool_grain(n, t));
     }
+}
+
+// Renormalize `deg` factors of 2^-32 (or 2^-64) in place so `deg` resets to 0.
+struct Scale32 {
+    deg: u32,
+}
+
+impl PrimeOp32 for Scale32 {
+    fn on<P: NTTPrime32>(&self, _: usize, points: &mut [u32], _: Option<LentTables32<'_>>, t: &Tuning) {
+        let k = pow2_mod32(32 * self.deg as i64, P::P);
+        if k == 1 {
+            return;
+        }
+        let n = points.len();
+        let k = Shoup::new(k, P::P);
+        let acc = Shared(points.as_mut_ptr());
+        stretches(n, pool_grain(n, t), &|from, to| scale_stretch::<P>(acc, k, from, to));
+    }
+}
+
+#[inline(always)]
+unsafe fn scale_range<V: Lanes, P: NTTPrime32>(acc: *mut u32, k: Shoup, (from, to): (usize, usize)) {
+    let m = Modulus::<V>::new::<P>();
+    let (kw, kf) = (V::splat(k.w), V::splat(k.wp));
+    let mut i = from;
+    while i < to {
+        Red::mul_wide(V::load(acc.add(i)), kw, kf, &m).store(acc.add(i));
+        i += V::N;
+    }
+}
+
+#[inline(always)]
+unsafe fn scale_stretch_on<V: Lanes, P: NTTPrime32>(acc: Shared, k: Shoup, from: usize, to: usize) {
+    let whole = to - (to - from) % V::N;
+    scale_range::<V, P>(acc.0, k, (from, whole));
+    scale_range::<u32, P>(acc.0, k, (whole, to));
+}
+
+by_arch!(#[inline(always)] fn scale_stretch<P: NTTPrime32>(acc: Shared, k: Shoup, from: usize, to: usize) => scale_stretch_on);
+
+struct Scale64 {
+    deg: u32,
+}
+
+impl PrimeOp64 for Scale64 {
+    fn on<Q: NTTPrime64>(&self, _: usize, points: &mut [u64], _: Option<LentTables64<'_>>, t: &Tuning) {
+        let k = pow2_mod64(64 * self.deg as i64, Q::P);
+        if k == 1 {
+            return;
+        }
+        let n = points.len();
+        let k = shoup_of64::<Q>(k);
+        each_stretch([points], pool_grain(n, t), 0, &|_, [acc]| on_lanes64::<Q, _>(ScaleKernel64 { acc, k }));
+    }
+}
+
+struct ScaleKernel64<'a> {
+    acc: &'a mut [u64],
+    k: [u64; 2],
+}
+
+impl<Q: NTTPrime64> Kernel64<Q> for ScaleKernel64<'_> {
+    #[inline(always)]
+    unsafe fn run<V: Lanes64>(self) {
+        let (len, acc) = (self.acc.len(), self.acc.as_mut_ptr());
+        let mut at = scale64_on::<V, Q>(acc, self.k, 0, len);
+        if <V::Narrow as Lanes64>::N < V::N {
+            at = scale64_on::<V::Narrow, Q>(acc, self.k, at, len);
+        }
+        if <V::Narrow as Lanes64>::N > 1 {
+            scale64_on::<u64, Q>(acc, self.k, at, len);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn scale64_on<V: Lanes64, Q: NTTPrime64>(acc: *mut u64, k: [u64; 2], mut at: usize, len: usize) -> usize {
+    let (kv, p) = (splat2::<V>(k), V::splat(Q::P));
+    while at + V::N <= len {
+        shoup_on(V::load(acc.add(at)), kv, p).store(acc.add(at));
+        at += V::N;
+    }
+    at
 }
 
 // acc ±= x y K: K = 2^bits with the factors brought to the sum's, times the twist where shifted.
@@ -1196,10 +1331,12 @@ unsafe fn twisted_stretch_on<V: Lanes, P: NTTPrime32, F: Flag, M: Flag>(acc: Sha
 by_arch!(#[inline(always)] fn twisted_stretch<P: NTTPrime32, F: Flag, M: Flag>(acc: Shared, x: &[u32], y: &[u32], twist: &Twist32, from: usize, to: usize) => twisted_stretch_on);
 
 // 60-bit: the sum is kept under 4p; a term under 3p is added, or taken from 3p more.
+// When `wide` is set, the incoming accumulator holds forward-transform residues in [0, 16p).
 struct AddTerm64<'s> {
     x: &'s [u64],
     y: &'s [u64],
     term: Term,
+    wide: bool,
 }
 
 impl PrimeOp64 for AddTerm64<'_> {
@@ -1212,17 +1349,26 @@ impl PrimeOp64 for AddTerm64<'_> {
         let plain = shift == 0 && k == 1;
         let k = shoup_of64::<Q>(k);
         let grain = pool_grain(n, t);
-        let (fresh, minus) = (term.fresh, term.minus());
-        typed!(F = fresh, M = minus, K = !plain => each_stretch([points], grain, 0, &|at, [acc]| {
-            let (x, y) = (&x[at..at + acc.len()], &y[at..at + acc.len()]);
-            let kernel = AddKernel64::<F, M, K> { acc, x, y, at, k, twist: twist.as_ref(), flags: PhantomData };
-            on_lanes64::<Q, _>(kernel)
-        }))
+        let (fresh, minus, wide) = (term.fresh, term.minus(), self.wide && !term.fresh);
+        if fresh {
+            typed!(M = minus, K = !plain => each_stretch([points], grain, 0, &|at, [acc]| {
+                let (x, y) = (&x[at..at + acc.len()], &y[at..at + acc.len()]);
+                let kernel = AddKernel64::<On, M, K, Off> { acc, x, y, at, k, twist: twist.as_ref(), flags: PhantomData };
+                on_lanes64::<Q, _>(kernel)
+            }))
+        } else {
+            typed!(M = minus, K = !plain, W = wide => each_stretch([points], grain, 0, &|at, [acc]| {
+                let (x, y) = (&x[at..at + acc.len()], &y[at..at + acc.len()]);
+                let kernel = AddKernel64::<Off, M, K, W> { acc, x, y, at, k, twist: twist.as_ref(), flags: PhantomData };
+                on_lanes64::<Q, _>(kernel)
+            }))
+        }
     }
 }
 
 struct AddTerms64<'s> {
     items: &'s [(&'s [u64], &'s [u64], Term)],
+    wide: bool,
 }
 
 struct Prepared64<'s> {
@@ -1233,6 +1379,7 @@ struct Prepared64<'s> {
     twist: Option<usize>,
     fresh: bool,
     minus: bool,
+    wide: bool,
 }
 
 impl PrimeOp64 for AddTerms64<'_> {
@@ -1254,7 +1401,8 @@ impl PrimeOp64 for AddTerms64<'_> {
                 None
             };
             let plain = shift == 0 && k == 1;
-            prepared[slot].write(Prepared64 { x, y, k: shoup_of64::<Q>(k), plain, twist, fresh: term.fresh, minus: term.minus() });
+            let wide = self.wide && slot == 0 && !term.fresh;
+            prepared[slot].write(Prepared64 { x, y, k: shoup_of64::<Q>(k), plain, twist, fresh: term.fresh, minus: term.minus(), wide });
         }
         // SAFETY: `self.items.len()` entries of `prepared` and `twists_len` entries of `twists` are initialized.
         let prepared = unsafe { core::slice::from_raw_parts(prepared.as_ptr().cast::<Prepared64<'_>>(), self.items.len()) };
@@ -1271,10 +1419,17 @@ impl PrimeOp64 for AddTerms64<'_> {
                 for term in prepared {
                     let (x, y) = (&term.x[abs..end_abs], &term.y[abs..end_abs]);
                     let twist = term.twist.map(|idx| &twists[idx]);
-                    typed!(F = term.fresh, M = term.minus, K = !term.plain => {
-                        let kernel = AddKernel64::<F, M, K> { acc, x, y, at: abs, k: term.k, twist, flags: PhantomData };
-                        on_lanes64::<Q, _>(kernel);
-                    });
+                    if term.fresh {
+                        typed!(M = term.minus, K = !term.plain => {
+                            let kernel = AddKernel64::<On, M, K, Off> { acc, x, y, at: abs, k: term.k, twist, flags: PhantomData };
+                            on_lanes64::<Q, _>(kernel);
+                        });
+                    } else {
+                        typed!(M = term.minus, K = !term.plain, W = term.wide => {
+                            let kernel = AddKernel64::<Off, M, K, W> { acc, x, y, at: abs, k: term.k, twist, flags: PhantomData };
+                            on_lanes64::<Q, _>(kernel);
+                        });
+                    }
                 }
                 off += len;
             }
@@ -1340,7 +1495,7 @@ impl Twist64 {
     }
 }
 
-struct AddKernel64<'a, F, M, K> {
+struct AddKernel64<'a, F, M, K, W> {
     acc: &'a mut [u64],
     x: &'a [u64],
     y: &'a [u64],
@@ -1348,21 +1503,21 @@ struct AddKernel64<'a, F, M, K> {
     at: usize,
     k: [u64; 2],
     twist: Option<&'a Twist64>,
-    flags: PhantomData<(F, M, K)>,
+    flags: PhantomData<(F, M, K, W)>,
 }
 
-impl<Q: NTTPrime64, F: Flag, M: Flag, K: Flag> Kernel64<Q> for AddKernel64<'_, F, M, K> {
+impl<Q: NTTPrime64, F: Flag, M: Flag, K: Flag, W: Flag> Kernel64<Q> for AddKernel64<'_, F, M, K, W> {
     #[inline(always)]
     unsafe fn run<V: Lanes64>(self) {
         let len = self.acc.len();
         let (acc, x, y) = (self.acc.as_mut_ptr(), self.x.as_ptr(), self.y.as_ptr());
         let Some(twist) = self.twist else {
-            let mut at = add64_on::<V, Q, F, M, K>(acc, x, y, self.k, 0, len);
+            let mut at = add64_on::<V, Q, F, M, K, W>(acc, x, y, self.k, 0, len);
             if <V::Narrow as Lanes64>::N < V::N {
-                at = add64_on::<V::Narrow, Q, F, M, K>(acc, x, y, self.k, at, len);
+                at = add64_on::<V::Narrow, Q, F, M, K, W>(acc, x, y, self.k, at, len);
             }
             if <V::Narrow as Lanes64>::N > 1 {
-                add64_on::<u64, Q, F, M, K>(acc, x, y, self.k, at, len);
+                add64_on::<u64, Q, F, M, K, W>(acc, x, y, self.k, at, len);
             }
             return;
         };
@@ -1373,12 +1528,12 @@ impl<Q: NTTPrime64, F: Flag, M: Flag, K: Flag> Kernel64<Q> for AddKernel64<'_, F
             let end = ((g + 1) * run - self.at).min(len);
             let r = twist.run_constant::<Q>(g);
             let l0 = self.at + i - g * run;
-            let mut at = twisted64_on::<V, Q, F, M>(acc, x, y, twist, r, i, end, l0);
+            let mut at = twisted64_on::<V, Q, F, M, W>(acc, x, y, twist, r, i, end, l0);
             if <V::Narrow as Lanes64>::N < V::N {
-                at = twisted64_on::<V::Narrow, Q, F, M>(acc, x, y, twist, r, at, end, l0 + (at - i));
+                at = twisted64_on::<V::Narrow, Q, F, M, W>(acc, x, y, twist, r, at, end, l0 + (at - i));
             }
             if <V::Narrow as Lanes64>::N > 1 {
-                twisted64_on::<u64, Q, F, M>(acc, x, y, twist, r, at, end, l0 + (at - i));
+                twisted64_on::<u64, Q, F, M, W>(acc, x, y, twist, r, at, end, l0 + (at - i));
             }
             i = end;
         }
@@ -1386,25 +1541,37 @@ impl<Q: NTTPrime64, F: Flag, M: Flag, K: Flag> Kernel64<Q> for AddKernel64<'_, F
 }
 
 // Written where F, else added under 4p (taken from 3p more where M).
+// Where W is set, acc[i] comes from a forward transform (in [0, 16p)) and is reduced under 4p first.
 #[inline(always)]
-unsafe fn settle64<V: Lanes64, Q: NTTPrime64, F: Flag, M: Flag>(acc: *mut u64, i: usize, term: V) {
+unsafe fn settle64<V: Lanes64, Q: NTTPrime64, F: Flag, M: Flag, W: Flag>(acc: *mut u64, i: usize, term: V) {
     let (three, four) = (V::splat(3 * Q::P), V::splat(4 * Q::P));
-    let value = match (F::ON, M::ON) {
-        (true, false) => term,
-        (true, true) => three.vsub(term),
-        (false, false) => V::load(acc.add(i)).vadd(term).under(four),
-        (false, true) => V::load(acc.add(i)).vadd(three).vsub(term).under(four),
+    let value = if F::ON {
+        if M::ON { three.vsub(term) } else { term }
+    } else {
+        let mut cur = V::load(acc.add(i));
+        if W::ON {
+            debug_assert!(cur.top() < 16 * Q::P);
+            // Brings [0, 16p) into [0, 4p) with exact sign bits on AVX2/WASM (8p < 2^63).
+            cur = cur.under(V::splat(8 * Q::P)).under(four);
+        } else {
+            debug_assert!(cur.top() < 4 * Q::P);
+        }
+        if M::ON {
+            cur.vadd(three).vsub(term).under(four)
+        } else {
+            cur.vadd(term).under(four)
+        }
     };
     value.store(acc.add(i));
 }
 
 #[inline(always)]
-unsafe fn add64_on<V: Lanes64, Q: NTTPrime64, F: Flag, M: Flag, K: Flag>(acc: *mut u64, x: *const u64, y: *const u64, k: [u64; 2], mut at: usize, len: usize) -> usize {
+unsafe fn add64_on<V: Lanes64, Q: NTTPrime64, F: Flag, M: Flag, K: Flag, W: Flag>(acc: *mut u64, x: *const u64, y: *const u64, k: [u64; 2], mut at: usize, len: usize) -> usize {
     let (kv, p) = (splat2::<V>(k), V::splat(Q::P));
     while at + V::N <= len {
         let (xv, yv) = (V::load(x.add(at)), V::load(y.add(at)));
         let term = if K::ON { point_settled_on::<V, Q>(xv, shoup_on(yv, kv, p)) } else { point_on::<V, Q>(xv, yv) };
-        settle64::<V, Q, F, M>(acc, at, term);
+        settle64::<V, Q, F, M, W>(acc, at, term);
         at += V::N;
     }
     at
@@ -1412,7 +1579,7 @@ unsafe fn add64_on<V: Lanes64, Q: NTTPrime64, F: Flag, M: Flag, K: Flag>(acc: *m
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn twisted64_on<V: Lanes64, Q: NTTPrime64, F: Flag, M: Flag>(
+unsafe fn twisted64_on<V: Lanes64, Q: NTTPrime64, F: Flag, M: Flag, W: Flag>(
     acc: *mut u64,
     x: *const u64,
     y: *const u64,
@@ -1428,7 +1595,7 @@ unsafe fn twisted64_on<V: Lanes64, Q: NTTPrime64, F: Flag, M: Flag>(
         let l = l0 + (at - start);
         let xr = shoup_on(V::load(x.add(at)), rv, p);
         let yt = shoup_on(V::load(y.add(at)), [V::load(twist.w.as_ptr().add(l)), V::load(twist.wq.as_ptr().add(l))], p);
-        settle64::<V, Q, F, M>(acc, at, point_settled_on::<V, Q>(xr, yt));
+        settle64::<V, Q, F, M, W>(acc, at, point_settled_on::<V, Q>(xr, yt));
         at += V::N;
     }
     at
@@ -1474,7 +1641,7 @@ mod device {
         .map_err(|declined| declined.reason)
     }
 
-    pub(super) fn term(plan: &SpectrumPlan<'_>, acc: &DeviceStorage, x: &DeviceStorage, y: &DeviceStorage, term: Term) -> Result<(), String> {
+    pub(super) fn term(plan: &SpectrumPlan<'_>, acc: &DeviceStorage, x: &DeviceStorage, y: &DeviceStorage, term: Term, wide: bool) -> Result<(), String> {
         let (t, run) = (&plan.tuning, plan.tuning.twist_run);
         match plan.plan {
             Plan::Pool(sizes) => {
@@ -1483,7 +1650,7 @@ mod device {
             }
             Plan::Wide(n) => {
                 let terms = [term64::<Q1>(n, term, run), term64::<Q2>(n, term, run), term64::<Q3>(n, term, run)];
-                gpu::spectrum_term64(n, &acc.spectrum, &x.spectrum, &y.spectrum, &terms, t)
+                gpu::spectrum_term64(n, &acc.spectrum, &x.spectrum, &y.spectrum, &terms, wide, t)
             }
         }
         .map_err(|declined| declined.reason)
@@ -1495,6 +1662,7 @@ mod device {
         terms: &[(&Spectrum<'_>, &Spectrum<'_>, u64, Sign)],
         into: u32,
         fresh: bool,
+        wide: bool,
     ) -> Result<(), String> {
         let items: Vec<(&DeviceStorage, &DeviceStorage, Term)> = terms
             .iter()
@@ -1527,7 +1695,38 @@ mod device {
                         (&x.spectrum, &y.spectrum, per)
                     })
                     .collect();
-                gpu::spectrum_terms64(n, &acc.spectrum, &built, fresh, t)
+                gpu::spectrum_terms64(n, &acc.spectrum, &built, fresh, wide, t)
+            }
+        }
+        .map_err(|declined| declined.reason)
+    }
+
+    struct ScalePrime32 {
+        deg: u32,
+    }
+
+    impl NTTPrimeFn for ScalePrime32 {
+        type Out = [u32; 2];
+        fn call<P: NTTPrime32>(self) -> [u32; 2] {
+            let k = pow2_mod32(32 * self.deg as i64, P::P);
+            [k, shoup_pre(k, P::P)]
+        }
+    }
+
+    pub(super) fn scale(plan: &SpectrumPlan<'_>, acc: &DeviceStorage, deg: u32) -> Result<(), String> {
+        let t = &plan.tuning;
+        match plan.plan {
+            Plan::Pool(sizes) => {
+                let scales: Vec<[u32; 2]> = sizes.primes().iter().map(|&idx| with_ntt_prime(idx, ScalePrime32 { deg })).collect();
+                gpu::spectrum_scale32(&sizes, &acc.spectrum, &scales, t)
+            }
+            Plan::Wide(n) => {
+                let scales = [
+                    shoup_of64::<Q1>(pow2_mod64(64 * deg as i64, Q1::P)),
+                    shoup_of64::<Q2>(pow2_mod64(64 * deg as i64, Q2::P)),
+                    shoup_of64::<Q3>(pow2_mod64(64 * deg as i64, Q3::P)),
+                ];
+                gpu::spectrum_scale64(n, &acc.spectrum, &scales, t)
             }
         }
         .map_err(|declined| declined.reason)
@@ -1606,11 +1805,15 @@ mod device {
         unreachable!("a GPU plan without the `wgpu` feature")
     }
 
-    pub(super) fn term(_: &SpectrumPlan<'_>, _: &DeviceStorage, _: &DeviceStorage, _: &DeviceStorage, _: Term) -> Result<(), Fault> {
+    pub(super) fn term(_: &SpectrumPlan<'_>, _: &DeviceStorage, _: &DeviceStorage, _: &DeviceStorage, _: Term, _: bool) -> Result<(), Fault> {
         unreachable!("a GPU plan without the `wgpu` feature")
     }
 
-    pub(super) fn terms(_: &SpectrumPlan<'_>, _: &DeviceStorage, _: &[(&Spectrum<'_>, &Spectrum<'_>, u64, Sign)], _: u32, _: bool) -> Result<(), Fault> {
+    pub(super) fn terms(_: &SpectrumPlan<'_>, _: &DeviceStorage, _: &[(&Spectrum<'_>, &Spectrum<'_>, u64, Sign)], _: u32, _: bool, _: bool) -> Result<(), Fault> {
+        unreachable!("a GPU plan without the `wgpu` feature")
+    }
+
+    pub(super) fn scale(_: &SpectrumPlan<'_>, _: &DeviceStorage, _: u32) -> Result<(), Fault> {
         unreachable!("a GPU plan without the `wgpu` feature")
     }
 

@@ -594,7 +594,7 @@ pub(super) fn lanes_in_use() -> &'static str {
     match ntt_lanes() {
         16 => "AVX-512",
         8 => "AVX2",
-        4 if cfg!(target_arch = "aarch64") => "NEON",
+        4 if cfg!(all(target_arch = "aarch64", target_feature = "neon")) => "NEON",
         4 => "WebAssembly SIMD",
         _ => "one lane",
     }
@@ -650,7 +650,7 @@ fn test_vector_lanes_agree_with_one() {
     lanes_agree_with::<u32>("u32", true);
     narrow_shuffles_agree::<u32>("u32");
     lanes64_agree_with::<u64>("u64");
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         lanes_agree_with::<super::field::Neon>("NEON", true);
         narrow_shuffles_agree::<super::field::Neon>("NEON");
@@ -1475,7 +1475,7 @@ fn test_cyclic_convolutions_take_primes_that_share_their_size() {
     #[cfg(not(target_pointer_width = "64"))]
     let past: &[usize] = &[1 << 31, 3 << 30];
     for n in all64.iter().copied().chain([0, 11, 13 << 5]).chain(past.iter().copied()) {
-        let size = size_parts64(n).is_some_and(|(_, twos)| twos <= 41);
+        let size = n <= MAX_SIZE64 && size_parts64(n).is_some_and(|(_, twos)| twos <= 41);
         assert_eq!(cyclic64(n, Bound::Terms(n as u64)).is_ok(), size, "{n} points");
         if size {
             assert!(matches!(cyclic64(n, Bound::Bits(179)), Err(NttError::TooLarge { .. })));
@@ -2296,7 +2296,10 @@ fn five_primes_short_of_their_length() -> (usize, NttSizes, usize) {
     sizes.retain(|&n| n <= NTT_MAX_LEN);
     let (to, five) = sizes
         .windows(2)
-        .map(|pair| (pair[1], ntt_sizes32(pair[0] + 1, 1).unwrap()))
+        .map(|pair| {
+            let five = ntt_sizes32(pair[0] + 1, 1).unwrap();
+            (five.sizes().iter().copied().min().unwrap(), five)
+        })
         .find(|&(to, five)| (2 * five.modulus()[2] as usize) < to)
         .expect("five primes hold every product");
     (to, five, five.modulus()[2] as usize)
@@ -3135,7 +3138,10 @@ fn test_lent_tables_are_built_across_the_pool() {
         rayon::scope(|_| {
             let at = joins();
             assert!(built(&under) == want && built(&SERIAL) == want && joins() == at, "a build under its floor joined, pool {pool}");
-            assert!(built(&on) == want && joins()[0] > at[0], "a build on its floor stayed in turn, pool {pool}");
+            assert!(
+                built(&on) == want && (rayon::current_num_threads() <= 1 || joins()[0] > at[0]),
+                "a build on its floor stayed in turn, pool {pool}"
+            );
         });
     }
 }
@@ -4508,6 +4514,33 @@ mod device {
                 dc.mul_add_terms(&fused);
                 gpu::TERMS_CAP.set(usize::MAX);
                 assert!(dc.device_bytes() == ds.device_bytes(), "fused terms split across passes");
+                // COR-08: limit 5 cannot fuse a twisted 2-operand term (needs 6 bindings), so it
+                // falls back to single-term dispatches while fusing 1-operand and untwisted terms.
+                gpu::TERMS_CAP.set(5);
+                let mut s8 = on.device_storage().unwrap();
+                let mut d5 = on.zeroed(&mut s8);
+                d5.mul_add_terms(&fused);
+                gpu::TERMS_CAP.set(usize::MAX);
+                assert!(d5.device_bytes() == ds.device_bytes(), "fused terms split with single fallback at limit 5");
+                // COR-01: accumulating into a `forward()` spectrum (not `zeroed()`), single & fused.
+                let (mut s9, mut s10, mut s11) = (on.device_storage().unwrap(), on.device_storage().unwrap(), on.device_storage().unwrap());
+                let (mut df_fwd, mut ds_fwd, mut dm_fwd) = (on.forward(&x, &mut s9), on.forward(&x, &mut s10), on.forward(&x, &mut s11));
+                let (mut cf_buf, mut cs_buf, mut cm_buf) = (vec![0u64; w], vec![0u64; w], vec![0u64; w]);
+                let (mut cf_fwd, mut cs_fwd, mut cm_fwd) = (off.forward(&x, &mut cf_buf), off.forward(&x, &mut cs_buf), off.forward(&x, &mut cm_buf));
+                df_fwd.mul_add_terms(&fused);
+                cf_fwd.mul_add_terms(&cfused);
+                for &(a, b, shift, sign) in &fused {
+                    ds_fwd.mul_add_shifted(a, b, shift, sign);
+                }
+                for &(a, b, shift, sign) in &cfused {
+                    cs_fwd.mul_add_shifted(a, b, shift, sign);
+                }
+                dm_fwd.mul_add_shifted(&dx, &dy, 64 * 3 + 5, Sign::Minus);
+                cm_fwd.mul_add_shifted(&cx, &cy, 64 * 3 + 5, Sign::Minus);
+                spectrum_words_match(&on, &df_fwd, &cf_fwd, "fused terms into forward");
+                spectrum_words_match(&on, &ds_fwd, &cs_fwd, "single terms into forward");
+                spectrum_words_match(&on, &dm_fwd, &cm_fwd, "minus term into forward");
+                assert!(df_fwd.device_bytes() == ds_fwd.device_bytes(), "fused vs single into forward on device");
             }
             let (mut dprod, mut cprod) = (on.forward(&z, ds4), off.forward(&z, parts.next().unwrap()));
             dprod.mul_assign(&dy);
@@ -4541,23 +4574,56 @@ mod device {
             assert!(got == band(&off, sum, s - 3, s + 2), "the middle band of {} by {s} limbs on the device, pool {pool}", 2 * s - 1);
         }
 
+        // COR-04 GPU: trigger Scale32 and Scale64 renormalization after 30+ squares.
+        for pool in [true, false] {
+            let bound = Bound::Bits(128);
+            let on = if pool { SpectrumPlan::gpu32(8, bound, &DEVICE_BOTH) } else { SpectrumPlan::gpu64(8, bound, &DEVICE_BOTH) }.unwrap();
+            let (mut sa, mut sb, mut sc) = (on.device_storage().unwrap(), on.device_storage().unwrap(), on.device_storage().unwrap());
+            let mut a = on.forward(&[1], &mut sa);
+            let one = on.forward(&[1], &mut sb);
+            let val = on.forward(&[0x1234_5678_9abc_def0, 42], &mut sc);
+            for _ in 0..30 {
+                a.square();
+            }
+            a.mul_assign(&val);
+            a.mul_assign(&one);
+            a.square();
+            let (lo, mid, hi) = band(&on, a, 0, 8);
+            let want = coefficient_sums(&[0x1234_5678_9abc_def0, 42], &[0x1234_5678_9abc_def0, 42], None);
+            for k in 0..8 {
+                let w = want.get(k).copied().unwrap_or([0; 3]);
+                assert_eq!([lo[k], mid[k], hi[k]], w, "GPU Scale renormalization pool={pool} k={k}");
+            }
+        }
+
         // An empty operand adds nothing; a device fault is the way back's error through every spectrum
-        // made from it.
+        // made from it (including across `fresh` short-circuits, COR-14).
         let plan = SpectrumPlan::gpu64(8, Bound::Terms(8), &DEVICE_BOTH).unwrap();
-        let mut stores: Vec<DeviceStorage> = (0..4).map(|_| plan.device_storage().unwrap()).collect();
-        let [a, b, c, d] = &mut stores[..] else { unreachable!() };
+        let mut stores: Vec<DeviceStorage> = (0..5).map(|_| plan.device_storage().unwrap()).collect();
+        let [a, b, c, d, e] = &mut stores[..] else { unreachable!() };
         let (empty, one) = (plan.forward(&[], a), plan.forward(&[3], b));
         let mut sum = plan.zeroed(&mut *c);
         sum.mul_add(&empty, &one);
         assert!(band(&plan, sum, 0, 8) == (vec![0; 8], vec![0; 8], vec![0; 8]));
         gpu::DECLINE.set(true);
-        let failed = plan.forward(&[3, 4], d);
+        let mut failed = plan.forward(&[3, 4], d);
         gpu::DECLINE.set(false);
-        let mut sum = plan.zeroed(c);
+        let mut sum = plan.zeroed(&mut *c);
         sum.mul_add(&failed, &one);
         let (mut lo, mut mid, mut hi) = ([0u64; 8], [0u64; 8], [0u64; 8]);
         let got = plan.invert(sum, &mut lo, &mut mid, &mut hi);
         assert!(matches!(got, Err(NttError::Device(ref why)) if why == "the test asked"), "{got:?}");
+        // Multiply faulted spectrum by empty -> `failed` becomes `fresh` while keeping its `fault`.
+        failed.mul_assign(&empty);
+        let mut sum = plan.zeroed(&mut *c);
+        sum.mul_add(&failed, &one);
+        assert!(matches!(plan.invert(sum, &mut lo, &mut mid, &mut hi), Err(NttError::Device(ref why)) if why == "the test asked"));
+        let mut sum = plan.zeroed(&mut *c);
+        sum.mul_add_terms(&[(&failed, &one, 0, Sign::Plus), (&one, &one, 0, Sign::Plus)]);
+        assert!(matches!(plan.invert(sum, &mut lo, &mut mid, &mut hi), Err(NttError::Device(ref why)) if why == "the test asked"));
+        let mut z = plan.zeroed(e);
+        z.mul_assign(&failed);
+        assert!(matches!(plan.invert(z, &mut lo, &mut mid, &mut hi), Err(NttError::Device(ref why)) if why == "the test asked"));
 
         let refused = |what: &str, f: &mut dyn FnMut()| assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err(), "{what} was not refused");
         let cpu = SpectrumPlan::cpu64(8, Bound::Terms(8), &SERIAL).unwrap();
@@ -4694,6 +4760,113 @@ mod device {
                 assert!(got == want, "a product of {la} by {lb} limbs the device declined");
             }
         }
+
+        // COR-05 GPU: empty operands (including long partner on Linear(1, 1) and forced GPU64 column passes).
+        for conv in [
+            Convolution::gpu32(Shape::Linear { a: 1, b: 1 }, &DEVICE).unwrap(),
+            Convolution::gpu64(Shape::Linear { a: 1, b: 1 }, &DEVICE64).unwrap(),
+            Convolution::gpu64(Shape::Linear { a: 512, b: 512 }, &DEVICE64.with_device_chunk64(Some(64))).unwrap(),
+            Convolution::gpu64(Shape::Linear { a: 512, b: 512 }, &DEVICE64.with_device_memory64(Some(1 << 14))).unwrap(),
+        ] {
+            let n = conv.len();
+            let mut scratch = vec![9u64; conv.scratch_len()];
+            for (x, y) in [(&[][..], &[3u64, 4][..]), (&[3u64, 4][..], &[][..]), (&[][..], &[][..])] {
+                let (mut lo, mut mid, mut hi) = (vec![DIRTY; n], vec![DIRTY; n], vec![DIRTY; n]);
+                conv.mul(x, y, &mut lo, &mut mid, &mut hi, &mut scratch).unwrap();
+                assert!(lo.iter().all(|&v| v == 0) && mid.iter().all(|&v| v == 0) && hi.iter().all(|&v| v == 0), "empty GPU mul {conv:?}");
+            }
+            let (mut lo, mut mid, mut hi) = (vec![DIRTY; n], vec![DIRTY; n], vec![DIRTY; n]);
+            conv.sqr(&[], &mut lo, &mut mid, &mut hi, &mut scratch).unwrap();
+            assert!(lo.iter().all(|&v| v == 0) && mid.iter().all(|&v| v == 0) && hi.iter().all(|&v| v == 0), "empty GPU sqr {conv:?}");
+        }
+
+        // COR-12 live hardware: 30-bit `device_layers = 4, device_group = 256` (pair exceeds 32 KiB SLM)
+        // and 60-bit `device_group64 = 1024` carrying CRT.
+        let (a, b) = (limbs(&mut rng, 4096), limbs(&mut rng, 4096));
+        let cpu = Product::new(4096, 4096, &SERIAL).unwrap();
+        let mut want = vec![0u64; cpu.out_len()];
+        let top = cpu.mul(&a, &b, &mut want, &mut vec![0u64; cpu.scratch_len()]);
+        want.push(top);
+        for t in [
+            DEVICE.with_device_layers(4).with_device_group(256),
+            DEVICE64.with_device_group64(1024),
+        ] {
+            let p = Product::new(4096, 4096, &t).unwrap();
+            let mut got = vec![0u64; p.out_len()];
+            let top = p.mul(&a, &b, &mut got, &mut vec![0u64; p.scratch_len()]);
+            got.push(top);
+            assert_eq!(got, want, "COR-12 live GPU product under {t:?}");
+        }
+        let conv32 = Convolution::gpu32(Shape::Linear { a: 4096, b: 4096 }, &DEVICE.with_device_layers(4).with_device_group(256)).unwrap();
+        let ref32 = Convolution::cpu32(Shape::Linear { a: 4096, b: 4096 }, &SERIAL).unwrap();
+        assert_eq!(convolved(&conv32, &a, Some(&b)), convolved(&ref32, &a, Some(&b)), "COR-12 live GPU32 conv with device_layers=4");
+    }
+
+    // Synthetic host-side checks for COR-08, COR-12, and COR-13 (run even without a GPU adapter).
+    #[test]
+    fn test_gpu_limit_planners_and_index_checks() {
+        // COR-08: `plan_term_chunks` across storage-buffer limits 4, 5, 6, 7.
+        let items = [(0u8, 1u8, true), (0u8, 0u8, true), (0u8, 1u8, false)];
+        let c4 = gpu::plan_term_chunks(&items, false, true, 4);
+        assert!(matches!(c4[0], gpu::TermsChunk::Single { ti: 0, fresh: false, wide: true }));
+        assert!(matches!(c4[1], gpu::TermsChunk::Single { ti: 1, fresh: false, wide: false }));
+        assert!(matches!(c4[2], gpu::TermsChunk::Fused { ref ops, ref terms, fresh: false, wide: false } if ops == &[0, 1] && terms == &[(2, 0, 1)]));
+
+        let c5 = gpu::plan_term_chunks(&items, true, true, 5);
+        assert!(matches!(c5[0], gpu::TermsChunk::Single { ti: 0, fresh: true, wide: false }));
+        assert!(matches!(c5[1], gpu::TermsChunk::Fused { ref ops, ref terms, fresh: false, wide: false } if ops == &[0] && terms == &[(1, 0, 0)]));
+        assert!(matches!(c5[2], gpu::TermsChunk::Fused { ref ops, ref terms, fresh: false, wide: false } if ops == &[0, 1] && terms == &[(2, 0, 1)]));
+
+        let c6 = gpu::plan_term_chunks(&items, false, true, 6);
+        assert_eq!(c6.len(), 1);
+        assert!(matches!(c6[0], gpu::TermsChunk::Fused { ref ops, ref terms, fresh: false, wide: true } if ops == &[0, 1] && terms.len() == 3));
+
+        let three_ops = [(0u8, 1u8, true), (2u8, 0u8, true)];
+        assert_eq!(gpu::plan_term_chunks(&three_ops, true, false, 6).len(), 2);
+        assert_eq!(gpu::plan_term_chunks(&three_ops, true, false, 7).len(), 1);
+
+        // COR-12: paired 30-bit tile workgroup storage & storage-buffer count gating.
+        assert!(!gpu::tile_pair_fits(2, true, 11, 8, 16_384));
+        assert!(gpu::tile_pair_fits(2, true, 11, 8, 16_896));
+        assert!(!gpu::tile_pair_fits(2, true, 12, 8, 32_768));
+        assert!(gpu::tile_pair_fits(2, true, 12, 8, 33_792));
+        assert!(!gpu::tile_pair_fits(2, true, 10, 4, 16_384));
+        assert!(gpu::tile_pair_fits(2, false, 10, 4, 16_384));
+        assert!(gpu::tile_pair_fits(2, true, 10, 5, 16_384));
+        assert!(!gpu::tile_pair_fits(1, false, 10, 8, 16_384));
+
+        // COR-12: carrying CRT workgroup clamping (`28 * group <= max_workgroup_storage`).
+        assert_eq!(gpu::carry_group(1024, 16_384), Some(512));
+        assert_eq!(gpu::carry_group(512, 16_384), Some(512));
+        assert_eq!(gpu::carry_group(1024, 32_768), Some(1024));
+        assert_eq!(gpu::carry_group(256, 7_168), Some(256));
+        assert_eq!(gpu::carry_group(256, 7_167), Some(128));
+        assert_eq!(gpu::carry_group(256, 27), None);
+
+        // COR-13: exact boundary and overflow checks for GPU dispatch indices.
+        assert!(gpu::check_crt64_indices(1_431_655_765, 0, false, 256).is_ok());
+        assert!(gpu::check_crt64_indices(1_431_655_766, 0, false, 256).is_err());
+        assert!(gpu::check_crt64_indices(10, u32::MAX as usize - 5, false, 256).is_err());
+        assert!(gpu::check_crt32_indices(715_827_882, 0, false, 256).is_ok());
+        assert!(gpu::check_crt32_indices(715_827_883, 0, false, 256).is_err());
+        assert!(gpu::check_crt32_indices(10, u32::MAX as usize - 5, false, 256).is_err());
+        assert!(gpu::check_table64_indices(0, 1, 31, 0).is_ok());
+        assert!(gpu::check_table64_indices(0, 1, 32, 0).is_err());
+        assert!(gpu::check_table64_indices(0, 2, 31, 0).is_err());
+        assert!(gpu::check_table64_indices(0, 1usize << 31, 0, 0).is_ok());
+        assert!(gpu::check_table64_indices(0, (1usize << 31) + 1, 0, 0).is_err());
+        assert!(gpu::check_grid_indices(4_294_901_760, 256, 65_535, 1, 0, 256).is_ok());
+        assert!(gpu::check_grid_indices(4_294_901_761, 256, 65_535, 1, 0, 256).is_err());
+        assert!(gpu::check_terms_indices(u32::MAX as usize, 0, 0).is_ok());
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert!(gpu::check_grid_indices(u32::MAX as usize + 1, 256, 65_535, 1, 0, 256).is_err());
+            assert!(gpu::check_grid_indices(256, 256, 65_535, u32::MAX as usize + 1, 0, 256).is_err());
+            assert!(gpu::check_grid_indices(256, 256, 65_535, 1, (u32::MAX as usize / 256) + 1, 256).is_err());
+            assert!(gpu::check_terms_indices(u32::MAX as usize + 1, 0, 0).is_err());
+            assert!(gpu::check_terms_indices(0, u32::MAX as usize + 1, 0).is_err());
+            assert!(gpu::check_terms_indices(0, 0, u32::MAX as usize + 1).is_err());
+        }
     }
 }
 
@@ -4785,4 +4958,632 @@ mod files {
         assert!(invalid(Product::mul_files(&dir.at("a"), &dir.at("b"), &dir.at("a"), &dir.at("t"), &SERIAL), std::io::ErrorKind::InvalidInput));
         assert!(invalid(Product::mul_files(&dir.at("a"), &dir.at("b"), &dir.at("o"), &dir.at("o"), &SERIAL), std::io::ErrorKind::InvalidInput));
     }
+
+    // COR-09 & audit:67: hard-link aliasing is rejected across all 4 public file APIs without
+    // truncating inputs; failures preserve existing outputs and leave no temp files behind.
+    #[test]
+    fn test_files_reject_hard_links_and_preserve_existing_output() {
+        let dir = Dir::new("files-hardlink");
+        let a_words = vec![0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc];
+        let b_words = vec![0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210, 0x1357_9bdf_2468_ace0];
+        let (a, b) = (dir.at("a"), dir.at("b"));
+        put(&a, &a_words);
+        put(&b, &b_words);
+        let conv = Convolution::cpu64(Shape::Linear { a: 3, b: 3 }, &SERIAL).unwrap();
+        let is_invalid = |r: Result<(), NttError>| matches!(r, Err(NttError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidInput);
+
+        #[cfg(unix)]
+        {
+            let link_out = dir.at("link_out");
+            std::fs::hard_link(&a, &link_out).unwrap();
+            assert!(is_invalid(Product::mul_files(&a, &b, &link_out, &dir.at("sc"), &SERIAL)));
+            assert!(is_invalid(Product::sqr_files(&a, &link_out, &dir.at("sc"), &SERIAL)));
+            assert!(is_invalid(conv.mul_files(&a, &b, &link_out, &dir.at("sc"))));
+            assert!(is_invalid(conv.sqr_files(&a, &link_out, &dir.at("sc"))));
+            assert_eq!(get(&a), a_words, "hard-linked output truncated input a");
+
+            let link_scratch = dir.at("link_scratch");
+            std::fs::hard_link(&a, &link_scratch).unwrap();
+            assert!(is_invalid(Product::mul_files(&a, &b, &dir.at("out_ok"), &link_scratch, &SERIAL)));
+            assert!(is_invalid(Product::sqr_files(&a, &dir.at("out_ok"), &link_scratch, &SERIAL)));
+            assert!(is_invalid(conv.mul_files(&a, &b, &dir.at("out_ok"), &link_scratch)));
+            assert!(is_invalid(conv.sqr_files(&a, &dir.at("out_ok"), &link_scratch)));
+            assert_eq!(get(&a), a_words, "hard-linked scratch truncated input a");
+            let _ = std::fs::remove_file(&link_out);
+            let _ = std::fs::remove_file(&link_scratch);
+        }
+        let _ = is_invalid;
+
+        // Existing destination is preserved untouched when any call fails (existing scratch or bad input).
+        let sentinel = vec![0xdead_beef_cafe_babeu64; 4];
+        let out = dir.at("existing_out");
+        let existing_scratch = dir.at("taken_scratch");
+        put(&out, &sentinel);
+        put(&existing_scratch, &[7]);
+        assert!(Product::mul_files(&a, &b, &out, &existing_scratch, &SERIAL).is_err());
+        assert_eq!(get(&out), sentinel, "Product::mul_files clobbered existing out on scratch collision");
+        assert!(Product::sqr_files(&a, &out, &existing_scratch, &SERIAL).is_err());
+        assert_eq!(get(&out), sentinel, "Product::sqr_files clobbered existing out on scratch collision");
+        assert!(conv.mul_files(&a, &b, &out, &existing_scratch).is_err());
+        assert_eq!(get(&out), sentinel, "Convolution::mul_files clobbered existing out on scratch collision");
+        assert!(conv.sqr_files(&a, &out, &existing_scratch).is_err());
+        assert_eq!(get(&out), sentinel, "Convolution::sqr_files clobbered existing out on scratch collision");
+
+        // Directory target is rejected cleanly without touching it.
+        let out_dir = dir.at("dir_target");
+        std::fs::create_dir(&out_dir).unwrap();
+        assert!(Product::mul_files(&a, &b, &out_dir, &dir.at("fresh_sc"), &SERIAL).is_err());
+        assert!(!dir.at("fresh_sc").exists(), "scratch file leaked on directory target failure");
+
+        // Overwriting an existing `out` atomically on success leaves no temporary files behind.
+        Product::mul_files(&a, &b, &out, &dir.at("sc_ok"), &SERIAL).unwrap();
+        let want = schoolbook(&a_words, &b_words);
+        assert_eq!(get(&out), want[..a_words.len() + b_words.len()]);
+        Product::sqr_files(&a, &out, &dir.at("sc_ok"), &SERIAL).unwrap();
+        assert_eq!(get(&out), schoolbook(&a_words, &a_words)[..2 * a_words.len()]);
+        conv.mul_files(&a, &b, &out, &dir.at("sc_ok")).unwrap();
+        conv.sqr_files(&a, &out, &dir.at("sc_ok")).unwrap();
+        for entry in std::fs::read_dir(&dir.0).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.starts_with(".bigbits-ntt-tmp-"), "leftover staging temp file: {name}");
+        }
+    }
+}
+
+// COR-01: accumulating into a 60-bit `forward()` spectrum (not `zeroed()`), single & fused,
+// including subtraction and batches > TERMS_BATCH (8), plus skipped empty leading terms.
+#[test]
+fn test_spectra64_accumulate_into_forward() {
+    let mut rng = StdRng::seed_from_u64(0xc001);
+    let add_signed = |dst: &mut [[u64; 3]], x: &[u64]| {
+        for (k, &v) in x.iter().enumerate() {
+            let (s0, c0) = dst[k][0].overflowing_add(v);
+            let (s1, c1) = dst[k][1].overflowing_add(c0 as u64);
+            dst[k] = [s0, s1, dst[k][2].wrapping_add(c1 as u64)];
+        }
+    };
+    let check_case = |plan: &SpectrumPlan, a: &[u64], b: &[u64], c: &[u64], terms: &[BatchTerm]| {
+        let len = plan.len();
+        let w = plan.spectrum_len();
+        let xs = [b.to_vec(), c.to_vec()];
+        let mut want: Vec<[u64; 3]> = batch_sums(&xs, terms, len).iter().map(|v| [v[0], v[1], v[2]]).collect();
+        add_signed(&mut want, a);
+
+        let (mut sb, mut sc, mut se) = (vec![0u64; w], vec![0u64; w], vec![0u64; w]);
+        let (sp_b, sp_c, sp_e) = (plan.forward(b, &mut sb), plan.forward(c, &mut sc), plan.forward(&[], &mut se));
+        let ops = [&sp_b, &sp_c];
+
+        // 1. One term at a time into `forward(a)`, starting with a skipped empty term to verify `wide` stays set.
+        let mut s1 = vec![0u64; w];
+        let mut acc1 = plan.forward(a, &mut s1);
+        acc1.mul_add(&sp_e, &sp_b);
+        for term in terms {
+            acc1.mul_add_shifted(ops[term.a], ops[term.b], term.shift, if term.minus { Sign::Minus } else { Sign::Plus });
+        }
+        let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
+        plan.invert(acc1, &mut lo, &mut mid, &mut hi).unwrap();
+        let got1: Vec<[u64; 3]> = (0..len).map(|k| [lo[k], mid[k], hi[k]]).collect();
+        assert_eq!(got1, want, "COR-01 single mul_add_shifted into forward({len})");
+
+        // 2. Fused `mul_add_terms` into `forward(a)` with a leading empty term.
+        let mut s2 = vec![0u64; w];
+        let mut acc2 = plan.forward(a, &mut s2);
+        let mut list: Vec<(&Spectrum, &Spectrum, u64, Sign)> = vec![(&sp_e, &sp_b, 0, Sign::Plus)];
+        list.extend(terms.iter().map(|term| (ops[term.a], ops[term.b], term.shift, if term.minus { Sign::Minus } else { Sign::Plus })));
+        acc2.mul_add_terms(&list);
+        let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
+        plan.invert(acc2, &mut lo, &mut mid, &mut hi).unwrap();
+        let got2: Vec<[u64; 3]> = (0..len).map(|k| [lo[k], mid[k], hi[k]]).collect();
+        assert_eq!(got2, want, "COR-01 fused mul_add_terms into forward({len})");
+    };
+
+    // Exact audit reproducer: all-MAX operands, Minus into forward.
+    let plan = SpectrumPlan::cpu64(8, Bound::Signed(170), &SERIAL).unwrap();
+    check_case(&plan, &[1, 1], &[u64::MAX, u64::MAX], &[u64::MAX, 1], &[BatchTerm { a: 0, b: 0, shift: 0, minus: true }]);
+    check_case(&plan, &[u64::MAX; 4], &[u64::MAX; 4], &[u64::MAX; 3], &[BatchTerm { a: 0, b: 0, shift: 0, minus: false }]);
+
+    for (round, len) in [12usize, 16, 64, 135, 300].into_iter().enumerate() {
+        let t = [SERIAL, ON_POOL, SERIAL.with_twist_run(16)][round % 3];
+        let plan = SpectrumPlan::cpu64(len, Bound::Signed(176), &t).unwrap();
+        let l = (len / 4).max(1);
+        let a: Vec<u64> = (0..len).map(|_| rng.gen::<u64>()).collect();
+        let b: Vec<u64> = (0..l).map(|_| rng.gen::<u64>() >> 10).collect();
+        let c: Vec<u64> = (0..l).map(|_| rng.gen::<u64>() >> 10).collect();
+        // Exercise 1, 2, and 11 (> TERMS_BATCH = 8) terms, plain + shifted + Minus + Plus.
+        let one_minus = vec![BatchTerm { a: 0, b: 1, shift: 0, minus: true }];
+        let two_mixed = vec![
+            BatchTerm { a: 0, b: 1, shift: 0, minus: true },
+            BatchTerm { a: 1, b: 0, shift: 64 * (l / 2) as u64 + 7, minus: false },
+        ];
+        let eleven: Vec<BatchTerm> = (0..11)
+            .map(|j| BatchTerm {
+                a: j % 2,
+                b: (j / 2) % 2,
+                shift: if j % 3 == 0 { 0 } else { 64 * (j % (l + 1)) as u64 + (j as u64 % 5) },
+                minus: j % 2 == 0,
+            })
+            .collect();
+        check_case(&plan, &a, &b, &c, &one_minus);
+        check_case(&plan, &a, &b, &c, &two_mixed);
+        check_case(&plan, &a, &b, &c, &eleven);
+    }
+}
+
+// COR-02: overflowing `a + b - 1` returns `Err(TooLarge)` and `takes()` returns `false` without wrapping.
+#[test]
+fn test_overflowing_product_and_convolution_lengths_error() {
+    let bad = [(usize::MAX, 1), (1, usize::MAX), (usize::MAX, 2), (usize::MAX / 2 + 2, usize::MAX / 2 + 2), (usize::MAX, usize::MAX)];
+    for (a, b) in bad {
+        let shape = Shape::Linear { a, b };
+        assert!(matches!(Product::new(a, b, &SERIAL), Err(NttError::TooLarge { .. })), "Product::new({a}, {b})");
+        assert!(matches!(Product::table_len(a, b, &SERIAL), Err(NttError::TooLarge { .. })), "Product::table_len({a}, {b})");
+        assert!(matches!(Convolution::cpu32(shape, &SERIAL), Err(NttError::TooLarge { .. })), "Convolution::cpu32({a}, {b})");
+        assert!(matches!(Convolution::cpu64(shape, &SERIAL), Err(NttError::TooLarge { .. })), "Convolution::cpu64({a}, {b})");
+        assert!(matches!(Convolution::table_len32(shape), Err(NttError::TooLarge { .. })), "Convolution::table_len32({a}, {b})");
+        assert!(matches!(Convolution::table_len64(shape), Err(NttError::TooLarge { .. })), "Convolution::table_len64({a}, {b})");
+        assert!(dev::ntt_product_scratch_len(a, b, &SERIAL).is_err(), "ntt_product_scratch_len({a}, {b})");
+    }
+    let prod = Product::new(4, 4, &SERIAL).unwrap();
+    assert!(!prod.takes(usize::MAX, 2) && !prod.takes(2, usize::MAX) && !prod.takes(usize::MAX, usize::MAX));
+    for conv in [Convolution::cpu32(Shape::Linear { a: 4, b: 4 }, &SERIAL).unwrap(), Convolution::cpu64(Shape::Linear { a: 4, b: 4 }, &SERIAL).unwrap()] {
+        assert!(!conv.takes(usize::MAX, 2) && !conv.takes(2, usize::MAX) && !conv.takes(usize::MAX, usize::MAX));
+        assert!(conv.takes(0, usize::MAX) && conv.takes(usize::MAX, 0));
+    }
+}
+
+// COR-03: 60-bit planner respects the target's address-space `MAX_SIZE64` limit.
+#[test]
+fn test_size64_respects_address_space_limit() {
+    assert!(MAX_SIZE64.checked_mul(6 * core::mem::size_of::<u64>()).is_some_and(|bytes| bytes <= isize::MAX as usize));
+    assert!(ntt_size64(MAX_SIZE64 + 1, 1).is_err());
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert!(ntt_size64(50_000_000, 1).is_err());
+        assert!(matches!(Convolution::cpu64(Shape::Cyclic { n: 45 << 24 }, &SERIAL), Err(NttError::TooLarge { .. })));
+        assert!(matches!(SpectrumPlan::cpu64(50_000_000, Bound::Terms(1), &SERIAL), Err(NttError::TooLarge { .. })));
+    }
+}
+
+// COR-04, audit:66, and reach saturation: degree renormalization, fresh fold, `invert_band`
+// overflow check, `reach` saturation, and `Term.limbs: u64` exact modulo reduction.
+#[test]
+fn test_spectrum_deg_reach_band_and_large_shift_bounds() {
+    let refused = |what: &str, f: &mut dyn FnMut()| {
+        assert!(!cfg!(panic = "unwind") || std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err(), "{what} was not refused");
+    };
+    for pool in [true, false] {
+        for t in [SERIAL, ON_POOL] {
+            let bound = Bound::Bits(128);
+            let plan = if pool { SpectrumPlan::cpu32(8, bound, &t) } else { SpectrumPlan::cpu64(8, bound, &t) }.unwrap();
+            let w = plan.spectrum_len();
+
+            // 1. 35x square() of [1] stays exact (reproduces COR-04a).
+            let mut sbuf = vec![0u64; w];
+            let mut s = plan.forward(&[1], &mut sbuf);
+            for _ in 0..35 {
+                s.square();
+            }
+            let (mut lo, mut mid, mut hi) = ([0u64; 8], [0u64; 8], [0u64; 8]);
+            plan.invert(s, &mut lo, &mut mid, &mut hi).unwrap();
+            assert_eq!(lo[0], 1, "35x square of 1 pool={pool}");
+            assert!(lo[1..].iter().all(|&v| v == 0) && mid == [0; 8] && hi == [0; 8]);
+
+            // 2. Non-trivial value crossing `DEG_CAP` triggers `Scale32`/`Scale64` and stays exact.
+            let val = [0x1234_5678_9abc_def0u64, 42];
+            let (mut ba, mut bone, mut bval, mut bacc) = (vec![0u64; w], vec![0u64; w], vec![0u64; w], vec![0u64; w]);
+            let mut a = plan.forward(&[1], &mut ba);
+            let one = plan.forward(&[1], &mut bone);
+            let y = plan.forward(&val, &mut bval);
+            for _ in 0..30 {
+                a.square(); // deg = 2^30 - 1
+            }
+            a.mul_assign(&y); // deg = 2^30 == DEG_CAP
+            // Also test fresh fold (`into = 0`) when `x.deg + y.deg + 1 > DEG_CAP` in `mul_add` & `mul_add_terms`.
+            let mut acc = plan.zeroed(&mut bacc);
+            acc.mul_add(&a, &one);
+            let (mut lo, mut mid, mut hi) = ([0u64; 8], [0u64; 8], [0u64; 8]);
+            plan.invert(acc, &mut lo, &mut mid, &mut hi).unwrap();
+            assert_eq!((lo[0], lo[1], lo[2], mid, hi), (val[0], val[1], 0, [0; 8], [0; 8]), "fresh fold mul_add pool={pool}");
+
+            let mut acc = plan.zeroed(&mut bacc);
+            acc.mul_add_terms(&[(&a, &one, 0, Sign::Plus), (&one, &y, 64, Sign::Plus)]);
+            let (mut lo, mut mid, mut hi) = ([0u64; 8], [0u64; 8], [0u64; 8]);
+            plan.invert(acc, &mut lo, &mut mid, &mut hi).unwrap();
+            assert_eq!(lo[0], val[0], "fresh fold mul_add_terms[0] pool={pool}");
+            assert_eq!(lo[1], val[1].wrapping_add(val[0]), "fresh fold mul_add_terms[1] pool={pool}");
+            assert_eq!(lo[2], val[1], "fresh fold mul_add_terms[2] pool={pool}");
+            assert!(mid[0] == 0 && mid[1] == (val[1].checked_add(val[0]).is_none() as u64) && mid[2] == 0);
+
+            // Now cross DEG_CAP in `pointwise` (`new_deg = 2^30 + 1 > DEG_CAP`) -> Scale32/Scale64!
+            a.mul_assign(&one);
+            a.square();
+            let (mut lo, mut mid, mut hi) = ([0u64; 8], [0u64; 8], [0u64; 8]);
+            plan.invert(a, &mut lo, &mut mid, &mut hi).unwrap();
+            let want = coefficient_sums(&val, &val, None);
+            for k in 0..8 {
+                assert_eq!([lo[k], mid[k], hi[k]], want.get(k).copied().unwrap_or([0; 3]), "Scale32/64 pool={pool} k={k}");
+            }
+
+            // 3. `invert_band` overflow check (COR-04b).
+            refused("invert_band from=usize::MAX len=1", &mut || {
+                let mut buf = vec![0u64; w];
+                let s = plan.forward(&[1], &mut buf);
+                let (mut lo, mut mid, mut hi) = ([0u64; 1], [0u64; 1], [0u64; 1]);
+                let _ = plan.invert_band(s, usize::MAX, &mut lo, &mut mid, &mut hi);
+            });
+            refused("invert_band from=usize::MAX len=0", &mut || {
+                let mut buf = vec![0u64; w];
+                let s = plan.forward(&[1], &mut buf);
+                let _ = plan.invert_band(s, usize::MAX, &mut [], &mut [], &mut []);
+            });
+
+            // 4. `reach` saturation across mul_add_shifted, square, mul_assign, mul_add_terms (COR-04c).
+            let mut bacc = vec![0u64; w];
+            let mut acc = plan.zeroed(&mut bacc);
+            acc.mul_add_shifted(&one, &one, u64::MAX, Sign::Plus);
+            acc.square();
+            acc.mul_assign(&one);
+            acc.mul_add_terms(&[(&one, &one, u64::MAX, Sign::Plus), (&one, &one, u64::MAX, Sign::Minus)]);
+            refused("invert saturated reach", &mut || {
+                let mut bacc2 = vec![0u64; w];
+                let mut acc2 = plan.zeroed(&mut bacc2);
+                acc2.mul_add_shifted(&one, &one, u64::MAX, Sign::Plus);
+                acc2.square();
+                let (mut lo, mut mid, mut hi) = ([0u64; 8], [0u64; 8], [0u64; 8]);
+                let _ = plan.invert(acc2, &mut lo, &mut mid, &mut hi);
+            });
+        }
+    }
+
+    // 5. audit:66: `Term.limbs: u64` reduces `limbs % n` in `u64` without clamping to `u32::MAX` on 32-bit.
+    // On n = 12 (non-power-of-two): `(2^32 + 5) % 12 == 9`, whereas `u32::MAX % 12 == 3`.
+    let plan = SpectrumPlan::cpu64(12, Bound::Terms(4), &SERIAL).unwrap();
+    let w = plan.spectrum_len();
+    let (mut bx, mut b1, mut b2) = (vec![0u64; w], vec![0u64; w], vec![0u64; w]);
+    let x = plan.forward(&[7, 13], &mut bx);
+    let mut big = plan.zeroed(&mut b1);
+    let mut small = plan.zeroed(&mut b2);
+    let limbs = (1u64 << 32) + 5;
+    big.mul_add_shifted(&x, &x, limbs * 64 + 11, Sign::Plus);
+    small.mul_add_shifted(&x, &x, (limbs % 12) * 64 + 11, Sign::Plus);
+    assert_eq!(big.words(), small.words(), "large 64-bit limb shift must reduce modulo n without u32 clamp");
+}
+
+// COR-05 & OPT-06: empty operands zero outputs cleanly on both CPU tiers, linear and cyclic.
+#[test]
+fn test_empty_operands_in_convolutions() {
+    let refused = |what: &str, f: &mut dyn FnMut()| {
+        assert!(!cfg!(panic = "unwind") || std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err(), "{what} was not refused");
+    };
+    for shape in [Shape::Linear { a: 1, b: 1 }, Shape::Linear { a: 7, b: 3 }, Shape::Cyclic { n: 16 }] {
+        for t in [SERIAL, ON_POOL] {
+            for conv in [Convolution::cpu32(shape, &t).unwrap(), Convolution::cpu64(shape, &t).unwrap()] {
+                let len = conv.len();
+                let mut scratch = vec![DIRTY; conv.scratch_len()];
+                if matches!(shape, Shape::Linear { a: 1, b: 1 }) {
+                    assert!(conv.takes(0, 2) && conv.takes(2, 0));
+                }
+                for (x, y) in [(&[][..], &[3u64, 4][..]), (&[3u64, 4][..], &[][..]), (&[][..], &[][..])] {
+                    let (mut lo, mut mid, mut hi) = (vec![DIRTY; len], vec![DIRTY; len], vec![DIRTY; len]);
+                    conv.mul(x, y, &mut lo, &mut mid, &mut hi, &mut scratch).unwrap();
+                    assert!(lo.iter().all(|&v| v == 0) && mid.iter().all(|&v| v == 0) && hi.iter().all(|&v| v == 0), "empty mul {shape:?}");
+                }
+                let (mut lo, mut mid, mut hi) = (vec![DIRTY; len], vec![DIRTY; len], vec![DIRTY; len]);
+                conv.sqr(&[], &mut lo, &mut mid, &mut hi, &mut scratch).unwrap();
+                assert!(lo.iter().all(|&v| v == 0) && mid.iter().all(|&v| v == 0) && hi.iter().all(|&v| v == 0), "empty sqr {shape:?}");
+
+                // Output & scratch length assertions still fire on empty operands.
+                refused("short output on empty mul", &mut || {
+                    let (mut lo, mut mid, mut hi) = (vec![0u64; len - 1], vec![0u64; len], vec![0u64; len]);
+                    let _ = conv.mul(&[], &[1], &mut lo, &mut mid, &mut hi, &mut scratch);
+                });
+                if conv.scratch_len() > 0 {
+                    refused("short scratch on empty mul", &mut || {
+                        let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
+                        let mut short = vec![0u64; conv.scratch_len() - 1];
+                        let _ = conv.mul(&[], &[1], &mut lo, &mut mid, &mut hi, &mut short);
+                    });
+                }
+            }
+        }
+    }
+}
+
+// COR-06: `SpectrumPlan` identity checks include `min_len` and `bound`, even when physical prime sizes match.
+#[test]
+fn test_spectra_plan_key_rejects_mismatched_len_or_bound() {
+    let refused = |what: &str, f: &mut dyn FnMut()| {
+        assert!(!cfg!(panic = "unwind") || std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err(), "{what} was not refused");
+    };
+    for pool in [true, false] {
+        let p1 = if pool { SpectrumPlan::cpu32(100, Bound::Bits(100), &SERIAL) } else { SpectrumPlan::cpu64(100, Bound::Bits(100), &SERIAL) }.unwrap();
+        let p2 = if pool { SpectrumPlan::cpu32(120, Bound::Bits(100), &SERIAL) } else { SpectrumPlan::cpu64(120, Bound::Bits(100), &SERIAL) }.unwrap();
+        let p3 = if pool { SpectrumPlan::cpu32(100, Bound::Signed(140), &SERIAL) } else { SpectrumPlan::cpu64(100, Bound::Signed(140), &SERIAL) }.unwrap();
+        assert_eq!(plan_primes(&p1), plan_primes(&p2), "test setup expects identical prime sizes for min_len test");
+        assert_eq!(plan_primes(&p1), plan_primes(&p3), "test setup expects identical prime sizes for bound test");
+        let w = p1.spectrum_len();
+        refused("invert with different min_len", &mut || {
+            let mut b = vec![0u64; w];
+            let s = p1.forward(&[1], &mut b);
+            let (mut lo, mut mid, mut hi) = (vec![0u64; 100], vec![0u64; 100], vec![0u64; 100]);
+            let _ = p2.invert(s, &mut lo, &mut mid, &mut hi);
+        });
+        refused("invert with different bound", &mut || {
+            let mut b = vec![0u64; w];
+            let s = p1.forward(&[1], &mut b);
+            let (mut lo, mut mid, mut hi) = (vec![0u64; 100], vec![0u64; 100], vec![0u64; 100]);
+            let _ = p3.invert(s, &mut lo, &mut mid, &mut hi);
+        });
+        refused("mul_add with different min_len", &mut || {
+            let (mut b1, mut b2) = (vec![0u64; w], vec![0u64; w]);
+            let s1 = p1.forward(&[1], &mut b1);
+            p2.zeroed(&mut b2).mul_add(&s1, &s1);
+        });
+        refused("mul_add with different bound", &mut || {
+            let (mut b1, mut b3) = (vec![0u64; w], vec![0u64; w]);
+            let s1 = p1.forward(&[1], &mut b1);
+            p3.zeroed(&mut b3).mul_add(&s1, &s1);
+        });
+    }
+}
+
+// COR-07: `SpectrumPlan::forward` rejects non-empty input when `min_len == 0` and accepts `&[]`.
+#[test]
+fn test_zero_len_spectrum_plan_forward_contract() {
+    let refused = |what: &str, f: &mut dyn FnMut()| {
+        assert!(!cfg!(panic = "unwind") || std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err(), "{what} was not refused");
+    };
+    for plan in [SpectrumPlan::cpu32(0, Bound::Bits(64), &SERIAL).unwrap(), SpectrumPlan::cpu64(0, Bound::Bits(64), &SERIAL).unwrap()] {
+        let mut buf = vec![0u64; plan.spectrum_len()];
+        let s = plan.forward(&[], &mut buf);
+        plan.invert(s, &mut [], &mut [], &mut []).unwrap();
+        refused("forward(&[42]) on 0-len plan", &mut || {
+            let mut buf = vec![0u64; plan.spectrum_len()];
+            let _ = plan.forward(&[42], &mut buf);
+        });
+    }
+}
+
+// COR-10: a 1-thread rayon pool stays off the pool (`on_pool == false`) even when a floor is reached.
+#[cfg(feature = "std")]
+#[test]
+fn test_one_thread_pool_stays_off_pool() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        pool.install(|| {
+            assert!(!placed(Some(0), 1, &SERIAL, |t| t.on_pool), "1-thread pool set on_pool = true");
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        assert_eq!(rayon::current_num_threads(), 1);
+        rayon::scope(|_| {
+            assert!(!placed(Some(0), 1, &SERIAL, |t| t.on_pool), "1-thread wasm pool set on_pool = true");
+        });
+    }
+}
+
+// COR-11: signed `ScaledCrt32::limbs` and `ScaledCrt64::limbs` agree with bulk signed CRT.
+#[test]
+fn test_signed_scaled_crt_limbs_match_bulk() {
+    let mut rng = StdRng::seed_from_u64(0xc011);
+    // Test 5-prime and 6-prime 30-bit signed CRT.
+    for (sizes, bits) in [(ntt_sizes32(64, 4).unwrap(), 145u32), (cyclic32(128, Bound::Signed(176)).unwrap(), 176u32)] {
+        let crt = CRT32.scaled(&sizes).signed(bits);
+        let k = sizes.cnt;
+        let len = 32;
+        let res_vecs: Vec<Vec<u32>> = (0..k).map(|j| {
+            let p = NTT_POOL[sizes.primes[j]];
+            (0..len).map(|i| match i {
+                0 => 0,
+                1 => 1,
+                2 => p - 1,
+                3 => p - 2,
+                _ => rng.gen_range(0..p),
+            }).collect()
+        }).collect();
+        let res_refs: Vec<&[u32]> = res_vecs.iter().map(|v| v.as_slice()).collect();
+        let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
+        crt.crt(&res_refs, &mut lo, &mut mid, &mut hi, &SERIAL);
+        for i in 0..len {
+            let r: Vec<u32> = (0..k).map(|j| res_vecs[j][i]).collect();
+            assert_eq!(crt.limbs(&r), [lo[i], mid[i], hi[i]], "ScaledCrt32::limbs signed ({k} primes, i={i})");
+        }
+    }
+    // Test 60-bit signed CRT.
+    let crt64 = CRT64.scaled(64).signed(176);
+    let len = 32;
+    let res64: [Vec<u64>; 3] = core::array::from_fn(|j| {
+        let p = NTT_PRIMES64[j];
+        (0..len).map(|i| match i {
+            0 => 0,
+            1 => 1,
+            2 => p - 1,
+            3 => p - 2,
+            _ => rng.gen_range(0..p),
+        }).collect()
+    });
+    let (mut lo, mut mid, mut hi) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
+    crt64.crt([&res64[0], &res64[1], &res64[2]], &mut lo, &mut mid, &mut hi);
+    for i in 0..len {
+        assert_eq!(crt64.limbs([res64[0][i], res64[1][i], res64[2][i]]), [lo[i], mid[i], hi[i]], "ScaledCrt64::limbs signed (i={i})");
+    }
+}
+
+// COR-14: `cyclic32` and `cyclic64` agree on error precedence (`TooLarge` before `NotASize`).
+#[test]
+fn test_cyclic_error_precedence_parity() {
+    assert!(matches!(cyclic32(11, Bound::Bits(190)), Err(NttError::TooLarge { .. })));
+    assert!(matches!(cyclic64(11, Bound::Bits(190)), Err(NttError::TooLarge { .. })));
+    assert!(matches!(cyclic32(11, Bound::Terms(1)), Err(NttError::NotASize { n: 11 })));
+    assert!(matches!(cyclic64(11, Bound::Terms(1)), Err(NttError::NotASize { n: 11 })));
+}
+
+// COR-15: safe `dev` transforms, convolutions, and table builders validate sizes, table coverage,
+// and slice bounds in release (not just debug), without poisoning global caches.
+#[test]
+fn test_dev_entry_points_validate_in_release() {
+    let refused = |what: &str, f: &mut dyn FnMut()| {
+        assert!(!cfg!(panic = "unwind") || std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err(), "{what} was not refused");
+    };
+
+    // Short 30-bit twiddle table (16 points) passed to 32-point transforms & convolutions.
+    let mut tw_buf16 = vec![0u64; 16];
+    let tw16 = SliceNTTTwidles::<P1>::build(&mut tw_buf16);
+    refused("dev::ntt32 short table", &mut || dev::ntt32::<P1, NTTForward>(&mut [0u32; 32], &tw16, &SERIAL));
+    refused("dev::transform32 short table", &mut || dev::transform32::<P1, NTTForward>(&mut [0u32; 32], &tw16, &SERIAL));
+    refused("dev::ntt_one_lane short table", &mut || dev::ntt_one_lane::<P1, NTTForward>(&mut [0u32; 32], &tw16, &SERIAL));
+    refused("dev::ntt_convolution32 short table", &mut || {
+        dev::ntt_convolution32::<P1>(&[1; 8], &[1; 8], &mut [0u32; 32], &tw16, &mut [0u32; 32], &SERIAL);
+    });
+    refused("dev::ntt_sqr_convolution32 short table", &mut || {
+        dev::ntt_sqr_convolution32::<P1>(&[1; 8], &mut [0u32; 32], &tw16, &SERIAL);
+    });
+
+    // Non-smooth (len 11) and unsupported radix-7 (len 14) on 30-bit transforms even with oversized valid table.
+    let mut tw_buf64 = vec![0u64; 64];
+    let tw64 = SliceNTTTwidles::<P1>::build(&mut tw_buf64);
+    for bad_len in [11usize, 14] {
+        refused("dev::ntt32 bad len", &mut || dev::ntt32::<P1, NTTForward>(&mut vec![0u32; bad_len], &tw64, &SERIAL));
+        refused("dev::transform32 bad len", &mut || dev::transform32::<P1, NTTForward>(&mut vec![0u32; bad_len], &tw64, &SERIAL));
+        refused("dev::ntt_one_lane bad len", &mut || dev::ntt_one_lane::<P1, NTTForward>(&mut vec![0u32; bad_len], &tw64, &SERIAL));
+    }
+
+    // Short 60-bit twiddle table (16 points) and invalid len (11) & oversized `a_buf` under `fills64`.
+    let mut tw64_buf16 = vec![0u64; 32];
+    let tw64_16 = SliceNTTTwidles64::<Q1>::build(&mut tw64_buf16);
+    refused("dev::ntt64 short table", &mut || dev::ntt64::<Q1, NTTForward>(&mut [0u64; 32], &tw64_16, &SERIAL));
+    refused("dev::ntt64_reduced short table", &mut || dev::ntt64_reduced::<Q1, NTTForward>(&mut [0u64; 32], &tw64_16));
+    refused("dev::ntt_convolution64 short table", &mut || {
+        dev::ntt_convolution64::<Q1>(&[1; 8], &[1; 8], &mut [0u64; 32], &tw64_16, &mut [0u64; 32], &SERIAL);
+    });
+    refused("dev::ntt_sqr_convolution64 short table", &mut || {
+        dev::ntt_sqr_convolution64::<Q1>(&[1; 8], &mut [0u64; 32], &tw64_16, &SERIAL);
+    });
+    refused("dev::ntt64 bad len 11", &mut || dev::ntt64::<Q1, NTTForward>(&mut [0u64; 11], &tw64_16, &SERIAL));
+    refused("dev::ntt64_reduced bad len 11", &mut || dev::ntt64_reduced::<Q1, NTTForward>(&mut [0u64; 11], &tw64_16));
+    refused("dev::ntt_convolution64 oversized a under fills64", &mut || {
+        dev::ntt_convolution64::<Q1>(&[1; 17], &[1; 4], &mut [0u64; 16], &tw64_16, &mut [0u64; 16], &SERIAL);
+    });
+    refused("dev::ntt_sqr_convolution64 oversized a under fills64", &mut || {
+        dev::ntt_sqr_convolution64::<Q1>(&[1; 17], &mut [0u64; 16], &tw64_16, &SERIAL);
+    });
+
+    // Table builders reject invalid sizes and odd buffer lengths.
+    refused("SliceNTTTwidles::build(0)", &mut || { let _ = SliceNTTTwidles::<P1>::build(&mut []); });
+    refused("SliceNTTTwidles::build(11)", &mut || { let _ = SliceNTTTwidles::<P1>::build(&mut [0u64; 11]); });
+    refused("SliceNTTTwidles::build(14)", &mut || { let _ = SliceNTTTwidles::<P1>::build(&mut [0u64; 14]); });
+    refused("SliceNTTTwidles64::build(11)", &mut || { let _ = SliceNTTTwidles64::<Q1>::build(&mut [0u64; 22]); });
+    refused("SliceNTTTwidles64::build odd buf", &mut || { let _ = SliceNTTTwidles64::<Q1>::build(&mut [0u64; 3]); });
+
+    // Dynamic caches validate BEFORE locking so panics never poison the global `RwLock` caches.
+    #[cfg(feature = "std")]
+    {
+        refused("dyn_ntt_table32(0)", &mut || drop(dev::dyn_ntt_table32::<P1>(0)));
+        refused("dyn_ntt_table32(11)", &mut || drop(dev::dyn_ntt_table32::<P1>(11)));
+        refused("dyn_ntt_table32(14)", &mut || drop(dev::dyn_ntt_table32::<P1>(14)));
+        refused("dyn_ntt_table64(0)", &mut || drop(dev::dyn_ntt_table64::<Q1>(0)));
+        refused("dyn_ntt_table64(11)", &mut || drop(dev::dyn_ntt_table64::<Q1>(11)));
+        // Valid calls immediately after must succeed (caches unpoisoned).
+        let _ = dev::dyn_ntt_table32::<P1>(16);
+        let _ = dev::dyn_ntt_table64::<Q1>(16);
+    }
+
+    // `dev::ntt_product_scratch_len` and `dev::ntt_product` handle empty operands and reject oversized outputs.
+    assert_eq!(dev::ntt_product_scratch_len(0, 5, &SERIAL), Ok(0));
+    assert_eq!(dev::ntt_product_scratch_len(5, 0, &SERIAL), Ok(0));
+    assert_eq!(dev::ntt_product_scratch_len(0, 0, &SERIAL), Ok(0));
+    #[cfg(feature = "std")]
+    {
+        dev::ntt_product(&[], Some(&[3, 4]), &mut [], &mut [], &mut [], &mut [], &SERIAL).unwrap();
+        dev::ntt_product(&[3, 4], Some(&[]), &mut [], &mut [], &mut [], &mut [], &SERIAL).unwrap();
+        dev::ntt_product(&[], None, &mut [], &mut [], &mut [], &mut [], &SERIAL).unwrap();
+        refused("dev::ntt_product non-empty output for empty input", &mut || {
+            let (mut lo, mut mid, mut hi) = ([0u64; 4], [0u64; 4], [0u64; 4]);
+            let _ = dev::ntt_product(&[], Some(&[3, 4]), &mut lo, &mut mid, &mut hi, &mut [], &SERIAL);
+        });
+        refused("dev::ntt_product oversized output", &mut || {
+            let mut scratch = vec![0u64; dev::ntt_product_scratch_len(2, 2, &SERIAL).unwrap()];
+            let (mut lo, mut mid, mut hi) = ([0u64; 5], [0u64; 5], [0u64; 5]);
+            let _ = dev::ntt_product(&[1, 2], Some(&[3, 4]), &mut lo, &mut mid, &mut hi, &mut scratch, &SERIAL);
+        });
+        refused("dev::ntt_product mismatched output lengths", &mut || {
+            let mut scratch = vec![0u64; dev::ntt_product_scratch_len(2, 2, &SERIAL).unwrap()];
+            let (mut lo, mut mid, mut hi) = ([0u64; 3], [0u64; 2], [0u64; 3]);
+            let _ = dev::ntt_product(&[1, 2], Some(&[3, 4]), &mut lo, &mut mid, &mut hi, &mut scratch, &SERIAL);
+        });
+    }
+}
+
+// COR-16: 6-prime search accepts feasible 6-prime bounds (exact audit reproducer at n = 65)
+// and holds every `Bound::Bits(178)` and `Bound::Signed(177)` across all lengths.
+#[test]
+fn test_six_prime_search_holds_feasible_bounds() {
+    let t = Tuning::preset(1);
+    let plan32 = SpectrumPlan::cpu32(65, Bound::Terms(2_131_415_722_463_294), &t).unwrap();
+    let plan64 = SpectrumPlan::cpu64(65, Bound::Terms(30), &t).unwrap();
+    let x = vec![u64::MAX; 30];
+    let mut b32 = vec![0u64; 2 * plan32.spectrum_len()];
+    let (s32x, s32a) = b32.split_at_mut(plan32.spectrum_len());
+    let sx = plan32.forward(&x, s32x);
+    let mut acc = plan32.zeroed(s32a);
+    acc.mul_add(&sx, &sx);
+    let (mut lo32, mut mid32, mut hi32) = (vec![0u64; 65], vec![0u64; 65], vec![0u64; 65]);
+    plan32.invert(acc, &mut lo32, &mut mid32, &mut hi32).unwrap();
+
+    let mut b64 = vec![0u64; 2 * plan64.spectrum_len()];
+    let (s64x, s64a) = b64.split_at_mut(plan64.spectrum_len());
+    let sx = plan64.forward(&x, s64x);
+    let mut acc = plan64.zeroed(s64a);
+    acc.mul_add(&sx, &sx);
+    let (mut lo64, mut mid64, mut hi64) = (vec![0u64; 65], vec![0u64; 65], vec![0u64; 65]);
+    plan64.invert(acc, &mut lo64, &mut mid64, &mut hi64).unwrap();
+    assert_eq!((lo32, mid32, hi32), (lo64, mid64, hi64));
+
+    for n in [0usize, 1, 65, 129, 257, 1025, 7_077_889, 9_437_185, 10_485_761, NTT_MAX_LEN] {
+        assert!(sizes32_holding(n, Bound::Bits(178)).is_some(), "Bound::Bits(178) rejected at {n}");
+        assert!(sizes32_holding(n, Bound::Signed(177)).is_some(), "Bound::Signed(177) rejected at {n}");
+    }
+}
+
+// COR-17: spectrum batch placement work estimate saturates instead of overflowing `usize`
+// on both 30-bit and 60-bit CPU tiers.
+#[test]
+fn test_spectrum_batch_work_estimate_saturates() {
+    let plan = SpectrumPlan::cpu64(8, Bound::Bits(25), &Tuning::preset(1)).unwrap();
+    let mut buf = vec![0u64; plan.spectrum_len()];
+    let one = plan.forward(&[1], &mut buf);
+    // Exact 65,536-term audit count saturates on 32-bit (`wasm32`) without overflow panic.
+    let many: Vec<_> = (0..65_536).map(|_| (&one, &one, 0u64, Sign::Plus)).collect();
+    let w64 = super::spectrum::terms_work64(65_536, &many);
+    let w32 = super::spectrum::terms_work32(65_536 * 5, &many);
+    #[cfg(target_pointer_width = "32")]
+    assert_eq!((w64, w32), (usize::MAX, usize::MAX));
+    #[cfg(target_pointer_width = "64")]
+    assert!(w64 == 65_536 * 65_536 && w32 == 65_536 * (65_536 * 5 / 5));
+
+    // Also verify saturation on 64-bit targets using huge point counts.
+    let few = [(&one, &one, 0u64, Sign::Plus); 8];
+    assert_eq!(super::spectrum::terms_work64(usize::MAX / 2, &few), usize::MAX);
+    assert_eq!(super::spectrum::terms_work32(usize::MAX, &few), usize::MAX);
+    let shifted = [(&one, &one, 64u64, Sign::Plus); 8];
+    assert_eq!(super::spectrum::terms_work64(usize::MAX / 2, &shifted), usize::MAX);
+    assert_eq!(super::spectrum::terms_work32(usize::MAX, &shifted), usize::MAX);
+}
+
+// End-to-end COR-17: 65,536 copies of `[1] * [1]` into a 65,536-point 60-bit spectrum (release).
+#[test]
+#[cfg_attr(debug_assertions, ignore = "takes minutes unoptimised: run with --release")]
+fn test_spectrum_65536_term_batch_runs_cleanly() {
+    let plan = SpectrumPlan::cpu64(65_536, Bound::Bits(25), &Tuning::preset(1)).unwrap();
+    let w = plan.spectrum_len();
+    let (mut b1, mut b2) = (vec![0u64; w], vec![0u64; w]);
+    let one = plan.forward(&[1], &mut b1);
+    let mut acc = plan.zeroed(&mut b2);
+    let terms: Vec<_> = (0..65_536).map(|_| (&one, &one, 0u64, Sign::Plus)).collect();
+    acc.mul_add_terms(&terms);
+    let (mut lo, mut mid, mut hi) = (vec![0u64; 1], vec![0u64; 1], vec![0u64; 1]);
+    plan.invert_band(acc, 0, &mut lo, &mut mid, &mut hi).unwrap();
+    assert_eq!((lo[0], mid[0], hi[0]), (65_536, 0, 0));
 }

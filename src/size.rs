@@ -128,9 +128,15 @@ const fn found32(n: usize) -> ([(u64, usize, usize); NTT_POOL_CNT], usize) {
     (found, cnt)
 }
 
-// The most points a plan for n coefficients has, whatever its bound: `sizes32_holding` takes some five
-// primes or the six cheapest, so the five largest sizes or those six. `None` where fewer than five primes
-// have a size.
+// Non-cheapest six-prime subsets are considered only while their points stay within this slope
+// (without consulting `POINTS32.1`, keeping the compile-time bound proof non-circular).
+const fn six_prime_cap(n: usize) -> usize {
+    n.saturating_mul(POINTS32.0)
+}
+
+// The most points a plan for n coefficients has, whatever its bound: `sizes32_holding` takes any five
+// primes, the six cheapest, or another six within `six_prime_cap(n)`. `None` where fewer than five
+// primes have a size.
 const fn most_points32(n: usize) -> Option<usize> {
     let (found, cnt) = found32(n);
     if cnt < NTT_MIN_PRIMES {
@@ -150,10 +156,26 @@ const fn most_points32(n: usize) -> Option<usize> {
         five += found[most].1;
         round += 1;
     }
-    let (mut six, mut at) = (0, 0);
-    while cnt >= NTT_MAX_PRIMES && at < NTT_MAX_PRIMES {
-        six += found[at].1;
-        at += 1;
+    let mut six = 0;
+    if cnt >= NTT_MAX_PRIMES {
+        let cap = six_prime_cap(n);
+        let cheapest_six = (1u32 << NTT_MAX_PRIMES) - 1;
+        let mut mask = 0u32;
+        while mask < (1u32 << cnt) {
+            if mask.count_ones() as usize == NTT_MAX_PRIMES {
+                let (mut pts, mut at) = (0, 0);
+                while at < cnt {
+                    if (mask >> at) & 1 == 1 {
+                        pts += found[at].1;
+                    }
+                    at += 1;
+                }
+                if (mask == cheapest_six || pts <= cap) && pts > six {
+                    six = pts;
+                }
+            }
+            mask += 1;
+        }
     }
     Some(if six > five { six } else { five })
 }
@@ -460,16 +482,23 @@ pub(crate) fn sizes32_holding(n: usize, bound: Bound) -> Option<NttSizes> {
     if holds(&five) {
         return Some(five);
     }
-    // Otherwise the cheaper of the cheapest six and five that hold it.
-    let mut best = Some(take(0b111111)).filter(|(_, six)| six.cnt == NTT_MAX_PRIMES && holds(six));
+    // Otherwise the cheapest valid 5-prime or 6-prime subset (preferring fewer primes on cost ties).
+    // Non-cheapest 6-prime subsets are capped at `six_prime_cap(n)` so `POINTS32` stays unchanged.
+    let cap = six_prime_cap(n);
+    let cheapest_six = (1u32 << NTT_MAX_PRIMES) - 1;
+    let mut best: Option<(u64, NttSizes)> = None;
     for mask in 0u32..1 << cnt {
-        if mask.count_ones() as usize != NTT_MIN_PRIMES {
+        let ones = mask.count_ones() as usize;
+        if ones != NTT_MIN_PRIMES && ones != NTT_MAX_PRIMES {
             continue;
         }
-        let (total, five) = take(mask);
-        let better = best.as_ref().is_none_or(|(least, held)| (total, five.cnt) < (*least, held.cnt));
-        if better && holds(&five) {
-            best = Some((total, five));
+        let (total, sizes) = take(mask);
+        if ones == NTT_MAX_PRIMES && mask != cheapest_six && sizes.points() > cap {
+            continue;
+        }
+        let better = best.as_ref().is_none_or(|(least, held)| (total, sizes.cnt) < (*least, held.cnt));
+        if better && holds(&sizes) {
+            best = Some((total, sizes));
         }
     }
     best.map(|(_, sizes)| sizes)
@@ -552,13 +581,19 @@ pub(crate) fn size64_holding(n: usize, bound: Bound) -> Option<usize> {
     least_size64(n).filter(|_| bound.held_by(MODULUS64))
 }
 
+// Every 60-bit plan's tables (6 * n u64 words) must fit in one Rust slice (<= isize::MAX bytes).
+pub(crate) const MAX_SIZE64: usize = (isize::MAX as usize) / (6 * core::mem::size_of::<u64>());
+
 // The least of the 60-bit tier's sizes with n points, where there is one.
 const fn least_size64(n: usize) -> Option<usize> {
     let (mut least, mut part): (Option<usize>, usize) = (None, 0);
     while part < NTT_ODD_PARTS64.len() {
         let twos = least_twos(n, NTT_ODD_PARTS64[part]);
         let size = match 1usize.checked_shl(twos) {
-            Some(two) if twos as usize <= NTT_MAX_TWOS64 => NTT_ODD_PARTS64[part].checked_mul(two),
+            Some(two) if twos as usize <= NTT_MAX_TWOS64 => match NTT_ODD_PARTS64[part].checked_mul(two) {
+                Some(size) if size <= MAX_SIZE64 => Some(size),
+                _ => None,
+            },
             _ => None,
         };
         least = match (least, size) {
@@ -627,14 +662,18 @@ const _: () = {
 };
 
 pub(crate) fn cyclic64(n: usize, bound: Bound) -> Result<(), NttError> {
-    match size_parts64(n) {
-        Some((_, twos)) if twos <= NTT_MAX_TWOS64 => {}
-        _ => return Err(NttError::NotASize { n }),
-    }
     if !bound.held_by(MODULUS64) {
         return Err(NttError::TooLarge { coefficients: n, bound });
     }
-    Ok(())
+    match size_parts64(n) {
+        Some((_, twos)) if twos <= NTT_MAX_TWOS64 => {
+            if n > MAX_SIZE64 {
+                return Err(NttError::TooLarge { coefficients: n, bound });
+            }
+            Ok(())
+        }
+        _ => Err(NttError::NotASize { n }),
+    }
 }
 
 pub(crate) fn least_cyclic64(min: usize) -> Result<usize, NttError> {

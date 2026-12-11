@@ -658,14 +658,12 @@ pub(crate) fn placed<R: Send>(floor: Option<usize>, work: usize, tuning: &Tuning
 #[inline(never)]
 fn placed_past<R: Send>(tuning: &Tuning, call: impl FnOnce(&Tuning) -> R + Send) -> R {
     #[cfg(feature = "std")]
-    {
+    if rayon::current_num_threads() > 1 {
         let pooled = tuning.pooled();
         if rayon::current_thread_index().is_some() {
             return call(&pooled);
         }
-        if rayon::current_num_threads() > 1 {
-            return rayon::scope(|_| call(&pooled));
-        }
+        return rayon::scope(|_| call(&pooled));
     }
     call(tuning)
 }

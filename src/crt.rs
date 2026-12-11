@@ -1,6 +1,6 @@
 //! The CRT over the primes a product ran on: a coefficient's residues to its three limbs.
 use super::field::{
-    by_arch, typed, Flag, Off, Kernel64, Lanes, Lanes64, MAX_LANES64, mod_mul32, mod_mul64, mod_pow32, mod_pow64, Modulus, mul_wide64, NTT_ODD_PARTS, NTT_ODD_PARTS64, NTT_POOL, NTT_POOL_CNT, NTT_PRIMES64, on_lanes64, Red, Reduce, Shoup, shoup64, shoup_on, size_parts, size_parts64, splat2,
+    by_arch, typed, Flag, Off, On, Kernel64, Lanes, Lanes64, MAX_LANES64, mod_mul32, mod_mul64, mod_pow32, mod_pow64, Modulus, mul_wide64, NTT_ODD_PARTS, NTT_ODD_PARTS64, NTT_POOL, NTT_POOL_CNT, NTT_PRIMES64, on_lanes64, Red, Reduce, Shoup, shoup64, shoup_on, size_parts, size_parts64, splat2,
 };
 use super::size::{pow2_192, NttSizes, NTT_MAX_PRIMES, NTT_MIN_PRIMES};
 use core::marker::PhantomData;
@@ -198,13 +198,16 @@ pub struct ScaledCrt32 {
 
 // Digits in [0, p_j) from residues in [0, 4p_j).
 #[inline(always)]
-fn digits<const K: usize>(crt: &ScaledCrt32, r: [u32; K]) -> [u32; K] {
+fn digits<const K: usize, G: Flag>(crt: &ScaledCrt32, r: [u32; K]) -> [u32; K] {
     let mut x = r;
     let mut j = 0;
     while j < K {
         let m = Modulus::<u32>::of(crt.p[j]);
         let own = crt.k[j][j];
         let mut digit = Red::mul_wide(r[j], own.w, own.wp, &m);
+        if G::ON {
+            digit = Red::fold(Red::add(digit, crt.bias[j], &m), &m);
+        }
         let mut i = 0;
         while i < j {
             let k = crt.k[j][i];
@@ -426,16 +429,19 @@ impl ScaledCrt32 {
     #[inline(always)]
     pub fn limbs(&self, r: &[u32]) -> [u64; 3] {
         assert!(r.len() == self.cnt);
-        match self.cnt {
-            5 => {
-                let r: [u32; 5] = r.try_into().unwrap();
-                assemble(self, digits(self, r))
-            }
-            _ => {
-                let r: [u32; 6] = r.try_into().unwrap();
-                assemble(self, digits(self, r))
-            }
-        }
+        typed!(G = self.is_signed() => {
+            let limbs = match self.cnt {
+                5 => {
+                    let r: [u32; 5] = r.try_into().unwrap();
+                    assemble(self, digits::<5, G>(self, r))
+                }
+                _ => {
+                    let r: [u32; 6] = r.try_into().unwrap();
+                    assemble(self, digits::<6, G>(self, r))
+                }
+            };
+            if G::ON { sub192(limbs, self.offset) } else { limbs }
+        })
     }
 }
 
@@ -607,7 +613,11 @@ impl ScaledCrt64 {
     /// A coefficient's three limbs, low first, from its residues, each any 64-bit value.
     #[inline(always)]
     pub fn limbs(&self, r: [u64; 3]) -> [u64; 3] {
-        self.assemble(self.digits::<u64, Off>(r))
+        if self.is_signed() {
+            sub192(self.assemble(self.digits::<u64, On>(r)), self.offset)
+        } else {
+            self.assemble(self.digits::<u64, Off>(r))
+        }
     }
 
     /// Every coefficient's limbs into `lo`, `mid`, `hi` from the three primes' convolutions, in the

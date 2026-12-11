@@ -56,16 +56,66 @@ const fn root<P: NTTPrime32>(len: usize) -> u32 {
     Montgomery::<P>::ROOTS[part][twos]
 }
 
+pub(crate) fn valid_size32<P: NTTPrime32>(n: usize) -> bool {
+    size_parts(n).is_some() && (P::P as usize - 1).is_multiple_of(n)
+}
+
+pub(crate) fn valid_size64<Q: NTTPrime64>(n: usize) -> bool {
+    size_parts64(n).is_some() && (Q::P - 1).is_multiple_of(n as u64)
+}
+
+pub(crate) fn validate_ntt32<P: NTTPrime32>(n: usize, tw: &impl NTTTwidles32<P>) {
+    assert!(valid_size32::<P>(n), "{} has no transform of {n} points", P::P);
+    let (outer, core) = stages(n);
+    let (w, wp) = tw.core();
+    assert!(
+        w.len() >= core && wp.len() >= core,
+        "a 30-bit twiddle table core of ({}, {}) is too short for {n} points (core {core})",
+        w.len(),
+        wp.len()
+    );
+    for (radix, len) in outer {
+        if radix != 0 {
+            let (sw, swp) = tw.stage(radix, len);
+            let need = legs(radix, len);
+            assert!(
+                sw.len() >= need && swp.len() >= need,
+                "a radix-{radix} stage table of ({}, {}) is too short for {len} points (need {need})",
+                sw.len(),
+                swp.len()
+            );
+        }
+    }
+}
+
+pub(crate) fn validate_ntt64<Q: NTTPrime64>(n: usize, tw: &impl NTTTwidles64<Q>) {
+    assert!(valid_size64::<Q>(n), "{} has no transform of {n} points", Q::P);
+    let core = 1usize << n.trailing_zeros();
+    let odd = n / core;
+    assert!(
+        tw.blocks() == odd,
+        "a 60-bit twiddle table of {} blocks does not match {n} points ({odd} blocks)",
+        tw.blocks()
+    );
+    for block in 0..odd {
+        let have = tw.core(block).len();
+        assert!(
+            have >= core || tw.leaves(block).is_some(),
+            "a 60-bit twiddle table core of {have} roots is too short for {n} points (core {core})"
+        );
+    }
+}
+
 /// The primitive n-th root of one that `ntt32` mod P goes by. Panics where P has no transform of
 /// `n` points.
 pub fn ntt_root32<P: NTTPrime32>(n: usize) -> u32 {
-    assert!(size_parts(n).is_some() && (P::P as usize - 1).is_multiple_of(n), "{} has no transform of {n} points", P::P);
+    assert!(valid_size32::<P>(n), "{} has no transform of {n} points", P::P);
     root::<P>(n)
 }
 
 /// The same for a prime of the 60-bit tier (`ntt64`).
 pub fn ntt_root64<Q: NTTPrime64>(n: usize) -> u64 {
-    assert!(size_parts64(n).is_some() && (Q::P - 1) % n as u64 == 0, "{} has no transform of {n} points", Q::P);
+    assert!(valid_size64::<Q>(n), "{} has no transform of {n} points", Q::P);
     root64::<Q>(1, n as u64)
 }
 
@@ -227,6 +277,7 @@ pub struct SliceNTTTwidles<'t, P: NTTPrime32> {
 impl<'t, P: NTTPrime32> SliceNTTTwidles<'t, P> {
     pub fn build(buf: &'t mut [u64]) -> Self {
         let n = buf.len();
+        assert!(valid_size32::<P>(n), "{} has no transform of {n} points", P::P);
         let tw = as_points(buf);
         let (stages, core) = stages(n);
         let mut outer = [(0, 0, 0); MAX_STAGES32];
@@ -420,7 +471,7 @@ impl<P: NTTPrime32> Tables32<P> for SliceNTTTwidles<'_, P> {
                 return (&self.tw[at..at + legs], &self.tw[at + legs..at + 2 * legs]);
             }
         }
-        unreachable!("the table has no radix-{radix} stage of {len} points")
+        panic!("the table has no radix-{radix} stage of {len} points")
     }
 
     fn core(&self) -> (&[u32], &[u32]) {
@@ -518,7 +569,7 @@ impl<P: NTTPrime32> Tables32<P> for DynNTTTwidles32<P> {
                 return tw.split_at(tw.len() / 2);
             }
         }
-        unreachable!("the table has no radix-{radix} stage of {len} points")
+        panic!("the table has no radix-{radix} stage of {len} points")
     }
 
     fn core(&self) -> (&[u32], &[u32]) {
@@ -542,6 +593,7 @@ ntt_pool!(pool_caches);
 // is held while a transform runs.
 #[cfg(feature = "std")]
 pub fn dyn_ntt_table32<P: NTTPrime32>(n: usize) -> DynNTTTwidles32<P> {
+    assert!(valid_size32::<P>(n), "{} has no transform of {n} points", P::P);
     #[cfg(test)]
     CACHE_FETCHES.with(|fetches| fetches.set(fetches.get() + 1));
     let (outer, core) = stages(n);
@@ -567,6 +619,8 @@ pub fn dyn_ntt_table32<P: NTTPrime32>(n: usize) -> DynNTTTwidles32<P> {
 pub trait NTTTwidles64<Q: NTTPrime64>: Tables64<Q> {}
 
 pub trait Tables64<Q: NTTPrime64>: Send + Sync {
+    // How many odd-part core blocks this table holds.
+    fn blocks(&self) -> usize;
     // At `[m + i]`, the root splitting block i of the layer with m blocks, with its second word.
     fn core(&self, block: usize) -> &[[u64; 2]];
     fn leaves(&self, _block: usize) -> Option<&LeafRoots64> {
@@ -722,10 +776,11 @@ impl<'t, Q: NTTPrime64> SliceNTTTwidles64<'t, Q> {
     // The same with its blocks' tables side by side on the pool, cut while a run of them is over
     // `grain` roots (`usize::MAX`: a block after another, where it is).
     pub(crate) fn build_cut(buf: &'t mut [u64], grain: usize) -> Self {
+        let buf_len = buf.len();
         let (tw, odd_word) = buf.as_chunks_mut::<2>();
         let n = tw.len();
-        debug_assert!(odd_word.is_empty() && size_parts64(n.max(1)).is_some(), "{n} points are no transform's");
-        let core = 1usize << n.max(1).trailing_zeros();
+        assert!(odd_word.is_empty() && valid_size64::<Q>(n), "{} has no transform of {n} points (buffer length {buf_len})", Q::P);
+        let core = 1usize << n.trailing_zeros();
         fill_blocks64::<Q>(n / core, 0, core, tw, grain);
         Self { tw, core, _phantom: PhantomData }
     }
@@ -742,6 +797,10 @@ impl<'t, Q: NTTPrime64> SliceNTTTwidles64<'t, Q> {
 impl<Q: NTTPrime64> NTTTwidles64<Q> for SliceNTTTwidles64<'_, Q> {}
 
 impl<Q: NTTPrime64> Tables64<Q> for SliceNTTTwidles64<'_, Q> {
+    fn blocks(&self) -> usize {
+        self.tw.len() / self.core
+    }
+
     fn core(&self, block: usize) -> &[[u64; 2]] {
         &self.tw[block * self.core..][..self.core]
     }
@@ -855,6 +914,10 @@ impl<Q: NTTPrime64> NTTTwidles64<Q> for DynNTTTwidles64<Q> {}
 
 #[cfg(feature = "std")]
 impl<Q: NTTPrime64> Tables64<Q> for DynNTTTwidles64<Q> {
+    fn blocks(&self) -> usize {
+        self.cores.len()
+    }
+
     fn core(&self, block: usize) -> &[[u64; 2]] {
         &self.cores[block]
     }
@@ -886,6 +949,10 @@ impl<Q: NTTPrime64> NTTTwidles64<Q> for ShortNTTTwidles64<Q> {}
 
 #[cfg(feature = "std")]
 impl<Q: NTTPrime64> Tables64<Q> for ShortNTTTwidles64<Q> {
+    fn blocks(&self) -> usize {
+        self.table.blocks()
+    }
+
     // The cache's table may be longer: its front.
     fn core(&self, block: usize) -> &[[u64; 2]] {
         &self.table.core(block)[..self.kept]
@@ -916,11 +983,11 @@ pub(crate) fn short_ntt_table64<Q: NTTPrime64>(n: usize, leaf: usize) -> ShortNT
 /// The 60-bit tier's tables for a transform of n points, from the prime's cache, as handles.
 #[cfg(feature = "std")]
 pub fn dyn_ntt_table64<Q: NTTPrime64>(n: usize) -> DynNTTTwidles64<Q> {
-    debug_assert!(size_parts64(n.max(1)).is_some(), "{n} points are no transform's");
+    assert!(valid_size64::<Q>(n), "{} has no transform of {n} points", Q::P);
     #[cfg(test)]
     CACHE_FETCHES.with(|fetches| fetches.set(fetches.get() + 1));
-    let core = 1 << n.max(1).trailing_zeros();
-    let odd = n.max(1) / core;
+    let core = 1 << n.trailing_zeros();
+    let odd = n / core;
     let found = Q::cache().read().unwrap_or_else(|e| e.into_inner()).handles(odd, core);
     if let Some(tw) = found {
         return tw;

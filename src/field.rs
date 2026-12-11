@@ -277,17 +277,17 @@ pub(crate) trait Lanes: Copy {
     fn vmin(self, rhs: Self) -> Self;
     fn mul_lo(self, rhs: Self) -> Self;
     fn mul_hi(self, rhs: Self) -> Self;
-    // The rounded policy's (AArch64): signed product over 2^31, rounded half up.
-    #[cfg_attr(all(not(target_arch = "aarch64"), not(test)), allow(dead_code))]
+    // The rounded policy's (AArch64 NEON): signed product over 2^31, rounded half up.
+    #[cfg_attr(all(not(all(target_arch = "aarch64", target_feature = "neon")), not(test)), allow(dead_code))]
     fn mul_hi_rd(self, _rhs: Self) -> Self {
         unreachable!("this target's policy does not multiply by a rounding high multiply")
     }
     // Twice the product over 2^32 rounded down; half the difference.
-    #[cfg_attr(all(not(target_arch = "aarch64"), not(test)), allow(dead_code))]
+    #[cfg_attr(all(not(all(target_arch = "aarch64", target_feature = "neon")), not(test)), allow(dead_code))]
     fn mul_hi_dbl(self, _rhs: Self) -> Self {
         unreachable!("this target's policy does not multiply by a doubling high multiply")
     }
-    #[cfg_attr(all(not(target_arch = "aarch64"), not(test)), allow(dead_code))]
+    #[cfg_attr(all(not(all(target_arch = "aarch64", target_feature = "neon")), not(test)), allow(dead_code))]
     fn half_sub(self, _rhs: Self) -> Self {
         unreachable!("this target's policy takes no half differences")
     }
@@ -359,7 +359,7 @@ pub(crate) const fn join_lanes<const N: usize>(h: usize) -> [[u32; N]; 2] {
 // The build's lanes, fixed at compile time. Only x86-64 built without AVX2 decides at run time (from
 // the CPU), and a test build may cap them (`cap_lanes`); those paths may not name the build's form,
 // hence `allow(dead_code)`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[allow(dead_code)]
 pub(crate) type Vector = Neon;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -372,7 +372,7 @@ pub(crate) type Vector = Avx512;
 #[allow(dead_code)]
 pub(crate) type Vector = Avx2;
 #[cfg(not(any(
-    target_arch = "aarch64",
+    all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "wasm32", target_feature = "simd128"),
     all(target_arch = "x86_64", target_feature = "avx2")
 )))]
@@ -438,14 +438,13 @@ pub(crate) mod cpu {
             return 0;
         }
         let mut found = 0;
-        if seven & (1 << 5) != 0 {
+        let avx = one & (1 << 28) != 0;
+        if avx && seven & (1 << 5) != 0 {
             found |= AVX2;
         }
         let (fma, f16c) = (one & (1 << 12) != 0, one & (1 << 29) != 0);
-        if saved & 0xe0 == 0xe0 && fma && f16c {
-            if seven & (1 << 16) != 0 {
-                found |= AVX512F;
-            }
+        if found & AVX2 != 0 && saved & 0xe0 == 0xe0 && fma && f16c && seven & (1 << 16) != 0 {
+            found |= AVX512F;
             if seven & (1 << 17) != 0 {
                 found |= AVX512DQ;
             }
@@ -563,11 +562,11 @@ impl Lanes for u32 {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[derive(Clone, Copy)]
 pub(crate) struct Neon(core::arch::aarch64::uint32x4_t);
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 impl Lanes for Neon {
     const N: usize = 4;
     const FACTORS_IN_LANES: bool = true;
@@ -1146,7 +1145,7 @@ pub(crate) trait Reduce {
     }
 }
 
-#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
+#[cfg_attr(all(target_arch = "aarch64", target_feature = "neon", not(test)), allow(dead_code))]
 pub(crate) struct Lazy;
 
 impl Reduce for Lazy {
@@ -1193,18 +1192,18 @@ impl Reduce for Lazy {
 }
 
 // The rounded multiply takes a signed lane to (-p, p); adding p makes it narrow.
-#[cfg_attr(all(not(target_arch = "aarch64"), not(test)), allow(dead_code))]
+#[cfg_attr(all(not(all(target_arch = "aarch64", target_feature = "neon")), not(test)), allow(dead_code))]
 pub(crate) struct Rounded;
 
 impl Rounded {
-    #[cfg_attr(all(not(target_arch = "aarch64"), not(test)), allow(dead_code))]
+    #[cfg_attr(all(not(all(target_arch = "aarch64", target_feature = "neon")), not(test)), allow(dead_code))]
     #[inline(always)]
     fn signed<V: Lanes>(d: V, w: V, f: V, m: &Modulus<V>) -> V {
         w.mul_lo(d).vsub(d.mul_hi_rd(f).mul_lo(m.p))
     }
 
     // Montgomery's reduction on the doubling high multiply, signed in (-p/2, 3p/2).
-    #[cfg_attr(all(not(target_arch = "aarch64"), not(test)), allow(dead_code))]
+    #[cfg_attr(all(not(all(target_arch = "aarch64", target_feature = "neon")), not(test)), allow(dead_code))]
     #[inline(always)]
     fn pointwise_signed<V: Lanes>(a: V, b: V, p_inv: V, m: &Modulus<V>) -> V {
         debug_assert!(a.all_lt(2 * m.q) && b.all_lt(2 * m.q));
@@ -1266,9 +1265,9 @@ impl Reduce for Rounded {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) type Red = Rounded;
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 pub(crate) type Red = Lazy;
 
 // A limb's narrow residue from its halves; the high half times 2^32 by Shoup's multiply.

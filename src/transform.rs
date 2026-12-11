@@ -8,7 +8,7 @@ use super::field::{
     NTT_ODD_PARTS64,
 };
 use super::preset::REORDER_WORK;
-use super::twiddles::{LeafRoots64, NTTDir, NTTForward, NTTTwidles32, NTTTwidles64, MAX_STAGES32};
+use super::twiddles::{validate_ntt32, validate_ntt64, LeafRoots64, NTTDir, NTTForward, NTTTwidles32, NTTTwidles64, MAX_STAGES32};
 use super::{join, join_if, placed, reaches, Cut, Tuning};
 
 /// The transform of `buf` in place mod P, forward or backward by `D`, residues under p in and out.
@@ -21,8 +21,9 @@ pub fn ntt32<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tw: &impl NTTTwidles32<P
     if n < 2 {
         return;
     }
+    validate_ntt32::<P>(n, tw);
     placed(tuning.pool_from, n, tuning, |tuning| {
-        transform32::<P, D>(buf, tw, tuning);
+        transform32_on::<P, D>(buf, tw, tuning);
         let grain = tuning.cut_last.grain(n, core_splits(n, tuning));
         if D::INV {
             // 1 / n = p - (p - 1) / n, since n divides p - 1.
@@ -343,6 +344,15 @@ fn interleave<T: Copy + Send>(x: &mut [T], rows: usize, to: &[u8; ODD_MAX], (tur
 /// backward after forward is `n x[-j]`.
 #[doc(hidden)]
 pub fn transform32<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tw: &impl NTTTwidles32<P>, tuning: &Tuning) {
+    let n = buf.len();
+    if n < 2 {
+        return;
+    }
+    validate_ntt32::<P>(n, tw);
+    transform32_on::<P, D>(buf, tw, tuning);
+}
+
+pub(crate) fn transform32_on<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tw: &impl NTTTwidles32<P>, tuning: &Tuning) {
     let n = buf.len();
     if n < 2 {
         return;
@@ -1179,11 +1189,13 @@ fn each_block<T: Send>(buf: &mut [T], len: usize, par: bool, at: usize, f: &(imp
 /// against.
 #[doc(hidden)]
 pub fn ntt_one_lane<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tw: &impl NTTTwidles32<P>, tuning: &Tuning) {
-    if buf.len() < 2 {
+    let n = buf.len();
+    if n < 2 {
         return;
     }
-    // SAFETY: the tables are this length's.
-    unsafe { ntt_on::<u32, P, D>(buf, &Tables::of(buf.len(), tw), Knobs32::of(tuning)) }
+    validate_ntt32::<P>(n, tw);
+    // SAFETY: `validate_ntt32` verified the size and tables.
+    unsafe { ntt_on::<u32, P, D>(buf, &Tables::of(n, tw), Knobs32::of(tuning)) }
 }
 
 fn ntt_outer<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tw: &impl NTTTwidles32<P>, t: &Tuning) {
@@ -1200,7 +1212,7 @@ fn ntt_outer<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tw: &impl NTTTwidles32<P
     if !D::INV {
         butterflies(buf);
     }
-    each_block(buf, leg, par, 0, &|_, block| transform32::<P, D>(block, tw, t));
+    each_block(buf, leg, par, 0, &|_, block| transform32_on::<P, D>(block, tw, t));
     if D::INV {
         butterflies(buf);
     }
@@ -1218,6 +1230,7 @@ pub fn ntt64<Q: NTTPrime64, D: NTTDir>(buf: &mut [u64], tw: &impl NTTTwidles64<Q
     if n < 2 {
         return;
     }
+    validate_ntt64::<Q>(n, tw);
     placed(tuning.pool_from64, n, tuning, |t| {
         let grain = t.cut_last.grain(n, core_splits(n, t));
         if D::INV {
@@ -2488,7 +2501,9 @@ fn block64_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<
 /// against.
 #[doc(hidden)]
 pub fn ntt64_reduced<Q: NTTPrime64, D: NTTDir>(buf: &mut [u64], tw: &impl NTTTwidles64<Q>) {
-    if buf.len() >= 2 {
+    let n = buf.len();
+    if n >= 2 {
+        validate_ntt64::<Q>(n, tw);
         reduced64::<Q, D>(buf, tw, (1, 0));
     }
 }

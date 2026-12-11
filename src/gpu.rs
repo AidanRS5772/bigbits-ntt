@@ -601,13 +601,20 @@ fn crt_kernel(out: &mut String, key: &Key) {
 }
 
 // A term's flags: `FRESH` writes the sum, `MINUS` subtracts, `TWISTED` multiplies by the run's table
-// entry and constant, `PLAIN` by nothing. CRT: `SIGNED`, `CARRY`.
+// entry and constant, `PLAIN` by nothing, `WIDE` reduces an incoming 60-bit forward accumulator from
+// [0, 16p) to [0, 4p). CRT: `SIGNED`, `CARRY`.
 const FRESH: u32 = 1;
 const MINUS: u32 = 2;
 const TWISTED: u32 = 4;
 const PLAIN: u32 = 8;
 const SIGNED: u32 = 16;
 const CARRY: u32 = 32;
+const WIDE: u32 = 64;
+
+fn scale_kernel(out: &mut String, key: &Key) {
+    let _ = writeln!(out, "@compute @workgroup_size(GROUP)\nfn {}(@builtin(global_invocation_id) id: vec3<u32>) {{", key.entry());
+    out.push_str("    let i = index(id);\n    if (i >= pr.count) {\n        return;\n    }\n    x[i] = mul_shoup(x[i], pr.limbs2, pr.kp, pr.p);\n}\n\n");
+}
 
 // A term into `x` on one prime, kept narrow: `add_range`, `twisted_range` and `settle` under `Lazy`,
 // flags as literals.
@@ -981,6 +988,7 @@ fn point_kernel64(out: &mut String, key: &Key64) {
         Kernel64::Square => "    let v = x[i];\n    x[i] = point(v, v);\n",
         // From under 16p to the residue (`Reduced`).
         Kernel64::Reduce => "    x[i] = under(under(under(under(x[i], cw(P8)), cw(P4)), cw(P2)), cw(P));\n",
+        Kernel64::Scale => "    x[i] = mulr(x[i], croot(6u));\n",
         _ => "    x[i] = load_slot(i);\n",
     });
     out.push_str("}\n\n");
@@ -1006,12 +1014,27 @@ fn term_kernel64(out: &mut String, key: &Key64) {
     } else {
         out.push_str("    let t = point_settled(tw[i], mulr(ys[i], croot(6u)));\n");
     }
-    out.push_str(match (flags & FRESH != 0, flags & MINUS != 0) {
-        (true, false) => "    x[i] = t;\n}\n\n",
-        (true, true) => "    x[i] = sub(add(cw(P), cw(P2)), t);\n}\n\n",
-        (false, false) => "    x[i] = under(add(x[i], t), cw(P4));\n}\n\n",
-        (false, true) => "    x[i] = under(sub(add(x[i], add(cw(P), cw(P2))), t), cw(P4));\n}\n\n",
-    });
+    let fresh = flags & FRESH != 0;
+    let minus = flags & MINUS != 0;
+    let wide = !fresh && flags & WIDE != 0;
+    if fresh {
+        out.push_str(if minus {
+            "    x[i] = sub(add(cw(P), cw(P2)), t);\n}\n\n"
+        } else {
+            "    x[i] = t;\n}\n\n"
+        });
+    } else {
+        out.push_str(if wide {
+            "    let cur = under(under(x[i], cw(P8)), cw(P4));\n"
+        } else {
+            "    let cur = x[i];\n"
+        });
+        out.push_str(if minus {
+            "    x[i] = under(sub(add(cur, add(cw(P), cw(P2))), t), cw(P4));\n}\n\n"
+        } else {
+            "    x[i] = under(add(cur, t), cw(P4));\n}\n\n"
+        });
+    }
 }
 
 // Fused terms into `x` on a 60-bit prime, kept under 4p with the CPU's words. Per-term parameters
@@ -1020,6 +1043,7 @@ fn terms_kernel64(out: &mut String, key: &Key64) {
     let ops = key.ops as usize;
     let count = key.terms_len as usize;
     let fresh = key.flags & FRESH != 0;
+    let wide = !fresh && key.flags & WIDE != 0;
     let twisted = key.flags & TWISTED != 0;
     for op in 1..ops {
         let _ = writeln!(out, "@group(0) @binding({}) var<storage, read> op{op}: array<W>;", 2 + op);
@@ -1035,7 +1059,13 @@ fn terms_kernel64(out: &mut String, key: &Key64) {
     for op in 1..ops {
         let _ = writeln!(out, "    let v{op} = op{op}[i];");
     }
-    out.push_str(if fresh { "    var acc_v = w_of(0u, 0u);\n" } else { "    var acc_v = x[i];\n" });
+    out.push_str(if fresh {
+        "    var acc_v = w_of(0u, 0u);\n"
+    } else if wide {
+        "    var acc_v = under(under(x[i], cw(P8)), cw(P4));\n"
+    } else {
+        "    var acc_v = x[i];\n"
+    });
     for j in 0..count {
         let op = key.terms[j];
         let tf = op.flags as u32;
@@ -1308,11 +1338,11 @@ fn roots_kernel64(out: &mut String, key: &Key64) {
 
 // The CRT's words: coefficients at 2, start at 3, from 16 the primes, their multiples, the k[j][i] with
 // second words, and p0 p1.
-fn crt_words64(len: usize, at: usize, crt: &ScaledCrt64) -> [u32; WORDS64] {
+fn crt_words64(len: u32, at: u32, crt: &ScaledCrt64) -> [u32; WORDS64] {
     let mut words = [0u32; WORDS64];
     let p = NTT_PRIMES64;
-    words[2] = len as u32;
-    words[3] = at as u32;
+    words[2] = len;
+    words[3] = at;
     for (j, &p) in p.iter().enumerate() {
         put64(&mut words, 16 + 2 * j, p);
         words[22 + j] = (p >> 32) as u32;
@@ -1500,6 +1530,7 @@ enum Kernel {
     TripBwd,
     Pointwise,
     Square,
+    Scale,
     Term,
     Terms,
     Crt,
@@ -1521,6 +1552,7 @@ impl Kernel {
             Kernel::TripBwd => "trip_bwd",
             Kernel::Pointwise => "pointwise",
             Kernel::Square => "square",
+            Kernel::Scale => "scale",
             Kernel::Term => "term",
             Kernel::Terms => "terms",
             Kernel::Crt => "crt_limbs",
@@ -1585,7 +1617,7 @@ impl Key {
     fn access(&self) -> &'static str {
         match (self.kernel, self.load, self.pair) {
             (Kernel::Crt, ..) => CRT_ACCESS,
-            (Kernel::Square, ..) => "w",
+            (Kernel::Square | Kernel::Scale, ..) => "w",
             (Kernel::Term, ..) if self.flags & TWISTED != 0 => "wrrrr",
             (Kernel::Term, ..) => "wrr",
             (Kernel::Terms, ..) => READ_ACCESS[self.ops as usize + 1 + if self.flags & TWISTED != 0 { 2 } else { 0 }],
@@ -1675,6 +1707,7 @@ enum Kernel64 {
     Term,
     Terms,
     Reduce,
+    Scale,
     #[cfg(test)]
     Probe,
 }
@@ -1715,7 +1748,7 @@ impl Key64 {
             (Kernel64::Term, _) if self.flags & TWISTED != 0 => "wrrrr",
             (Kernel64::Term, _) => "wrr",
             (Kernel64::Terms, _) => READ_ACCESS[self.ops as usize + 1 + if self.flags & TWISTED != 0 { 2 } else { 0 }],
-            (Kernel64::Reduce, _) => "w",
+            (Kernel64::Reduce | Kernel64::Scale, _) => "w",
             #[cfg(test)]
             (Kernel64::Probe, _) => "wr",
         }
@@ -1738,6 +1771,7 @@ impl Key64 {
             Kernel64::Term => "term64",
             Kernel64::Terms => "terms64",
             Kernel64::Reduce => "reduce64",
+            Kernel64::Scale => "scale64",
             #[cfg(test)]
             Kernel64::Probe => "probe",
         }
@@ -1756,7 +1790,7 @@ impl Key64 {
             Kernel64::Core => core_kernel64(&mut text, self),
             Kernel64::Tile => tile_kernel64(&mut text, self),
             Kernel64::TileMul | Kernel64::TileSqr => tile_mul_kernel64(&mut text, self),
-            Kernel64::Pointwise | Kernel64::Square | Kernel64::Load | Kernel64::Reduce => point_kernel64(&mut text, self),
+            Kernel64::Pointwise | Kernel64::Square | Kernel64::Load | Kernel64::Reduce | Kernel64::Scale => point_kernel64(&mut text, self),
             Kernel64::Term => term_kernel64(&mut text, self),
             Kernel64::Terms => terms_kernel64(&mut text, self),
             Kernel64::Crt => crt_kernel64(&mut text, self),
@@ -1861,6 +1895,8 @@ struct Gpu {
 #[derive(Default)]
 struct State {
     pipelines: HashMap<Pipe, wgpu::ComputePipeline>,
+    // Pipelines inserted during the current error scope; removed if the scope catches an error.
+    pending_pipelines: Vec<Pipe>,
     tables: [Tables; NTT_POOL_CNT],
     tables64: [HashMap<usize, Table64>; 3],
     table64: Option<wgpu::Buffer>,
@@ -1993,7 +2029,9 @@ fn open() -> Option<Gpu> {
             (access, layout(std::iter::once(entry(0, uniform)).chain(after).collect()))
         })
         .collect();
-    layouts.insert(CRT_ACCESS, layout(std::iter::once(entry(8, uniform)).chain((9..15).map(|at| entry(at, read))).chain([entry(15, write)]).collect()));
+    if max_storage >= 7 {
+        layouts.insert(CRT_ACCESS, layout(std::iter::once(entry(8, uniform)).chain((9..15).map(|at| entry(at, read))).chain([entry(15, write)]).collect()));
+    }
     let align = limits.min_uniform_buffer_offset_alignment.max(4) as u64;
     let stride = (4 * CRT_WORDS.max(WORDS64) as u64).div_ceil(align) * align;
     Some(Gpu { device, queue, name, limits, int64, broken, broken64, stray, shared, layouts, stride, state: Mutex::new(State::default()) })
@@ -2029,10 +2067,13 @@ impl Prime {
         }
     }
 
-    fn params(&self, half: usize, n: usize, len: usize) -> [u32; PARAM_WORDS] {
+    fn params_checked(&self, half: usize, n: usize, len: usize) -> Result<[u32; PARAM_WORDS], Declined> {
+        let half = u32::try_from(half).map_err(|_| too_large(format!("30-bit half-table {half} exceeds u32")))?;
+        let n = u32::try_from(n).map_err(|_| too_large(format!("30-bit size {n} exceeds u32")))?;
+        let len = u32::try_from(len).map_err(|_| too_large(format!("30-bit pass length {len} exceeds u32")))?;
         let [(al, alp), (be, bep), (ga, gap), (de, dep)] = self.w5;
         let (p, (r, rp), (g3, g3p)) = (self.p, self.r, self.g3);
-        [p, 2 * p, self.pinv, half as u32, r, rp, g3, g3p, al, alp, be, bep, ga, gap, de, dep, 0, 0, n as u32, len as u32, 0, 0, 0, 0]
+        Ok([p, 2 * p, self.pinv, half, r, rp, g3, g3p, al, alp, be, bep, ga, gap, de, dep, 0, 0, n, len, 0, 0, 0, 0])
     }
 }
 
@@ -2125,26 +2166,32 @@ impl Gpu {
         Err(declined(why))
     }
 
-    // `f` with every device error caught; a caught error is the cause of anything `f` failed on, and
-    // `undo` gets what `f` made.
-    fn scoped<R>(&self, f: impl FnOnce() -> Result<R, Declined>, undo: impl FnOnce(R)) -> Result<R, Declined> {
-        if let Some(why) = &self.broken {
-            return Err(declined(why.clone()));
-        }
+    // `f` with every device error caught; a caught error is the cause of anything `f` failed on,
+    // `undo` gets what `f` made, and any pipelines compiled in this scope are rolled back on error.
+    fn scoped<R>(&self, state: &mut State, f: impl FnOnce(&mut State) -> Result<R, Declined>, undo: impl FnOnce(R)) -> Result<R, Declined> {
+        state.pending_pipelines.clear();
         let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let valid = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let got = f();
+        let got = f(state);
         let (valid, memory) = (pollster::block_on(valid.pop()), pollster::block_on(memory.pop()));
         let stray = self.stray.lock().unwrap_or_else(|e| e.into_inner()).take();
         // Out of memory first: an invalid buffer then fails validation, which is not the cause.
-        match (got, memory.or(valid).map(described).or(stray)) {
+        let result = match (got, memory.or(valid).map(described).or(stray)) {
             (got, None) => got,
             (Ok(made), Some(why)) => {
                 undo(made);
                 Err(why)
             }
             (Err(_), Some(why)) => Err(why),
+        };
+        if result.is_err() {
+            for key in state.pending_pipelines.drain(..) {
+                state.pipelines.remove(&key);
+            }
+        } else {
+            state.pending_pipelines.clear();
         }
+        result
     }
 
     fn table<P: NTTPrime32>(&self, w: &[u32], wp: &[u32]) -> Result<wgpu::Buffer, Declined> {
@@ -2194,6 +2241,7 @@ impl Gpu {
             Kernel::TileMul | Kernel::TileSqr => tile_mul_kernel(&mut text, key),
             Kernel::TripFwd | Kernel::TripBwd => trip_kernel(&mut text, key),
             Kernel::Crt => crt_kernel(&mut text, key),
+            Kernel::Scale => scale_kernel(&mut text, key),
             Kernel::Term => term_kernel(&mut text, key),
             Kernel::Terms => terms_kernel(&mut text, key),
             _ => {}
@@ -2201,21 +2249,24 @@ impl Gpu {
         text
     }
 
-    fn pipeline<'s>(&self, pipelines: &'s mut HashMap<Pipe, wgpu::ComputePipeline>, key: &Pipe) -> &'s wgpu::ComputePipeline {
-        pipelines.entry(key.clone()).or_insert_with(|| {
-            let constants = [("GROUP", key.group() as f64)];
-            let entry = key.entry();
-            let source = wgpu::ShaderSource::Wgsl(key.source().into());
-            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(&entry), source });
-            self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(&entry),
-                layout: Some(&self.layouts[key.access()].1),
-                module: &module,
-                entry_point: Some(&entry),
-                compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, zero_initialize_workgroup_memory: false },
-                cache: None,
-            })
-        })
+    fn ensure_pipeline(&self, state: &mut State, key: &Pipe) {
+        if state.pipelines.contains_key(key) {
+            return;
+        }
+        let constants = [("GROUP", key.group() as f64)];
+        let entry = key.entry();
+        let source = wgpu::ShaderSource::Wgsl(key.source().into());
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(&entry), source });
+        let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(&entry),
+            layout: Some(&self.layouts[key.access()].1),
+            module: &module,
+            entry_point: Some(&entry),
+            compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, zero_initialize_workgroup_memory: false },
+            cache: None,
+        });
+        state.pipelines.insert(key.clone(), pipeline);
+        state.pending_pipelines.push(key.clone());
     }
 }
 
@@ -2246,6 +2297,139 @@ struct Copy64 {
 fn max_group(gpu: &Gpu) -> u32 {
     let most = gpu.limits.max_compute_invocations_per_workgroup.min(gpu.limits.max_compute_workgroup_size_x).max(1);
     1 << (31 - most.leading_zeros())
+}
+
+// Whether paired 30-bit `TileFwd` fits both workgroup storage (two padded tiles) and storage-buffer
+// bindings (3 without loading limbs, 5 with loading limbs).
+pub(crate) fn tile_pair_fits(points_len: usize, has_limbs: bool, t: u32, max_storage_buffers: u32, max_workgroup_storage: u32) -> bool {
+    let need_storage = if has_limbs { 5 } else { 3 };
+    points_len == 2
+        && max_storage_buffers as usize >= need_storage
+        && 8 * tile_words(t) as u64 <= max_workgroup_storage as u64
+}
+
+// Largest power-of-two workgroup <= `requested` whose carrying-CRT shared memory (28 * group bytes)
+// fits in `max_workgroup_storage`.
+pub(crate) fn carry_group(requested: u32, max_workgroup_storage: u32) -> Option<u32> {
+    let mut g = requested;
+    while g >= 1 {
+        if 28 * g as u64 <= max_workgroup_storage as u64 {
+            return Some(g);
+        }
+        g >>= 1;
+    }
+    None
+}
+
+// Checked grid and per-dispatch u32 parameters for `Job::push`.
+pub(crate) fn check_grid_indices(
+    count: usize,
+    group: usize,
+    most: usize,
+    blocks: usize,
+    steps_len: usize,
+    stride: u64,
+) -> Result<(u32, u32, u32, [u32; 3]), Declined> {
+    let groups = count.div_ceil(group);
+    let x = groups.min(most);
+    let y = groups.div_ceil(x);
+    if y > most || blocks > most {
+        return Err(too_large(format!("a pass of {count} threads is past the device's grid")));
+    }
+    let count_u32 = u32::try_from(count).map_err(|_| too_large(format!("a pass of {count} threads exceeds u32")))?;
+    let row = x.checked_mul(group).ok_or_else(|| too_large("a pass row stride overflows usize"))?;
+    let row_u32 = u32::try_from(row).map_err(|_| too_large(format!("a pass row stride {row} exceeds u32")))?;
+    let max_id = y
+        .checked_mul(row)
+        .and_then(|tot| tot.checked_sub(1))
+        .ok_or_else(|| too_large("a pass invocation index overflows usize"))?;
+    u32::try_from(max_id).map_err(|_| too_large(format!("a pass max invocation index {max_id} exceeds u32")))?;
+    let offset = (steps_len as u64)
+        .checked_mul(stride)
+        .and_then(|off| u32::try_from(off).ok())
+        .ok_or_else(|| too_large("uniform buffer dynamic offset exceeds u32"))?;
+    let x_u32 = u32::try_from(x).map_err(|_| too_large("grid x exceeds u32"))?;
+    let y_u32 = u32::try_from(y).map_err(|_| too_large("grid y exceeds u32"))?;
+    let blocks_u32 = u32::try_from(blocks).map_err(|_| too_large("grid z exceeds u32"))?;
+    Ok((count_u32, row_u32, offset, [x_u32, y_u32, blocks_u32]))
+}
+
+pub(crate) fn check_crt32_indices(len: usize, at: usize, carry: bool, group: u32) -> Result<u32, Declined> {
+    let max_in = at.checked_add(len).ok_or_else(|| too_large("30-bit CRT input range overflows usize"))?;
+    if max_in > 0 {
+        u32::try_from(max_in - 1).map_err(|_| too_large("30-bit CRT input index exceeds u32"))?;
+    }
+    let at_u32 = u32::try_from(at).map_err(|_| too_large("30-bit CRT offset exceeds u32"))?;
+    let max_out = if carry {
+        let groups = len.div_ceil(group as usize);
+        (len as u64).checked_mul(2).and_then(|a| (groups as u64).checked_mul(4).and_then(|b| a.checked_add(b)))
+    } else {
+        (len as u64).checked_mul(6)
+    };
+    match max_out {
+        Some(0) => Ok(at_u32),
+        Some(m) if m - 1 <= u32::MAX as u64 => Ok(at_u32),
+        _ => Err(too_large(format!("30-bit CRT output index for {len} coefficients exceeds u32"))),
+    }
+}
+
+pub(crate) fn check_crt64_indices(len: usize, at: usize, carry: bool, group: u32) -> Result<(u32, u32), Declined> {
+    let max_in = at.checked_add(len).ok_or_else(|| too_large("60-bit CRT input range overflows usize"))?;
+    if max_in > 0 {
+        u32::try_from(max_in - 1).map_err(|_| too_large("60-bit CRT input index exceeds u32"))?;
+    }
+    let len_u32 = u32::try_from(len).map_err(|_| too_large("60-bit CRT length exceeds u32"))?;
+    let at_u32 = u32::try_from(at).map_err(|_| too_large("60-bit CRT offset exceeds u32"))?;
+    let max_out = if carry {
+        let groups = len.div_ceil(group as usize);
+        (len as u64).checked_add((groups as u64).saturating_mul(2))
+    } else {
+        (len as u64).checked_mul(3)
+    };
+    match max_out {
+        Some(0) => Ok((len_u32, at_u32)),
+        Some(m) if m - 1 <= u32::MAX as u64 => Ok((len_u32, at_u32)),
+        _ => Err(too_large(format!("60-bit CRT output index for {len} coefficients exceeds u32"))),
+    }
+}
+
+pub(crate) fn check_table64_indices(t0: usize, blocks: usize, cs: u32, twists_len: usize) -> Result<(u32, usize), Declined> {
+    if cs >= 32 {
+        return Err(too_large(format!("a 60-bit core table of 2^{cs} roots exceeds u32 shift width")));
+    }
+    let entries = blocks.checked_shl(cs).ok_or_else(|| too_large("60-bit core table size overflows usize"))?;
+    let total_roots = t0.checked_add(entries).ok_or_else(|| too_large("60-bit table size overflows usize"))?;
+    // roots_kernel64 indexes x[2u * (t0 + e) + 1u] and tw[2u * (cs + block * cs + d)] in u32.
+    if total_roots > 0 {
+        let max_idx = (total_roots as u64)
+            .checked_mul(2)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or_else(|| too_large("60-bit table index overflows u64"))?;
+        if max_idx > u32::MAX as u64 {
+            return Err(too_large("60-bit table index exceeds u32"));
+        }
+    }
+    let aux_roots = (cs as u64)
+        .checked_add(twists_len as u64)
+        .ok_or_else(|| too_large("60-bit aux table size overflows u64"))?;
+    if aux_roots > 0 {
+        let max_aux = aux_roots
+            .checked_mul(2)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or_else(|| too_large("60-bit aux index overflows u64"))?;
+        if max_aux > u32::MAX as u64 {
+            return Err(too_large("60-bit aux root index exceeds u32"));
+        }
+    }
+    let t0_u32 = u32::try_from(t0).map_err(|_| too_large("60-bit table offset exceeds u32"))?;
+    Ok((t0_u32, entries))
+}
+
+pub(crate) fn check_terms_indices(table_len: usize, runs_len: usize, meta_len: usize) -> Result<(), Declined> {
+    u32::try_from(table_len).map_err(|_| too_large("spectrum twist table exceeds u32"))?;
+    u32::try_from(runs_len).map_err(|_| too_large("spectrum twist runs exceed u32"))?;
+    u32::try_from(meta_len).map_err(|_| too_large("spectrum term metadata exceeds u32"))?;
+    Ok(())
 }
 
 fn carried_bytes(len: usize, group: u32) -> u64 {
@@ -2317,25 +2501,32 @@ impl<'g> Job<'g> {
     }
 
     fn push(&mut self, key: Pipe, binds: Binds, mut words: Vec<u32>, at: usize, (count, blocks): (usize, usize)) -> Result<(), Declined> {
+        if matches!(key, Pipe::Pool(_)) {
+            if let Some(why) = &self.gpu.broken {
+                return Err(declined(why.clone()));
+            }
+        }
+        if !self.gpu.layouts.contains_key(binds.access) {
+            return Err(declined(format!(
+                "pipeline '{}' needs layout '{}' which exceeds the device's storage-buffer limit ({})",
+                key.entry(),
+                binds.access,
+                self.gpu.limits.max_storage_buffers_per_shader_stage
+            )));
+        }
         if count == 0 || blocks == 0 {
             return Ok(());
         }
         // Each tier has its own workgroup.
         let group = key.group() as usize;
         let most = self.gpu.limits.max_compute_workgroups_per_dimension.max(1) as usize;
-        let groups = count.div_ceil(group);
-        let x = groups.min(most);
-        let y = groups.div_ceil(x);
-        if y > most || blocks > most {
-            return Err(too_large(format!("a pass of {count} threads is past the device's grid")));
-        }
-        words[at] = count as u32;
-        words[at + 1] = (x * group) as u32;
-        let offset = (self.steps.len() as u64 * self.gpu.stride) as u32;
+        let (count_u32, row_u32, offset, grid) = check_grid_indices(count, group, most, blocks, self.steps.len(), self.gpu.stride)?;
+        words[at] = count_u32;
+        words[at + 1] = row_u32;
         words.resize((self.gpu.stride / 4) as usize, 0);
         self.uniforms.extend(words);
         self.binds.push(binds);
-        self.steps.push(Step { key, binds: self.binds.len() - 1, offset, grid: [x as u32, y as u32, blocks as u32] });
+        self.steps.push(Step { key, binds: self.binds.len() - 1, offset, grid });
         Ok(())
     }
 
@@ -2346,8 +2537,13 @@ impl<'g> Job<'g> {
     }
 
     fn load(&mut self, x: &Bound, n: usize, (limbs, len): &(Bound, usize), prime: &Prime) -> Result<(), Declined> {
-        let mut words = prime.params(0, n, 0);
-        words[LIMBS] = *len as u32;
+        let mut words = prime.params_checked(0, n, 0)?;
+        let len_u32 = u32::try_from(*len).map_err(|_| too_large(format!("operand length {len} exceeds u32")))?;
+        if *len > 0 {
+            u32::try_from(len.checked_mul(2).and_then(|v| v.checked_sub(1)).unwrap_or(usize::MAX))
+                .map_err(|_| too_large(format!("operand u32 index for {len} limbs exceeds u32")))?;
+        }
+        words[LIMBS] = len_u32;
         self.pass(self.key(Kernel::Load), vec![x.clone(), limbs.clone()], words, (n, 1))
     }
 
@@ -2386,11 +2582,14 @@ impl<'g> Job<'g> {
     // step loads `limbs`. Where `fused`, the core's last forward pass is left to `tile_mul64`.
     fn run64(&mut self, x: &Bound, view: &View64, prime: &[u32; WORDS64], inv: bool, limbs: Option<&Load64>, fused: bool) -> Result<(), Declined> {
         let (steps, n, table) = (view.steps, view.points, view.table);
+        if view.k >= 32 || table.cs >= 32 {
+            return Err(too_large(format!("60-bit view shift ({}, {}) exceeds u32 shift width", view.k, table.cs)));
+        }
         let Schedule64 { trips, stages, mut passes } = self.schedule64(steps, view.k);
         if fused {
             passes.pop();
         }
-        let mut words = Self::words64(n, prime, table);
+        let mut words = Self::words64(n, prime, table)?;
         words[K64] = view.k;
         let tables = (table.buffer.clone(), table.buffer.size());
         let mut load = if inv { None } else { limbs };
@@ -2408,11 +2607,14 @@ impl<'g> Job<'g> {
             let blocks: usize = steps[..range.start].iter().map(radix).product();
             let points: usize = steps[range.clone()].iter().map(radix).product();
             let mut words = words;
-            words[LEN64] = (n / blocks) as u32;
-            words[LEG64] = (n / blocks / points) as u32;
+            words[LEN64] = u32::try_from(n / blocks).map_err(|_| too_large("60-bit trip block length exceeds u32"))?;
+            words[LEG64] = u32::try_from(n / blocks / points).map_err(|_| too_large("60-bit trip leg length exceeds u32"))?;
             let mut bounds = vec![x.clone(), tables.clone()];
             let (load, batch) = loads(load, &mut words, &mut bounds).map_or((None, false), |(two, batch)| (Some(two), batch));
-            let offsets = range.clone().map(|s| table.levels[s] as u32).collect();
+            let offsets = range
+                .clone()
+                .map(|s| u32::try_from(table.levels[s]).map_err(|_| too_large("60-bit stage offset exceeds u32")))
+                .collect::<Result<Vec<_>, _>>()?;
             let key = Key64 { steps: steps[range].to_vec(), inv, offsets, load, batch, ..job.key64(Kernel64::Trip) };
             job.pass64(key, bounds, words, (n / blocks / points, blocks))
         };
@@ -2452,13 +2654,17 @@ impl<'g> Job<'g> {
         Ok(())
     }
 
-    fn words64(n: usize, prime: &[u32; WORDS64], table: &Table64) -> [u32; WORDS64] {
+    fn words64(n: usize, prime: &[u32; WORDS64], table: &Table64) -> Result<[u32; WORDS64], Declined> {
         let mut words = *prime;
-        words[K64] = n.trailing_zeros();
-        words[T0_64] = table.t0 as u32;
+        let k = n.trailing_zeros();
+        if k >= 32 || table.cs >= 32 {
+            return Err(too_large(format!("60-bit shift ({k}, {}) exceeds u32 shift width", table.cs)));
+        }
+        words[K64] = k;
+        words[T0_64] = u32::try_from(table.t0).map_err(|_| too_large("60-bit table offset exceeds u32"))?;
         words[CS64] = table.cs;
-        words[N64] = n as u32;
-        words
+        words[N64] = u32::try_from(n).map_err(|_| too_large(format!("60-bit transform size {n} exceeds u32")))?;
+        Ok(words)
     }
 
     // One 60-bit prime's convolution: loads and forward transforms, the pointwise product (fused with
@@ -2479,11 +2685,12 @@ impl<'g> Job<'g> {
         }
         let mut loads = Vec::new();
         for (points, (ops, len)) in &operands {
+            let len_u32 = u32::try_from(*len).map_err(|_| too_large(format!("operand length {len} exceeds u32")))?;
             if first_loads {
-                loads.push(Some(Load64 { ops: ops.clone(), words: vec![(LIMBS64, *len as u32)], batch: false, two: takes == 2 }));
+                loads.push(Some(Load64 { ops: ops.clone(), words: vec![(LIMBS64, len_u32)], batch: false, two: takes == 2 }));
             } else {
-                let mut words = Self::words64(n, prime, table);
-                words[LIMBS64] = *len as u32;
+                let mut words = Self::words64(n, prime, table)?;
+                words[LIMBS64] = len_u32;
                 let key = Key64 { load: Some(takes == 2), ..self.key64(Kernel64::Load) };
                 self.pass64(key, vec![points.clone(), ops.clone()], words, (n, 1))?;
                 loads.push(None);
@@ -2500,11 +2707,12 @@ impl<'g> Job<'g> {
         let schedule = self.schedule64(&steps, k);
         let points = (x.clone(), 8 * n as u64);
         let ops = (a.0.clone(), 8 * a.1.max(1) as u64);
+        let len_u32 = u32::try_from(a.1).map_err(|_| too_large(format!("operand length {} exceeds u32", a.1)))?;
         let load = if !schedule.trips.is_empty() || !schedule.passes.is_empty() {
-            Some(Load64 { ops, words: vec![(LIMBS64, a.1 as u32)], batch: false, two: takes == 2 })
+            Some(Load64 { ops, words: vec![(LIMBS64, len_u32)], batch: false, two: takes == 2 })
         } else {
-            let mut words = Self::words64(n, prime, table);
-            words[LIMBS64] = a.1 as u32;
+            let mut words = Self::words64(n, prime, table)?;
+            words[LIMBS64] = len_u32;
             let key = Key64 { load: Some(takes == 2), ..self.key64(Kernel64::Load) };
             self.pass64(key, vec![points.clone(), ops], words, (n, 1))?;
             None
@@ -2529,7 +2737,10 @@ impl<'g> Job<'g> {
     // names it.
     fn product_step64(&mut self, x: &Bound, y: Option<&Bound>, forward: &View64, back: &View64, prime: &[u32; WORDS64], last: Option<std::ops::Range<usize>>) -> Result<(), Declined> {
         let n = forward.points;
-        let mut words = Self::words64(n, prime, forward.table);
+        if forward.k >= 32 || forward.table.cs >= 32 {
+            return Err(too_large(format!("60-bit product shift ({}, {}) exceeds u32 shift width", forward.k, forward.table.cs)));
+        }
+        let mut words = Self::words64(n, prime, forward.table)?;
         words[K64] = forward.k;
         let stages = stages64(forward.steps);
         match last {
@@ -2551,12 +2762,13 @@ impl<'g> Job<'g> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn crt64(&mut self, res: &[wgpu::Buffer], out: &wgpu::Buffer, len: usize, at: usize, n: usize, crt: &ScaledCrt64, carry: bool) -> Result<(), Declined> {
-        let out_bytes = if carry { carried_bytes(len, self.group64) } else { 24 * len as u64 };
+    fn crt64(&mut self, res: &[wgpu::Buffer], out: &wgpu::Buffer, len: usize, at: usize, n: usize, crt: &ScaledCrt64, carry: bool, group: u32) -> Result<(), Declined> {
+        let (len_u32, at_u32) = check_crt64_indices(len, at, carry, group)?;
+        let out_bytes = if carry { carried_bytes(len, group) } else { 24 * len as u64 };
         let mut bounds = vec![(out.clone(), out_bytes)];
         bounds.extend(res.iter().map(|buffer| (buffer.clone(), 8 * n as u64)));
         let flags = if crt.signed_parts().is_some() { SIGNED } else { 0 } | if carry { CARRY } else { 0 };
-        self.pass64(Key64 { flags, ..self.key64(Kernel64::Crt) }, bounds, crt_words64(len, at, crt), (len, 1))
+        self.pass64(Key64 { flags, group, ..self.key64(Kernel64::Crt) }, bounds, crt_words64(len_u32, at_u32, crt), (len, 1))
     }
 
     fn passes(&self, n: usize) -> Passes {
@@ -2635,7 +2847,7 @@ impl<'g> Job<'g> {
     fn trip(&mut self, points: &[Bound], n: usize, prime: &Prime, have: &Have, inv: bool, limbs: &[(Bound, usize)]) -> Result<(), Declined> {
         let odd = n >> n.trailing_zeros();
         let q = n / odd;
-        let mut words = prime.params(0, n, q);
+        let mut words = prime.params_checked(0, n, q)?;
         // The points, three tables (the last again where fewer), the second operand's points, the
         // limbs.
         let mut bounds = vec![points[0].clone()];
@@ -2645,7 +2857,12 @@ impl<'g> Job<'g> {
         }));
         bounds.extend(points[1..].iter().cloned());
         for (at, (ops, len)) in limbs.iter().enumerate() {
-            words[LIMBS + at] = *len as u32;
+            let len_u32 = u32::try_from(*len).map_err(|_| too_large(format!("operand length {len} exceeds u32")))?;
+            if *len > 0 {
+                u32::try_from(len.checked_mul(2).and_then(|v| v.checked_sub(1)).unwrap_or(usize::MAX))
+                    .map_err(|_| too_large(format!("operand u32 index for {len} limbs exceeds u32")))?;
+            }
+            words[LIMBS + at] = len_u32;
             bounds.push(ops.clone());
         }
         let kernel = if inv { Kernel::TripBwd } else { Kernel::TripFwd };
@@ -2653,13 +2870,18 @@ impl<'g> Job<'g> {
         self.pass(key, bounds, words, (q, 1))
     }
 
-    // The core's layers over every block, in `schedule`'s passes; a tile pass on both operands at once,
-    // a register pass on each. A forward core's first (strided) pass loads limbs where given.
+    // The core's layers over every block, in `schedule`'s passes; a tile pass on both operands at once
+    // when workgroup storage and storage-buffer limits allow, otherwise one operand at a time. A
+    // forward core's first (strided) pass loads limbs where given.
     #[allow(clippy::too_many_arguments)]
     fn core(&mut self, points: &[Bound], n: usize, prime: &Prime, have: &Have, inv: bool, fused: bool, limbs: &[(Bound, usize)]) -> Result<(), Declined> {
         let Some((table, half)) = &have.core else {
             return Ok(());
         };
+        if *half > 0 {
+            u32::try_from(half.checked_mul(2).and_then(|v| v.checked_sub(1)).unwrap_or(usize::MAX))
+                .map_err(|_| too_large(format!("30-bit core table of {half} entries exceeds u32")))?;
+        }
         let tw = (table.clone(), 8 * *half as u64);
         let mut passes = self.passes(n);
         if fused {
@@ -2668,21 +2890,56 @@ impl<'g> Job<'g> {
         if inv {
             passes.reverse();
         }
+        let t = self.group.trailing_zeros() + self.layers;
         let mut limbs = limbs;
         for (layers, lq, tile) in passes {
-            let mut words = prime.params(*half, n, lq as usize);
+            let words = prime.params_checked(*half, n, lq as usize)?;
             match tile {
                 Some(strided) => {
-                    let mut bounds = vec![points[0].clone(), tw.clone()];
-                    bounds.extend(points[1..].iter().cloned());
-                    for (at, (ops, len)) in limbs.iter().enumerate() {
-                        words[LIMBS + at] = *len as u32;
-                        bounds.push(ops.clone());
-                    }
                     let kernel = if inv { Kernel::TileBwd } else { Kernel::TileFwd };
-                    let key = Key { layers, regs: self.layers, strided, load: !limbs.is_empty(), pair: points.len() == 2, ..self.key(kernel) };
+                    let pair = tile_pair_fits(
+                        points.len(),
+                        !limbs.is_empty(),
+                        t,
+                        self.gpu.limits.max_storage_buffers_per_shader_stage,
+                        self.gpu.limits.max_compute_workgroup_storage_size,
+                    );
+                    let first_limbs = limbs;
                     limbs = &[];
-                    self.pass(key, bounds, words, (n >> self.layers, 1))?;
+                    if pair {
+                        let mut w = words;
+                        let mut bounds = vec![points[0].clone(), tw.clone(), points[1].clone()];
+                        for (at, (ops, len)) in first_limbs.iter().enumerate() {
+                            let len_u32 = u32::try_from(*len).map_err(|_| too_large(format!("operand length {len} exceeds u32")))?;
+                            if *len > 0 {
+                                u32::try_from(len.checked_mul(2).and_then(|v| v.checked_sub(1)).unwrap_or(usize::MAX))
+                                    .map_err(|_| too_large(format!("operand u32 index for {len} limbs exceeds u32")))?;
+                            }
+                            w[LIMBS + at] = len_u32;
+                            bounds.push(ops.clone());
+                        }
+                        let key = Key { layers, regs: self.layers, strided, load: !first_limbs.is_empty(), pair: true, ..self.key(kernel) };
+                        self.pass(key, bounds, w, (n >> self.layers, 1))?;
+                    } else {
+                        for (idx, x) in points.iter().enumerate() {
+                            let mut w = words;
+                            let mut bounds = vec![x.clone(), tw.clone()];
+                            let has_load = if let Some((ops, len)) = first_limbs.get(idx) {
+                                let len_u32 = u32::try_from(*len).map_err(|_| too_large(format!("operand length {len} exceeds u32")))?;
+                                if *len > 0 {
+                                    u32::try_from(len.checked_mul(2).and_then(|v| v.checked_sub(1)).unwrap_or(usize::MAX))
+                                        .map_err(|_| too_large(format!("operand u32 index for {len} limbs exceeds u32")))?;
+                                }
+                                w[LIMBS] = len_u32;
+                                bounds.push(ops.clone());
+                                true
+                            } else {
+                                false
+                            };
+                            let key = Key { layers, regs: self.layers, strided, load: has_load, pair: false, ..self.key(kernel) };
+                            self.pass(key, bounds, w, (n >> self.layers, 1))?;
+                        }
+                    }
                 }
                 None => {
                     let kernel = if inv { Kernel::CoreBwd } else { Kernel::CoreFwd };
@@ -2700,29 +2957,35 @@ impl<'g> Job<'g> {
         let Some((table, half)) = &have.core else {
             return Err(declined("a fused pass with no core"));
         };
+        if *half > 0 {
+            u32::try_from(half.checked_mul(2).and_then(|v| v.checked_sub(1)).unwrap_or(usize::MAX))
+                .map_err(|_| too_large(format!("30-bit core table of {half} entries exceeds u32")))?;
+        }
         let kernel = if y.is_some() { Kernel::TileMul } else { Kernel::TileSqr };
         let bounds = [x.clone(), (table.clone(), 8 * *half as u64)].into_iter().chain(y.cloned()).collect();
         let key = Key { layers, regs: self.layers, ..self.key(kernel) };
-        self.pass(key, bounds, prime.params(*half, n, 0), (n >> self.layers, 1))
+        self.pass(key, bounds, prime.params_checked(*half, n, 0)?, (n >> self.layers, 1))
     }
 
     fn pointwise(&mut self, x: &Bound, y: Option<&Bound>, n: usize, prime: &Prime) -> Result<(), Declined> {
         let kernel = if y.is_some() { Kernel::Pointwise } else { Kernel::Square };
         let bounds = std::iter::once(x.clone()).chain(y.cloned()).collect();
-        self.pass(self.key(kernel), bounds, prime.params(0, n, 0), (n, 1))
+        self.pass(self.key(kernel), bounds, prime.params_checked(0, n, 0)?, (n, 1))
     }
 
-    fn crt(&mut self, res: &[(wgpu::Buffer, usize)], out: &wgpu::Buffer, len: usize, at: usize, crt: &ScaledCrt32, carry: bool) -> Result<(), Declined> {
+    #[allow(clippy::too_many_arguments)]
+    fn crt(&mut self, res: &[(wgpu::Buffer, usize)], out: &wgpu::Buffer, len: usize, at: usize, crt: &ScaledCrt32, carry: bool, group: u32) -> Result<(), Declined> {
+        let at_u32 = check_crt32_indices(len, at, carry, group)?;
         // Every prime's residues (five primes bind the first again as the sixth), then the limbs.
         let mut bounds: Vec<Bound> = (0..NTT_MAX_PRIMES).map(|at| res.get(at).unwrap_or(&res[0])).map(|(buffer, n)| (buffer.clone(), 4 * *n as u64)).collect();
-        let out_bytes = if carry { carried_bytes(len, self.group) } else { 24 * len as u64 };
+        let out_bytes = if carry { carried_bytes(len, group) } else { 24 * len as u64 };
         bounds.push((out.clone(), out_bytes));
         let binds = Binds { access: CRT_ACCESS, at: 8, words: CRT_WORDS, bounds };
         let mut words = vec![0u32; CRT_WORDS];
-        words[2] = at as u32;
+        words[2] = at_u32;
         words[4..].copy_from_slice(&crt.device_words());
         let flags = if crt.is_signed() { SIGNED } else { 0 } | if carry { CARRY } else { 0 };
-        self.push(Pipe::Pool(Key { primes: crt.primes() as u32, flags, ..self.key(Kernel::Crt) }), binds, words, 0, (len, 1))
+        self.push(Pipe::Pool(Key { primes: crt.primes() as u32, flags, group, ..self.key(Kernel::Crt) }), binds, words, 0, (len, 1))
     }
 
     // Submitted, then `bytes` of `from` mapped: `from` itself where it can be, or its staging copy.
@@ -2806,7 +3069,7 @@ impl<'g> Job<'g> {
             })
             .collect();
         for step in &self.steps {
-            gpu.pipeline(&mut state.pipelines, &step.key);
+            gpu.ensure_pipeline(state, &step.key);
         }
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         // Compute passes, broken where a copy comes between them.
@@ -2904,7 +3167,7 @@ fn device() -> Result<&'static Gpu, Declined> {
 fn stream(work: impl FnOnce(&Gpu, &mut State) -> Result<(), Declined>) -> Result<(), Declined> {
     let gpu = device()?;
     let mut state = gpu.state.lock().unwrap_or_else(|e| e.into_inner());
-    gpu.scoped(|| work(gpu, &mut state), |()| ())
+    gpu.scoped(&mut state, |state| work(gpu, state), |()| ())
 }
 
 // `work` under the error scopes, one submission, `bytes` of its result read by `read_out`, all under
@@ -2914,7 +3177,8 @@ fn run(t: &Tuning, bytes: u64, work: impl FnOnce(&Gpu, &mut State, &mut Job) -> 
     let mut state = gpu.state.lock().unwrap_or_else(|e| e.into_inner());
     let state = &mut *state;
     let mapped = gpu.scoped(
-        || {
+        state,
+        |state| {
             let mut job = Job::new(gpu, t);
             let from = work(gpu, state, &mut job)?;
             job.submit(state, &from, bytes)
@@ -2930,7 +3194,13 @@ pub(crate) fn product(sizes: &NttSizes, a: &[u64], b: Option<&[u64]>, out: Out<'
     let len = out.coefficients();
     debug_assert!(sizes.sizes().iter().all(|&n| len <= n));
     let carry = matches!(out, Out::Carried(..));
-    let group = t.device_group.min(max_group(gpu));
+    let base_group = t.device_group.min(max_group(gpu));
+    let group = if carry {
+        carry_group(base_group, gpu.limits.max_compute_workgroup_storage_size)
+            .ok_or_else(|| declined("carrying CRT exceeds the device's workgroup storage"))?
+    } else {
+        base_group
+    };
     let bytes = if carry { carried_bytes(len, group) } else { 24 * len as u64 };
     let crt = CRT32.scaled(sizes);
     // Buffers sized by the longest transform, so growing products remake them only as sizes grow.
@@ -2945,7 +3215,7 @@ pub(crate) fn product(sizes: &NttSizes, a: &[u64], b: Option<&[u64]>, out: Out<'
             res.push((x, n));
         }
         let limbs = limbs_out(gpu, state, most as usize)?;
-        job.crt(&res, &limbs, len, 0, &crt, carry)?;
+        job.crt(&res, &limbs, len, 0, &crt, carry, group)?;
         Ok(limbs)
     };
     run(t, bytes, work, |limbs| land(limbs, out, group as usize))
@@ -3072,7 +3342,13 @@ fn whole_product64(n: usize, a: &[u64], b: Option<&[u64]>, out: Out<'_>, t: &Tun
     let gpu = device()?;
     let len = out.coefficients();
     let carry = matches!(out, Out::Carried(..));
-    let group = t.device_group64.min(max_group(gpu));
+    let base_group = t.device_group64.min(max_group(gpu));
+    let group = if carry {
+        carry_group(base_group, gpu.limits.max_compute_workgroup_storage_size)
+            .ok_or_else(|| declined("60-bit carrying CRT exceeds the device's workgroup storage"))?
+    } else {
+        base_group
+    };
     let bytes = if carry { carried_bytes(len, group) } else { 24 * len as u64 };
     let crt = CRT64.scaled(n);
     let work = |gpu: &Gpu, state: &mut State, job: &mut Job| {
@@ -3080,7 +3356,7 @@ fn whole_product64(n: usize, a: &[u64], b: Option<&[u64]>, out: Out<'_>, t: &Tun
         let (first, b) = ((&ops.a, a.len()), ops.b());
         let res = [prime64::<Q1>(gpu, state, job, first, b, n)?, prime64::<Q2>(gpu, state, job, first, b, n)?, prime64::<Q3>(gpu, state, job, first, b, n)?];
         let limbs = limbs_out(gpu, state, n)?;
-        job.crt64(&res, &limbs, len, 0, n, &crt, carry)?;
+        job.crt64(&res, &limbs, len, 0, n, &crt, carry, group)?;
         Ok(limbs)
     };
     run(t, bytes, work, |limbs| land(limbs, out, group as usize))
@@ -3090,7 +3366,13 @@ fn one_table_product64(n: usize, a: &[u64], b: Option<&[u64]>, out: Out<'_>, t: 
     let len = out.coefficients();
     let carry = matches!(out, Out::Carried(..));
     stream(|gpu, state| {
-        let group = t.device_group64.min(max_group(gpu));
+        let base_group = t.device_group64.min(max_group(gpu));
+        let group = if carry {
+            carry_group(base_group, gpu.limits.max_compute_workgroup_storage_size)
+                .ok_or_else(|| declined("60-bit carrying CRT exceeds the device's workgroup storage"))?
+        } else {
+            base_group
+        };
         let bytes = if carry { carried_bytes(len, group) } else { 24 * len as u64 };
         let ops = Operands::up(gpu, state, a, b, 8 * n as u64, 8 * n as u64)?;
         let (first, b) = ((&ops.a, a.len()), ops.b());
@@ -3109,7 +3391,7 @@ fn one_table_product64(n: usize, a: &[u64], b: Option<&[u64]>, out: Out<'_>, t: 
         }
         let out_buffer = limbs_out(gpu, state, n)?;
         let mut job = Job::new(gpu, t);
-        job.crt64(&res, &out_buffer, len, 0, n, &CRT64.scaled(n), carry)?;
+        job.crt64(&res, &out_buffer, len, 0, n, &CRT64.scaled(n), carry, group)?;
         let mapped = job.submit(state, &out_buffer, bytes)?;
         read(&mapped, bytes, |limbs| land(limbs, out, group as usize))
     })
@@ -3259,15 +3541,16 @@ impl TableSpec64 {
     }
 
     fn make<Q: NTTPrime64>(&self, job: &mut Job, slot: &mut Option<wgpu::Buffer>, aux: &mut Option<wgpu::Buffer>) -> Result<Table64, Declined> {
-        debug_assert!(self.cs < 32 && self.twists.len() == self.blocks * self.cs as usize);
+        debug_assert!(self.twists.len() == self.blocks * self.cs as usize);
         let gpu = job.gpu;
-        let (mut levels, mut t0) = (Vec::new(), 0);
+        let (mut levels, mut t0) = (Vec::new(), 0usize);
         for level in &self.levels {
             levels.push(t0);
-            t0 += level.len();
+            t0 = t0.checked_add(level.len()).ok_or_else(|| too_large("60-bit table size overflows usize"))?;
         }
+        let (t0_u32, entries) = check_table64_indices(t0, self.blocks, self.cs, self.twists.len())?;
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-        let buffer = gpu.ensure(slot, 16 * (t0 + (self.blocks << self.cs)) as u64, usage)?;
+        let buffer = gpu.ensure(slot, 16 * (t0 + entries) as u64, usage)?;
         for (level, &at) in self.levels.iter().zip(&levels) {
             gpu.queue.write_buffer(&buffer, 16 * at as u64, as_bytes(level.as_flattened()));
         }
@@ -3280,10 +3563,10 @@ impl TableSpec64 {
         let aux = gpu.ensure(aux, 16 * roots.len() as u64, usage)?;
         gpu.queue.write_buffer(&aux, 0, as_bytes(roots.as_flattened()));
         let mut words = prime_words64::<Q>();
-        words[T0_64] = t0 as u32;
+        words[T0_64] = t0_u32;
         words[CS64] = self.cs;
         let bounds = vec![(buffer.clone(), buffer.size()), (aux.clone(), aux.size())];
-        job.pass64(job.key64(Kernel64::Roots), bounds, words, (self.blocks << self.cs, 1))?;
+        job.pass64(job.key64(Kernel64::Roots), bounds, words, (entries, 1))?;
         Ok(Table64 { buffer, t0, cs: self.cs, levels })
     }
 }
@@ -3359,9 +3642,19 @@ impl Rows64 {
     // What a batch of b columns from j0 loads: slot r b + j is slot r len + j0 + j, taking limb (n - s)
     // mod n or 0. Only rows from the first with a limb are sent, b words a row; under them slot 0's
     // limb is sent as a word.
-    fn chunk(&self, limbs: &[u64], j0: usize, b: usize, chunk: &mut Vec<u64>) -> Vec<(usize, u32)> {
+    fn chunk(&self, limbs: &[u64], j0: usize, b: usize, chunk: &mut Vec<u64>) -> Result<Vec<(usize, u32)>, Declined> {
         let Split64 { rows, len, .. } = self.split;
         let (n, la) = (self.n, limbs.len());
+        if la == 0 {
+            chunk.clear();
+            #[cfg(test)]
+            reach64(reached64::NONE);
+            let sent = rows
+                .checked_mul(b)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| too_large("60-bit batch slot offset exceeds u32"))?;
+            return Ok(vec![(SENT64, sent), (FIRST64, 0), (LIMB0_64, 0), (LIMB0_64 + 1, 0)]);
+        }
         // Row r's least limb in the batch falls as r grows.
         let first = (0..rows).find(|&r| n - r * len - j0 - (b - 1) < la).unwrap_or(rows);
         chunk.clear();
@@ -3383,7 +3676,11 @@ impl Rows64 {
         let first_slot = j0 == 0 && first > 0;
         #[cfg(test)]
         reach64(if first == 0 { reached64::ROW0 } else { 0 } | if first_slot { reached64::FIRST } else { 0 } | if first == rows { reached64::NONE } else { 0 });
-        vec![(SENT64, (first * b) as u32), (FIRST64, first_slot as u32), (LIMB0_64, limbs[0] as u32), (LIMB0_64 + 1, (limbs[0] >> 32) as u32)]
+        let sent = first
+            .checked_mul(b)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| too_large("60-bit batch slot offset exceeds u32"))?;
+        Ok(vec![(SENT64, sent), (FIRST64, first_slot as u32), (LIMB0_64, limbs[0] as u32), (LIMB0_64 + 1, (limbs[0] >> 32) as u32)])
     }
 
     // The forward column levels of an operand on each of `primes`, b columns a batch, each batch's
@@ -3404,7 +3701,7 @@ impl Rows64 {
         let (mut flight, mut chunk) = (None, Vec::new());
         for (i, j0) in (0..len).step_by(b).enumerate() {
             let set = if host { i % 2 } else { 0 };
-            let words = self.chunk(limbs, j0, b, &mut chunk);
+            let words = self.chunk(limbs, j0, b, &mut chunk)?;
             let sent = 8 * chunk.len().max(1) as u64;
             let ops = gpu.ensure(&mut state.chunks64[set], sent, USAGE)?;
             gpu.queue.write_buffer(&ops, 0, as_bytes(&chunk));
@@ -3534,7 +3831,8 @@ impl Rows64 {
                 batches.push(batch);
             }
             let out = gpu.ensure(&mut state.batch_out64[set], 3 * bytes, USAGE)?;
-            job.crt64(&batches, &out, points, 0, points, &crt, false)?;
+            let crt_group = job.group64;
+            job.crt64(&batches, &out, points, 0, points, &crt, false, crt_group)?;
             if !host {
                 let mapped = job.submit(state, &out, 3 * bytes)?;
                 read(&mapped, 3 * bytes, |got| put(&mut landing, res, j0, got))?;
@@ -3823,6 +4121,7 @@ fn twists_up<T: Word>(gpu: &Gpu, state: &mut State, terms: &[DeviceTerm<T>]) -> 
     if table.is_empty() {
         return Ok((None, at));
     }
+    check_terms_indices(table.len(), runs.len(), 0)?;
     let [w, r] = &mut state.twist;
     let up = [(gpu.write(w, &table)?, size_of_val(&table[..]) as u64), (gpu.write(r, &runs)?, size_of_val(&runs[..]) as u64)];
     Ok((Some(up), at))
@@ -3841,8 +4140,8 @@ pub(crate) fn spectrum_term32(sizes: &NttSizes, acc: &DeviceSpectrum, x: &Device
                 bounds.extend([table.clone(), runs.clone()]);
                 log = *l;
             }
-            let mut params = with_ntt_prime(idx, PrimeOf).params(0, log as usize, at[slot].0);
-            params[LIMBS] = at[slot].1 as u32;
+            let mut params = with_ntt_prime(idx, PrimeOf).params_checked(0, log as usize, at[slot].0)?;
+            params[LIMBS] = u32::try_from(at[slot].1).map_err(|_| too_large("spectrum twist run offset exceeds u32"))?;
             if let Some([k, kp]) = term.scale {
                 (params[LIMBS + 1], params[LIMBS + 2]) = (k, kp);
             }
@@ -3853,7 +4152,7 @@ pub(crate) fn spectrum_term32(sizes: &NttSizes, acc: &DeviceSpectrum, x: &Device
 }
 
 /// The same on the three 60-bit primes at n points.
-pub(crate) fn spectrum_term64(n: usize, acc: &DeviceSpectrum, x: &DeviceSpectrum, y: &DeviceSpectrum, terms: &[DeviceTerm<u64>; 3], t: &Tuning) -> Result<(), Declined> {
+pub(crate) fn spectrum_term64(n: usize, acc: &DeviceSpectrum, x: &DeviceSpectrum, y: &DeviceSpectrum, terms: &[DeviceTerm<u64>; 3], wide: bool, t: &Tuning) -> Result<(), Declined> {
     stream(|gpu, state| {
         let (twist, at) = twists_up(gpu, state, terms)?;
         let mut job = Job::new(gpu, t);
@@ -3865,44 +4164,79 @@ pub(crate) fn spectrum_term64(n: usize, acc: &DeviceSpectrum, x: &DeviceSpectrum
                 bounds.extend([table.clone(), runs.clone()]);
                 words[3] = *log;
             }
-            (words[4], words[5]) = ((at[p].0 / 2) as u32, (at[p].1 / 2) as u32);
+            words[4] = u32::try_from(at[p].0 / 2).map_err(|_| too_large("60-bit spectrum twist table offset exceeds u32"))?;
+            words[5] = u32::try_from(at[p].1 / 2).map_err(|_| too_large("60-bit spectrum twist run offset exceeds u32"))?;
             if let Some(k) = term.scale {
                 put_root64(&mut words, 6, k);
             }
-            job.pass64(Key64 { flags: term.flags(), ..job.key64(Kernel64::Term) }, bounds, words, (n, 1))?;
+            let flags = term.flags() | if wide && !term.fresh { WIDE } else { 0 };
+            job.pass64(Key64 { flags, ..job.key64(Kernel64::Term) }, bounds, words, (n, 1))?;
         }
         job.send(state).map(|_| ())
     })
 }
 
-struct TermsChunk<'a> {
-    ops: Vec<&'a DeviceSpectrum>,
-    terms: Vec<(usize, u8, u8)>,
-    fresh: bool,
+pub(crate) enum TermsChunk<Op> {
+    Fused {
+        ops: Vec<Op>,
+        terms: Vec<(usize, u8, u8)>,
+        fresh: bool,
+        wide: bool,
+    },
+    Single {
+        ti: usize,
+        fresh: bool,
+        wide: bool,
+    },
 }
 
-fn chunk_terms<'a, T>(items: &[(&'a DeviceSpectrum, &'a DeviceSpectrum, &[DeviceTerm<T>])], fresh: bool, max_storage: usize) -> Vec<TermsChunk<'a>> {
+pub(crate) fn plan_term_chunks<Op: Copy + PartialEq>(items: &[(Op, Op, bool)], fresh: bool, wide: bool, max_storage: usize) -> Vec<TermsChunk<Op>> {
     let limit = max_storage.min(READ_ACCESS.len());
     let mut chunks = Vec::new();
-    let mut ops: Vec<&'a DeviceSpectrum> = Vec::new();
+    let mut ops: Vec<Op> = Vec::new();
     let mut terms: Vec<(usize, u8, u8)> = Vec::new();
     let mut twisted = false;
     let mut chunk_fresh = fresh;
-    for (ti, &(x, y, per_prime)) in items.iter().enumerate() {
-        let item_twisted = per_prime.iter().any(|t| t.twist.is_some());
-        let find = |ops: &[&DeviceSpectrum], s: &DeviceSpectrum| ops.iter().position(|&o| std::ptr::eq(o, s));
+    let mut chunk_wide = wide && !fresh;
+    for (ti, &(x, y, item_twisted)) in items.iter().enumerate() {
+        let single_ops = if x == y { 1 } else { 2 };
+        let single_needed = 1 + single_ops + 1 + if item_twisted { 2 } else { 0 };
+        if single_needed > limit {
+            if !terms.is_empty() {
+                chunks.push(TermsChunk::Fused {
+                    ops: std::mem::take(&mut ops),
+                    terms: std::mem::take(&mut terms),
+                    fresh: chunk_fresh,
+                    wide: chunk_wide,
+                });
+                twisted = false;
+                chunk_fresh = false;
+                chunk_wide = false;
+            }
+            chunks.push(TermsChunk::Single { ti, fresh: chunk_fresh, wide: chunk_wide });
+            chunk_fresh = false;
+            chunk_wide = false;
+            continue;
+        }
+        let find = |ops: &[Op], s: Op| ops.iter().position(|&o| o == s);
         let xi_cur = find(&ops, x);
         let yi_cur = find(&ops, y);
-        let added = xi_cur.is_none() as usize + (yi_cur.is_none() && !std::ptr::eq(x, y)) as usize;
+        let added = xi_cur.is_none() as usize + (yi_cur.is_none() && x != y) as usize;
         let new_ops = ops.len() + added;
         let new_twisted = twisted || item_twisted;
         let needed = 1 + new_ops + 1 + if new_twisted { 2 } else { 0 };
         if !terms.is_empty() && (terms.len() == MAX_FUSED_TERMS || new_ops > MAX_FUSED_OPS || needed > limit) {
-            chunks.push(TermsChunk { ops: std::mem::take(&mut ops), terms: std::mem::take(&mut terms), fresh: chunk_fresh });
+            chunks.push(TermsChunk::Fused {
+                ops: std::mem::take(&mut ops),
+                terms: std::mem::take(&mut terms),
+                fresh: chunk_fresh,
+                wide: chunk_wide,
+            });
             twisted = false;
             chunk_fresh = false;
+            chunk_wide = false;
         }
-        let mut idx = |s: &'a DeviceSpectrum| -> u8 {
+        let mut idx = |s: Op| -> u8 {
             if let Some(i) = find(&ops, s) {
                 i as u8
             } else {
@@ -3916,13 +4250,27 @@ fn chunk_terms<'a, T>(items: &[(&'a DeviceSpectrum, &'a DeviceSpectrum, &[Device
         twisted |= item_twisted;
     }
     if !terms.is_empty() {
-        chunks.push(TermsChunk { ops, terms, fresh: chunk_fresh });
+        chunks.push(TermsChunk::Fused { ops, terms, fresh: chunk_fresh, wide: chunk_wide });
     }
     chunks
 }
 
+fn chunk_terms<'a, T>(
+    items: &[(&'a DeviceSpectrum, &'a DeviceSpectrum, &[DeviceTerm<T>])],
+    fresh: bool,
+    wide: bool,
+    max_storage: usize,
+) -> Vec<TermsChunk<*const DeviceSpectrum>> {
+    let summary: Vec<(*const DeviceSpectrum, *const DeviceSpectrum, bool)> = items
+        .iter()
+        .map(|&(x, y, per)| (x as *const DeviceSpectrum, y as *const DeviceSpectrum, per.iter().any(|t| t.twist.is_some())))
+        .collect();
+    plan_term_chunks(&summary, fresh, wide, max_storage)
+}
+
 /// acc ±= sum_j x_j y_j in fused passes over `acc`, deduplicating shared operands within the
-/// device's storage-buffer limit.
+/// device's storage-buffer limit (and falling back to single-term dispatches when a term needs fewer
+/// bindings than the fused pass).
 pub(crate) fn spectrum_terms32(
     sizes: &NttSizes,
     acc: &DeviceSpectrum,
@@ -3932,27 +4280,48 @@ pub(crate) fn spectrum_terms32(
 ) -> Result<(), Declined> {
     stream(|gpu, state| {
         let refs: Vec<(&DeviceSpectrum, &DeviceSpectrum, &[DeviceTerm<u32>])> = items.iter().map(|(x, y, v)| (*x, *y, v.as_slice())).collect();
-        let chunks = chunk_terms(&refs, fresh, terms_storage(gpu));
+        let chunks = chunk_terms(&refs, fresh, false, terms_storage(gpu));
         let (mut meta, mut table, mut runs) = (Vec::new(), Vec::new(), Vec::new());
-        let mut meta_offs = Vec::with_capacity(chunks.len() * sizes.cnt);
+        let mut meta_offs = Vec::new();
+        let mut single_offs = Vec::new();
         for chunk in &chunks {
-            for slot in 0..sizes.cnt {
-                meta_offs.push(meta.len());
-                for &(ti, ..) in &chunk.terms {
-                    let term = &items[ti].2[slot];
-                    if let Some((w, r, log)) = &term.twist {
-                        meta.extend_from_slice(&[*log, table.len() as u32, runs.len() as u32, 0]);
-                        table.extend_from_slice(w);
-                        runs.extend_from_slice(r);
-                    } else if let Some([k, kp]) = term.scale {
-                        meta.extend_from_slice(&[k, kp, 0, 0]);
-                    } else {
-                        meta.extend_from_slice(&[0, 0, 0, 0]);
+            match chunk {
+                TermsChunk::Fused { terms, .. } => {
+                    for slot in 0..sizes.cnt {
+                        meta_offs.push(meta.len());
+                        for &(ti, ..) in terms {
+                            let term = &items[ti].2[slot];
+                            if let Some((w, r, log)) = &term.twist {
+                                let t_off = u32::try_from(table.len()).map_err(|_| too_large("spectrum twist table exceeds u32"))?;
+                                let r_off = u32::try_from(runs.len()).map_err(|_| too_large("spectrum twist runs exceed u32"))?;
+                                meta.extend_from_slice(&[*log, t_off, r_off, 0]);
+                                table.extend_from_slice(w);
+                                runs.extend_from_slice(r);
+                            } else if let Some([k, kp]) = term.scale {
+                                meta.extend_from_slice(&[k, kp, 0, 0]);
+                            } else {
+                                meta.extend_from_slice(&[0, 0, 0, 0]);
+                            }
+                        }
+                    }
+                }
+                TermsChunk::Single { ti, .. } => {
+                    for slot in 0..sizes.cnt {
+                        single_offs.push((table.len(), runs.len()));
+                        if let Some((w, r, _)) = &items[*ti].2[slot].twist {
+                            table.extend_from_slice(w);
+                            runs.extend_from_slice(r);
+                        }
                     }
                 }
             }
         }
-        let meta_buf = (gpu.write(&mut state.terms_meta, &meta)?, size_of_val(&meta[..]) as u64);
+        check_terms_indices(table.len(), runs.len(), meta.len())?;
+        let meta_buf = if meta.is_empty() {
+            None
+        } else {
+            Some((gpu.write(&mut state.terms_meta, &meta)?, size_of_val(&meta[..]) as u64))
+        };
         let twist = if table.is_empty() {
             None
         } else {
@@ -3960,31 +4329,59 @@ pub(crate) fn spectrum_terms32(
             Some([(gpu.write(w, &table)?, size_of_val(&table[..]) as u64), (gpu.write(r, &runs)?, size_of_val(&runs[..]) as u64)])
         };
         let mut job = Job::new(gpu, t);
-        let mut off_i = 0;
+        let (mut off_i, mut single_i) = (0, 0);
         for chunk in &chunks {
-            for (slot, (&idx, &n)) in sizes.primes().iter().zip(sizes.sizes()).enumerate() {
-                let meta_at = meta_offs[off_i];
-                off_i += 1;
-                let points = |s: &DeviceSpectrum| (s.buffers[slot].clone(), 4 * n as u64);
-                let mut term_ops = [TermOp::default(); MAX_FUSED_TERMS];
-                let mut slot_twisted = false;
-                for (j, &(ti, xi, yi)) in chunk.terms.iter().enumerate() {
-                    let tf = items[ti].2[slot].flags();
-                    slot_twisted |= tf & TWISTED != 0;
-                    term_ops[j] = TermOp { x: xi, y: yi, flags: (tf & !FRESH) as u8 };
+            match chunk {
+                TermsChunk::Fused { ops, terms, fresh, .. } => {
+                    let meta_buf = meta_buf.as_ref().expect("fused chunk writes term metadata");
+                    for (slot, (&idx, &n)) in sizes.primes().iter().zip(sizes.sizes()).enumerate() {
+                        let meta_at = meta_offs[off_i];
+                        off_i += 1;
+                        let points = |s: &DeviceSpectrum| (s.buffers[slot].clone(), 4 * n as u64);
+                        let mut term_ops = [TermOp::default(); MAX_FUSED_TERMS];
+                        let mut slot_twisted = false;
+                        for (j, &(ti, xi, yi)) in terms.iter().enumerate() {
+                            let tf = items[ti].2[slot].flags();
+                            slot_twisted |= tf & TWISTED != 0;
+                            term_ops[j] = TermOp { x: xi, y: yi, flags: (tf & !FRESH) as u8 };
+                        }
+                        let mut bounds = Vec::with_capacity(2 + ops.len() + if slot_twisted { 2 } else { 0 });
+                        bounds.push(points(acc));
+                        // SAFETY: every pointer in `ops` borrows from `items` for the duration of this call.
+                        bounds.extend(ops.iter().map(|&s| points(unsafe { &*s })));
+                        bounds.push(meta_buf.clone());
+                        if slot_twisted {
+                            let [tb, rb] = twist.as_ref().unwrap();
+                            bounds.extend([tb.clone(), rb.clone()]);
+                        }
+                        let flags = if *fresh { FRESH } else { 0 } | if slot_twisted { TWISTED } else { 0 };
+                        let key = Key { flags, ops: ops.len() as u8, terms_len: terms.len() as u8, terms: term_ops, ..job.key(Kernel::Terms) };
+                        let params = with_ntt_prime(idx, PrimeOf).params_checked(0, 0, meta_at)?;
+                        job.pass(key, bounds, params, (n, 1))?;
+                    }
                 }
-                let mut bounds = Vec::with_capacity(2 + chunk.ops.len() + if slot_twisted { 2 } else { 0 });
-                bounds.push(points(acc));
-                bounds.extend(chunk.ops.iter().map(|s| points(s)));
-                bounds.push(meta_buf.clone());
-                if slot_twisted {
-                    let [tb, rb] = twist.as_ref().unwrap();
-                    bounds.extend([tb.clone(), rb.clone()]);
+                TermsChunk::Single { ti, fresh, .. } => {
+                    let (x, y, per) = &items[*ti];
+                    for (slot, (&idx, &n)) in sizes.primes().iter().zip(sizes.sizes()).enumerate() {
+                        let (table_off, runs_off) = single_offs[single_i];
+                        single_i += 1;
+                        let term = &per[slot];
+                        let points = |s: &DeviceSpectrum| (s.buffers[slot].clone(), 4 * n as u64);
+                        let mut bounds = vec![points(acc), points(x), points(y)];
+                        let mut log = 0;
+                        if let (Some((_, _, l)), Some([tb, rb])) = (&term.twist, &twist) {
+                            bounds.extend([tb.clone(), rb.clone()]);
+                            log = *l;
+                        }
+                        let mut params = with_ntt_prime(idx, PrimeOf).params_checked(0, log as usize, table_off)?;
+                        params[LIMBS] = u32::try_from(runs_off).map_err(|_| too_large("spectrum twist run offset exceeds u32"))?;
+                        if let Some([k, kp]) = term.scale {
+                            (params[LIMBS + 1], params[LIMBS + 2]) = (k, kp);
+                        }
+                        let flags = (term.flags() & !FRESH) | if *fresh { FRESH } else { 0 };
+                        job.pass(Key { flags, ..job.key(Kernel::Term) }, bounds, params, (n, 1))?;
+                    }
                 }
-                let flags = if chunk.fresh { FRESH } else { 0 } | if slot_twisted { TWISTED } else { 0 };
-                let key = Key { flags, ops: chunk.ops.len() as u8, terms_len: chunk.terms.len() as u8, terms: term_ops, ..job.key(Kernel::Terms) };
-                let params = with_ntt_prime(idx, PrimeOf).params(0, 0, meta_at);
-                job.pass(key, bounds, params, (n, 1))?;
             }
         }
         job.send(state).map(|_| ())
@@ -3997,31 +4394,53 @@ pub(crate) fn spectrum_terms64(
     acc: &DeviceSpectrum,
     items: &[(&DeviceSpectrum, &DeviceSpectrum, [DeviceTerm<u64>; 3])],
     fresh: bool,
+    wide: bool,
     t: &Tuning,
 ) -> Result<(), Declined> {
     stream(|gpu, state| {
         let refs: Vec<(&DeviceSpectrum, &DeviceSpectrum, &[DeviceTerm<u64>])> = items.iter().map(|(x, y, v)| (*x, *y, v.as_slice())).collect();
-        let chunks = chunk_terms(&refs, fresh, terms_storage(gpu));
+        let chunks = chunk_terms(&refs, fresh, wide, terms_storage(gpu));
         let (mut meta, mut table, mut runs) = (Vec::new(), Vec::new(), Vec::new());
-        let mut meta_offs = Vec::with_capacity(chunks.len() * 3);
+        let mut meta_offs = Vec::new();
+        let mut single_offs = Vec::new();
         for chunk in &chunks {
-            for p in 0..3 {
-                meta_offs.push(meta.len());
-                for &(ti, ..) in &chunk.terms {
-                    let term = &items[ti].2[p];
-                    if let Some((w, r, log)) = &term.twist {
-                        meta.extend_from_slice(&[*log, (table.len() / 2) as u32, (runs.len() / 2) as u32, 0]);
-                        table.extend_from_slice(w);
-                        runs.extend_from_slice(r);
-                    } else if let Some([w, q]) = term.scale {
-                        meta.extend_from_slice(&[w as u32, (w >> 32) as u32, q as u32, (q >> 32) as u32]);
-                    } else {
-                        meta.extend_from_slice(&[0, 0, 0, 0]);
+            match chunk {
+                TermsChunk::Fused { terms, .. } => {
+                    for p in 0..3 {
+                        meta_offs.push(meta.len());
+                        for &(ti, ..) in terms {
+                            let term = &items[ti].2[p];
+                            if let Some((w, r, log)) = &term.twist {
+                                let t_off = u32::try_from(table.len() / 2).map_err(|_| too_large("60-bit spectrum twist table exceeds u32"))?;
+                                let r_off = u32::try_from(runs.len() / 2).map_err(|_| too_large("60-bit spectrum twist runs exceed u32"))?;
+                                meta.extend_from_slice(&[*log, t_off, r_off, 0]);
+                                table.extend_from_slice(w);
+                                runs.extend_from_slice(r);
+                            } else if let Some([w, q]) = term.scale {
+                                meta.extend_from_slice(&[w as u32, (w >> 32) as u32, q as u32, (q >> 32) as u32]);
+                            } else {
+                                meta.extend_from_slice(&[0, 0, 0, 0]);
+                            }
+                        }
+                    }
+                }
+                TermsChunk::Single { ti, .. } => {
+                    for p in 0..3 {
+                        single_offs.push((table.len(), runs.len()));
+                        if let Some((w, r, _)) = &items[*ti].2[p].twist {
+                            table.extend_from_slice(w);
+                            runs.extend_from_slice(r);
+                        }
                     }
                 }
             }
         }
-        let meta_buf = (gpu.write(&mut state.terms_meta, &meta)?, size_of_val(&meta[..]) as u64);
+        check_terms_indices(table.len(), runs.len(), meta.len())?;
+        let meta_buf = if meta.is_empty() {
+            None
+        } else {
+            Some((gpu.write(&mut state.terms_meta, &meta)?, size_of_val(&meta[..]) as u64))
+        };
         let twist = if table.is_empty() {
             None
         } else {
@@ -4030,33 +4449,99 @@ pub(crate) fn spectrum_terms64(
         };
         let mut job = Job::new(gpu, t);
         let base_words = primes_words64();
-        let mut off_i = 0;
+        let (mut off_i, mut single_i) = (0, 0);
         for chunk in &chunks {
-            for (p, &base) in base_words.iter().enumerate() {
-                let meta_at = meta_offs[off_i];
-                off_i += 1;
-                let points = |s: &DeviceSpectrum| (s.buffers[p].clone(), 8 * n as u64);
-                let mut term_ops = [TermOp::default(); MAX_FUSED_TERMS];
-                let mut slot_twisted = false;
-                for (j, &(ti, xi, yi)) in chunk.terms.iter().enumerate() {
-                    let tf = items[ti].2[p].flags();
-                    slot_twisted |= tf & TWISTED != 0;
-                    term_ops[j] = TermOp { x: xi, y: yi, flags: (tf & !FRESH) as u8 };
+            match chunk {
+                TermsChunk::Fused { ops, terms, fresh, wide } => {
+                    let meta_buf = meta_buf.as_ref().expect("fused chunk writes term metadata");
+                    for (p, &base) in base_words.iter().enumerate() {
+                        let meta_at = meta_offs[off_i];
+                        off_i += 1;
+                        let points = |s: &DeviceSpectrum| (s.buffers[p].clone(), 8 * n as u64);
+                        let mut term_ops = [TermOp::default(); MAX_FUSED_TERMS];
+                        let mut slot_twisted = false;
+                        for (j, &(ti, xi, yi)) in terms.iter().enumerate() {
+                            let tf = items[ti].2[p].flags();
+                            slot_twisted |= tf & TWISTED != 0;
+                            term_ops[j] = TermOp { x: xi, y: yi, flags: (tf & !FRESH) as u8 };
+                        }
+                        let mut bounds = Vec::with_capacity(2 + ops.len() + if slot_twisted { 2 } else { 0 });
+                        bounds.push(points(acc));
+                        // SAFETY: every pointer in `ops` borrows from `items` for the duration of this call.
+                        bounds.extend(ops.iter().map(|&s| points(unsafe { &*s })));
+                        bounds.push(meta_buf.clone());
+                        if slot_twisted {
+                            let [tb, rb] = twist.as_ref().unwrap();
+                            bounds.extend([tb.clone(), rb.clone()]);
+                        }
+                        let flags = if *fresh { FRESH } else { 0 } | if *wide && !*fresh { WIDE } else { 0 } | if slot_twisted { TWISTED } else { 0 };
+                        let key = Key64 { flags, ops: ops.len() as u8, terms_len: terms.len() as u8, terms: term_ops, ..job.key64(Kernel64::Terms) };
+                        let mut words = base;
+                        words[3] = u32::try_from(meta_at).map_err(|_| too_large("60-bit spectrum metadata offset exceeds u32"))?;
+                        job.pass64(key, bounds, words, (n, 1))?;
+                    }
                 }
-                let mut bounds = Vec::with_capacity(2 + chunk.ops.len() + if slot_twisted { 2 } else { 0 });
-                bounds.push(points(acc));
-                bounds.extend(chunk.ops.iter().map(|s| points(s)));
-                bounds.push(meta_buf.clone());
-                if slot_twisted {
-                    let [tb, rb] = twist.as_ref().unwrap();
-                    bounds.extend([tb.clone(), rb.clone()]);
+                TermsChunk::Single { ti, fresh, wide } => {
+                    let (x, y, per) = &items[*ti];
+                    for (p, &base) in base_words.iter().enumerate() {
+                        let (table_off, runs_off) = single_offs[single_i];
+                        single_i += 1;
+                        let term = &per[p];
+                        let points = |s: &DeviceSpectrum| (s.buffers[p].clone(), 8 * n as u64);
+                        let mut bounds = vec![points(acc), points(x), points(y)];
+                        let mut words = base;
+                        if let (Some((_, _, log)), Some([tb, rb])) = (&term.twist, &twist) {
+                            bounds.extend([tb.clone(), rb.clone()]);
+                            words[3] = *log;
+                        }
+                        words[4] = u32::try_from(table_off / 2).map_err(|_| too_large("60-bit spectrum twist table offset exceeds u32"))?;
+                        words[5] = u32::try_from(runs_off / 2).map_err(|_| too_large("60-bit spectrum twist run offset exceeds u32"))?;
+                        if let Some(k) = term.scale {
+                            put_root64(&mut words, 6, k);
+                        }
+                        let flags = (term.flags() & !FRESH) | if *fresh { FRESH } else { 0 } | if *wide && !*fresh { WIDE } else { 0 };
+                        job.pass64(Key64 { flags, ..job.key64(Kernel64::Term) }, bounds, words, (n, 1))?;
+                    }
                 }
-                let flags = if chunk.fresh { FRESH } else { 0 } | if slot_twisted { TWISTED } else { 0 };
-                let key = Key64 { flags, ops: chunk.ops.len() as u8, terms_len: chunk.terms.len() as u8, terms: term_ops, ..job.key64(Kernel64::Terms) };
-                let mut words = base;
-                words[3] = meta_at as u32;
-                job.pass64(key, bounds, words, (n, 1))?;
             }
+        }
+        job.send(state).map(|_| ())
+    })
+}
+
+/// acc *= scales[slot] mod P on the pool's primes at their sizes.
+pub(crate) fn spectrum_scale32(sizes: &NttSizes, acc: &DeviceSpectrum, scales: &[[u32; 2]], t: &Tuning) -> Result<(), Declined> {
+    stream(|gpu, state| {
+        let mut job = Job::new(gpu, t);
+        for (slot, ((&idx, &n), &[k, kp])) in sizes.primes().iter().zip(sizes.sizes()).zip(scales).enumerate() {
+            if k == 1 {
+                continue;
+            }
+            let mut params = with_ntt_prime(idx, PrimeOf).params_checked(0, n, 0)?;
+            (params[LIMBS + 1], params[LIMBS + 2]) = (k, kp);
+            job.pass(job.key(Kernel::Scale), vec![(acc.buffers[slot].clone(), 4 * n as u64)], params, (n, 1))?;
+        }
+        if job.steps.is_empty() {
+            return Ok(());
+        }
+        job.send(state).map(|_| ())
+    })
+}
+
+/// acc *= scales[p] mod Q on the three 60-bit primes at n points.
+pub(crate) fn spectrum_scale64(n: usize, acc: &DeviceSpectrum, scales: &[[u64; 2]; 3], t: &Tuning) -> Result<(), Declined> {
+    stream(|gpu, state| {
+        let mut job = Job::new(gpu, t);
+        let words = primes_words64();
+        for (p, (mut words, &scale)) in words.into_iter().zip(scales).enumerate() {
+            if scale[0] == 1 {
+                continue;
+            }
+            put_root64(&mut words, 6, scale);
+            job.pass64(job.key64(Kernel64::Scale), vec![(acc.buffers[p].clone(), 8 * n as u64)], words, (n, 1))?;
+        }
+        if job.steps.is_empty() {
+            return Ok(());
         }
         job.send(state).map(|_| ())
     })
@@ -4102,7 +4587,8 @@ pub(crate) fn spectrum_invert32(sizes: &NttSizes, s: &DeviceSpectrum, crt: &Scal
             res.push((buffer.clone(), n));
         }
         let limbs = limbs_out(gpu, state, len)?;
-        job.crt(&res, &limbs, len, from, crt, false)?;
+        let crt_group = job.group;
+        job.crt(&res, &limbs, len, from, crt, false, crt_group)?;
         Ok(limbs)
     };
     run(t, 24 * len as u64, work, |limbs| spread(limbs, out))
@@ -4123,7 +4609,8 @@ pub(crate) fn spectrum_invert64(n: usize, s: &DeviceSpectrum, wide: bool, crt: &
             job.network64(&points, n, words, table, true, 4, None, false)?;
         }
         let limbs = limbs_out(gpu, state, len)?;
-        job.crt64(&s.buffers, &limbs, len, from, n, crt, false)?;
+        let crt_group = job.group64;
+        job.crt64(&s.buffers, &limbs, len, from, n, crt, false, crt_group)?;
         Ok(limbs)
     };
     run(t, 24 * len as u64, work, |limbs| spread(limbs, out))
@@ -4192,7 +4679,7 @@ pub(crate) fn probe<P: NTTPrime32>(op: u32, cases: &[u32], wide: bool) -> Result
         let x = gpu.ensure(&mut state.points[0], 8 * count as u64, USAGE)?;
         let input = gpu.upload(&mut state.limbs[0], &cases[..4 * count], 0)?;
         let bounds = vec![(x.clone(), 8 * count as u64), (input, 16 * count as u64)];
-        job.pass(job.key(Kernel::Probe), bounds, Prime::of::<P>().params(0, 0, op as usize), (count, 1))?;
+        job.pass(job.key(Kernel::Probe), bounds, Prime::of::<P>().params_checked(0, 0, op as usize)?, (count, 1))?;
         Ok(x)
     };
     run(&Tuning::preset(1).with_device_int64(wide as u32), 8 * count as u64, work, |words| as_bytes_mut(&mut out).copy_from_slice(words))?;
