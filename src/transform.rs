@@ -1230,7 +1230,7 @@ pub fn ntt64<Q: NTTPrime64, D: NTTDir>(buf: &mut [u64], tw: &impl NTTTwidles64<Q
     if n < 2 {
         return;
     }
-    validate_ntt64::<Q>(n, tw);
+    validate_ntt64::<Q>(n, tw, Some(tuning.leaf64));
     placed(tuning.pool_from64, n, tuning, |t| {
         let grain = t.cut_last.grain(n, core_splits(n, t));
         if D::INV {
@@ -2503,7 +2503,7 @@ fn block64_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<
 pub fn ntt64_reduced<Q: NTTPrime64, D: NTTDir>(buf: &mut [u64], tw: &impl NTTTwidles64<Q>) {
     let n = buf.len();
     if n >= 2 {
-        validate_ntt64::<Q>(n, tw);
+        validate_ntt64::<Q>(n, tw, None);
         reduced64::<Q, D>(buf, tw, (1, 0));
     }
 }

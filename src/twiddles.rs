@@ -88,7 +88,7 @@ pub(crate) fn validate_ntt32<P: NTTPrime32>(n: usize, tw: &impl NTTTwidles32<P>)
     }
 }
 
-pub(crate) fn validate_ntt64<Q: NTTPrime64>(n: usize, tw: &impl NTTTwidles64<Q>) {
+pub(crate) fn validate_ntt64<Q: NTTPrime64>(n: usize, tw: &impl NTTTwidles64<Q>, leaf: Option<usize>) {
     assert!(valid_size64::<Q>(n), "{} has no transform of {n} points", Q::P);
     let core = 1usize << n.trailing_zeros();
     let odd = n / core;
@@ -100,7 +100,7 @@ pub(crate) fn validate_ntt64<Q: NTTPrime64>(n: usize, tw: &impl NTTTwidles64<Q>)
     for block in 0..odd {
         let have = tw.core(block).len();
         assert!(
-            have >= core || tw.leaves(block).is_some(),
+            have >= core || leaf.is_some_and(|leaf| tw.leaves(block).is_some_and(|leaves| leaves.covers(core, have, leaf))),
             "a 60-bit twiddle table core of {have} roots is too short for {n} points (core {core})"
         );
     }
@@ -633,6 +633,13 @@ pub trait Tables64<Q: NTTPrime64>: Send + Sync {
 #[cfg(not(feature = "std"))]
 pub enum LeafRoots64 {}
 
+#[cfg(not(feature = "std"))]
+impl LeafRoots64 {
+    pub(crate) fn covers(&self, _core: usize, _have: usize, _leaf: usize) -> bool {
+        match *self {}
+    }
+}
+
 #[cfg(feature = "std")]
 pub struct LeafRoots64 {
     spine: Vec<[u64; 2]>,
@@ -642,6 +649,14 @@ pub struct LeafRoots64 {
 
 #[cfg(feature = "std")]
 impl LeafRoots64 {
+    pub(crate) fn covers(&self, core: usize, have: usize, leaf: usize) -> bool {
+        let need_kept = (core / leaf.max(1)).saturating_mul(64).clamp(64.min(core), core);
+        self.spine.len() >= core.trailing_zeros() as usize
+            && self.steps.len() >= (core.trailing_zeros() as usize).saturating_sub(1)
+            && self.unit.len() >= leaf.min(core)
+            && have >= need_kept
+    }
+
     // Block i of the layer with m blocks as its own table: root (m + i) 2^d + j is the spine's at depth
     // d times the steps of i's bits, times `unit[2^d + j]`, each brought under p.
     pub(crate) fn leaf<Q: NTTPrime64>(&self, m: usize, i: usize, out: &mut [[u64; 2]]) {

@@ -445,10 +445,14 @@ pub(crate) type Passes = Vec<(u32, u32, Option<bool>)>;
 // The core's passes for 2^k-point blocks. Where a block and workgroup memory hold a tile of 2^t, every
 // pass but the last strides over at least `columns` columns and the last takes up to t layers: the
 // fewest passes, layers spread evenly. Elsewhere passes of `regs` layers in registers.
+fn tile_workgroup_bytes(t: u32) -> u64 {
+    (4 * tile_words(t) as u64).next_multiple_of(16)
+}
+
 fn schedule(k: u32, regs: u32, group: u32, columns: u32, storage: u32) -> Passes {
     let t = group.trailing_zeros() + regs;
     let mut passes = Vec::new();
-    if t > regs && k >= t && 4 * tile_words(t) as u64 <= storage as u64 {
+    if t > regs && k >= t && tile_workgroup_bytes(t) <= storage as u64 {
         let wide = t - columns.trailing_zeros().min(t - 1);
         let count = if k <= t { 1 } else { 1 + (k - t).div_ceil(wide) };
         let mut rest = k;
@@ -1396,7 +1400,7 @@ fn schedule64(steps: &[Step64], below0: u32, regs: u32, group: u32, columns: u32
     let k = layers.iter().sum::<u32>() + below0;
     let t = group.trailing_zeros() + regs;
     let wide = t.saturating_sub(columns.trailing_zeros()).max(1);
-    let tiles = group > 1 && k >= t && 8 * tile_words64(t) as u64 <= storage as u64;
+    let tiles = group > 1 && k >= t && (8 * tile_words64(t) as u64).next_multiple_of(16) <= storage as u64;
     let mut end = steps.len();
     if tiles && below0 == 0 {
         let mut sum = 0;
@@ -2299,21 +2303,26 @@ fn max_group(gpu: &Gpu) -> u32 {
     1 << (31 - most.leading_zeros())
 }
 
-// Whether paired 30-bit `TileFwd` fits both workgroup storage (two padded tiles) and storage-buffer
-// bindings (3 without loading limbs, 5 with loading limbs).
+// Whether paired 30-bit `TileFwd` fits both workgroup storage (two 16-byte-aligned padded tiles)
+// and storage-buffer bindings (3 without loading limbs, 5 with loading limbs).
 pub(crate) fn tile_pair_fits(points_len: usize, has_limbs: bool, t: u32, max_storage_buffers: u32, max_workgroup_storage: u32) -> bool {
     let need_storage = if has_limbs { 5 } else { 3 };
     points_len == 2
         && max_storage_buffers as usize >= need_storage
-        && 8 * tile_words(t) as u64 <= max_workgroup_storage as u64
+        && 2 * tile_workgroup_bytes(t) <= max_workgroup_storage as u64
 }
 
-// Largest power-of-two workgroup <= `requested` whose carrying-CRT shared memory (28 * group bytes)
-// fits in `max_workgroup_storage`.
+// Largest power-of-two workgroup <= `requested` whose carrying-CRT shared memory (five workgroup
+// arrays, each rounded up to 16 bytes per WebGPU's `maxComputeWorkgroupStorageSize` rule) fits in
+// `max_workgroup_storage`.
 pub(crate) fn carry_group(requested: u32, max_workgroup_storage: u32) -> Option<u32> {
-    let mut g = requested;
+    if requested == 0 {
+        return None;
+    }
+    let mut g = 1u32 << (31 - requested.leading_zeros());
     while g >= 1 {
-        if 28 * g as u64 <= max_workgroup_storage as u64 {
+        let bytes = 2 * (8 * g as u64).next_multiple_of(16) + 3 * (4 * g as u64).next_multiple_of(16);
+        if bytes <= max_workgroup_storage as u64 {
             return Some(g);
         }
         g >>= 1;
@@ -4782,4 +4791,15 @@ pub(crate) fn passes64(n: usize, t: &Tuning) -> Option<(Vec<usize>, Passes64, bo
 pub(crate) fn core_passes(n: usize, t: &Tuning) -> Option<(Passes, bool)> {
     let job = Job::new(gpu()?, t);
     Some((job.passes(n), job.wide))
+}
+
+#[cfg(test)]
+pub(crate) fn rows64_chunk_empty_check(n: usize, most: usize, t: &Tuning) -> Result<(usize, usize, [u32; 4]), Declined> {
+    let rows = Rows64::new(n, t, most);
+    let mut chunk = vec![0xdead_beefu64; 4];
+    let words = rows.chunk(&[], 0, rows.batch, &mut chunk)?;
+    assert!(chunk.is_empty(), "empty operand chunk must be empty");
+    assert_eq!(words.len(), 4);
+    assert_eq!([words[0].0, words[1].0, words[2].0, words[3].0], [SENT64, FIRST64, LIMB0_64, LIMB0_64 + 1]);
+    Ok((rows.split.rows, rows.batch, [words[0].1, words[1].1, words[2].1, words[3].1]))
 }

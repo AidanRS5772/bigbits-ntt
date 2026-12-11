@@ -4522,9 +4522,10 @@ mod device {
                 d5.mul_add_terms(&fused);
                 gpu::TERMS_CAP.set(usize::MAX);
                 assert!(d5.device_bytes() == ds.device_bytes(), "fused terms split with single fallback at limit 5");
-                // COR-01: accumulating into a `forward()` spectrum (not `zeroed()`), single & fused.
-                let (mut s9, mut s10, mut s11) = (on.device_storage().unwrap(), on.device_storage().unwrap(), on.device_storage().unwrap());
-                let (mut df_fwd, mut ds_fwd, mut dm_fwd) = (on.forward(&x, &mut s9), on.forward(&x, &mut s10), on.forward(&x, &mut s11));
+                // COR-01: accumulating into a `forward()` spectrum (not `zeroed()`), single & fused,
+                // including under `TERMS_CAP = 5` (`TermsChunk::Single { wide: true }`).
+                let (mut s9, mut s10, mut s11, mut s12) = (on.device_storage().unwrap(), on.device_storage().unwrap(), on.device_storage().unwrap(), on.device_storage().unwrap());
+                let (mut df_fwd, mut ds_fwd, mut dm_fwd, mut d5_fwd) = (on.forward(&x, &mut s9), on.forward(&x, &mut s10), on.forward(&x, &mut s11), on.forward(&x, &mut s12));
                 let (mut cf_buf, mut cs_buf, mut cm_buf) = (vec![0u64; w], vec![0u64; w], vec![0u64; w]);
                 let (mut cf_fwd, mut cs_fwd, mut cm_fwd) = (off.forward(&x, &mut cf_buf), off.forward(&x, &mut cs_buf), off.forward(&x, &mut cm_buf));
                 df_fwd.mul_add_terms(&fused);
@@ -4537,10 +4538,14 @@ mod device {
                 }
                 dm_fwd.mul_add_shifted(&dx, &dy, 64 * 3 + 5, Sign::Minus);
                 cm_fwd.mul_add_shifted(&cx, &cy, 64 * 3 + 5, Sign::Minus);
+                gpu::TERMS_CAP.set(5);
+                d5_fwd.mul_add_terms(&fused);
+                gpu::TERMS_CAP.set(usize::MAX);
                 spectrum_words_match(&on, &df_fwd, &cf_fwd, "fused terms into forward");
                 spectrum_words_match(&on, &ds_fwd, &cs_fwd, "single terms into forward");
                 spectrum_words_match(&on, &dm_fwd, &cm_fwd, "minus term into forward");
                 assert!(df_fwd.device_bytes() == ds_fwd.device_bytes(), "fused vs single into forward on device");
+                assert!(d5_fwd.device_bytes() == ds_fwd.device_bytes(), "fused single-fallback wide into forward at limit 5");
             }
             let (mut dprod, mut cprod) = (on.forward(&z, ds4), off.forward(&z, parts.next().unwrap()));
             dprod.mul_assign(&dy);
@@ -4574,17 +4579,40 @@ mod device {
             assert!(got == band(&off, sum, s - 3, s + 2), "the middle band of {} by {s} limbs on the device, pool {pool}", 2 * s - 1);
         }
 
-        // COR-04 GPU: trigger Scale32 and Scale64 renormalization after 30+ squares.
-        for pool in [true, false] {
+        // COR-01 + COR-04 GPU: trigger Scale32, Scale64 (both native u64 and u32-pair WGSL),
+        // fresh-fold accumulation (`deg > DEG_CAP`), and `WIDE` under u32-pair WGSL.
+        for (pool, t, label) in [
+            (true, DEVICE_BOTH, "gpu32"),
+            (false, DEVICE_BOTH, "gpu64-native"),
+            (false, DEVICE_BOTH.with_device_native64(0), "gpu64-pairs"),
+        ] {
             let bound = Bound::Bits(128);
-            let on = if pool { SpectrumPlan::gpu32(8, bound, &DEVICE_BOTH) } else { SpectrumPlan::gpu64(8, bound, &DEVICE_BOTH) }.unwrap();
-            let (mut sa, mut sb, mut sc) = (on.device_storage().unwrap(), on.device_storage().unwrap(), on.device_storage().unwrap());
+            let on = if pool { SpectrumPlan::gpu32(8, bound, &t) } else { SpectrumPlan::gpu64(8, bound, &t) }.unwrap();
+            let off = if pool { SpectrumPlan::cpu32(8, bound, &SERIAL) } else { SpectrumPlan::cpu64(8, bound, &SERIAL) }.unwrap();
+            let (mut sa, mut sb, mut sc, mut sd, mut se) = (
+                on.device_storage().unwrap(),
+                on.device_storage().unwrap(),
+                on.device_storage().unwrap(),
+                on.device_storage().unwrap(),
+                on.device_storage().unwrap(),
+            );
             let mut a = on.forward(&[1], &mut sa);
             let one = on.forward(&[1], &mut sb);
             let val = on.forward(&[0x1234_5678_9abc_def0, 42], &mut sc);
             for _ in 0..30 {
                 a.square();
             }
+            // At `a.deg == DEG_CAP`: accumulating `a * one` (single & fused) exercises GPU fresh-fold (`into = 0`).
+            let mut acc_s = on.zeroed(&mut sd);
+            acc_s.mul_add(&a, &one);
+            let (lo, mid, hi) = band(&on, acc_s, 0, 8);
+            assert_eq!((lo[0], mid[0], hi[0]), (1, 0, 0), "GPU fresh-fold mul_add ({label})");
+            let mut acc_t = on.zeroed(&mut se);
+            acc_t.mul_add_terms(&[(&a, &one, 0, Sign::Plus), (&val, &one, 0, Sign::Plus)]);
+            let (lo, mid, hi) = band(&on, acc_t, 0, 8);
+            assert_eq!((lo[0], mid[0], hi[0]), (0x1234_5678_9abc_def1, 0, 0), "GPU fresh-fold mul_add_terms ({label})");
+            assert_eq!((lo[1], mid[1], hi[1]), (42, 0, 0), "GPU fresh-fold mul_add_terms limb 1 ({label})");
+            // Pointwise `mul_assign` and `square` past `DEG_CAP` exercise `Scale32`/`Scale64`.
             a.mul_assign(&val);
             a.mul_assign(&one);
             a.square();
@@ -4592,8 +4620,22 @@ mod device {
             let want = coefficient_sums(&[0x1234_5678_9abc_def0, 42], &[0x1234_5678_9abc_def0, 42], None);
             for k in 0..8 {
                 let w = want.get(k).copied().unwrap_or([0; 3]);
-                assert_eq!([lo[k], mid[k], hi[k]], w, "GPU Scale renormalization pool={pool} k={k}");
+                assert_eq!([lo[k], mid[k], hi[k]], w, "GPU Scale renormalization ({label}) k={k}");
             }
+            // COR-01 `WIDE` into `forward(&x)` under both native and pairs WGSL.
+            let (mut sf, mut sg) = (on.device_storage().unwrap(), on.device_storage().unwrap());
+            let mut df = on.forward(&[0xdead_beef_cafe_babe, 7], &mut sf);
+            let mut dg = on.forward(&[0xdead_beef_cafe_babe, 7], &mut sg);
+            let w = off.spectrum_len();
+            let (mut cb, mut cv, mut c1) = (vec![0u64; w], vec![0u64; w], vec![0u64; w]);
+            let mut cf = off.forward(&[0xdead_beef_cafe_babe, 7], &mut cb);
+            let cv_s = off.forward(&[0x1234_5678_9abc_def0, 42], &mut cv);
+            let c1_s = off.forward(&[1], &mut c1);
+            df.mul_add_shifted(&val, &one, 64, Sign::Minus);
+            dg.mul_add_terms(&[(&val, &one, 64, Sign::Minus)]);
+            cf.mul_add_shifted(&cv_s, &c1_s, 64, Sign::Minus);
+            spectrum_words_match(&on, &df, &cf, &format!("COR-01 WIDE single ({label})"));
+            spectrum_words_match(&on, &dg, &cf, &format!("COR-01 WIDE fused ({label})"));
         }
 
         // An empty operand adds nothing; a device fault is the way back's error through every spectrum
@@ -4761,7 +4803,8 @@ mod device {
             }
         }
 
-        // COR-05 GPU: empty operands (including long partner on Linear(1, 1) and forced GPU64 column passes).
+        // COR-05 GPU: empty operands through `Convolution` AND directly through `gpu::product64`
+        // (reaching `Rows64::chunk` `la == 0` under forced GPU64 column passes).
         for conv in [
             Convolution::gpu32(Shape::Linear { a: 1, b: 1 }, &DEVICE).unwrap(),
             Convolution::gpu64(Shape::Linear { a: 1, b: 1 }, &DEVICE64).unwrap(),
@@ -4779,9 +4822,24 @@ mod device {
             conv.sqr(&[], &mut lo, &mut mid, &mut hi, &mut scratch).unwrap();
             assert!(lo.iter().all(|&v| v == 0) && mid.iter().all(|&v| v == 0) && hi.iter().all(|&v| v == 0), "empty GPU sqr {conv:?}");
         }
+        for t in [
+            DEVICE64.with_device_chunk64(Some(64)),
+            DEVICE64.with_device_chunk64(Some(64)).with_device_memory64(Some(1 << 14)),
+        ] {
+            let n = 1024usize;
+            let mut scratch = vec![9u64; 4 * n];
+            for (x, y) in [(&[][..], Some(&[3u64, 4][..])), (&[3u64, 4][..], Some(&[][..])), (&[][..], None)] {
+                let (mut lo, mut mid, mut hi) = (vec![DIRTY; n], vec![DIRTY; n], vec![DIRTY; n]);
+                gpu::REACHED64.set(0);
+                gpu::product64(n, x, y, crate::convolution::Out::Split([&mut lo, &mut mid, &mut hi]), &mut scratch, &t).unwrap();
+                assert_ne!(gpu::REACHED64.get() & gpu::reached64::NONE, 0, "direct gpu::product64 did not reach Rows64::chunk empty path under {t:?}");
+                assert!(lo.iter().all(|&v| v == 0) && mid.iter().all(|&v| v == 0) && hi.iter().all(|&v| v == 0), "direct empty gpu::product64 under {t:?}");
+            }
+        }
 
         // COR-12 live hardware: 30-bit `device_layers = 4, device_group = 256` (pair exceeds 32 KiB SLM)
-        // and 60-bit `device_group64 = 1024` carrying CRT.
+        // and 60-bit `device_group64 = 1024` carrying CRT. Assert `gpu::PRODUCTS` increments so a
+        // silent CPU fallback cannot pass the test.
         let (a, b) = (limbs(&mut rng, 4096), limbs(&mut rng, 4096));
         let cpu = Product::new(4096, 4096, &SERIAL).unwrap();
         let mut want = vec![0u64; cpu.out_len()];
@@ -4793,7 +4851,9 @@ mod device {
         ] {
             let p = Product::new(4096, 4096, &t).unwrap();
             let mut got = vec![0u64; p.out_len()];
+            gpu::PRODUCTS.set(0);
             let top = p.mul(&a, &b, &mut got, &mut vec![0u64; p.scratch_len()]);
+            assert_eq!(gpu::PRODUCTS.get(), 1, "COR-12 live GPU product silently fell back to CPU under {t:?}");
             got.push(top);
             assert_eq!(got, want, "COR-12 live GPU product under {t:?}");
         }
@@ -4802,9 +4862,16 @@ mod device {
         assert_eq!(convolved(&conv32, &a, Some(&b)), convolved(&ref32, &a, Some(&b)), "COR-12 live GPU32 conv with device_layers=4");
     }
 
-    // Synthetic host-side checks for COR-08, COR-12, and COR-13 (run even without a GPU adapter).
+    // Synthetic host-side checks for COR-05, COR-08, COR-12, and COR-13 (run even without a GPU adapter).
     #[test]
     fn test_gpu_limit_planners_and_index_checks() {
+        // COR-05: host-side verification of `Rows64::chunk` with empty `limbs` slice.
+        gpu::REACHED64.set(0);
+        let (rows, batch, words) = gpu::rows64_chunk_empty_check(1024, 64, &DEVICE64).unwrap();
+        assert_ne!(gpu::REACHED64.get() & gpu::reached64::NONE, 0);
+        assert!(rows > 1 && batch > 0);
+        assert_eq!(words, [(rows * batch) as u32, 0, 0, 0]);
+
         // COR-08: `plan_term_chunks` across storage-buffer limits 4, 5, 6, 7.
         let items = [(0u8, 1u8, true), (0u8, 0u8, true), (0u8, 1u8, false)];
         let c4 = gpu::plan_term_chunks(&items, false, true, 4);
@@ -4825,23 +4892,32 @@ mod device {
         assert_eq!(gpu::plan_term_chunks(&three_ops, true, false, 6).len(), 2);
         assert_eq!(gpu::plan_term_chunks(&three_ops, true, false, 7).len(), 1);
 
-        // COR-12: paired 30-bit tile workgroup storage & storage-buffer count gating.
+        // COR-12: paired 30-bit tile workgroup storage (with 16-byte WebGPU variable rounding) &
+        // storage-buffer count gating.
         assert!(!gpu::tile_pair_fits(2, true, 11, 8, 16_384));
         assert!(gpu::tile_pair_fits(2, true, 11, 8, 16_896));
         assert!(!gpu::tile_pair_fits(2, true, 12, 8, 32_768));
         assert!(gpu::tile_pair_fits(2, true, 12, 8, 33_792));
+        // `tile_words(5) = 33`: 4*33 = 132 rounds up to 144 B per array (288 B for pair).
+        assert!(!gpu::tile_pair_fits(2, false, 5, 8, 287));
+        assert!(gpu::tile_pair_fits(2, false, 5, 8, 288));
         assert!(!gpu::tile_pair_fits(2, true, 10, 4, 16_384));
         assert!(gpu::tile_pair_fits(2, false, 10, 4, 16_384));
         assert!(gpu::tile_pair_fits(2, true, 10, 5, 16_384));
         assert!(!gpu::tile_pair_fits(1, false, 10, 8, 16_384));
 
-        // COR-12: carrying CRT workgroup clamping (`28 * group <= max_workgroup_storage`).
+        // COR-12: carrying CRT workgroup clamping with WebGPU 16-byte per-variable rounding
+        // and power-of-two normalization.
         assert_eq!(gpu::carry_group(1024, 16_384), Some(512));
         assert_eq!(gpu::carry_group(512, 16_384), Some(512));
         assert_eq!(gpu::carry_group(1024, 32_768), Some(1024));
         assert_eq!(gpu::carry_group(256, 7_168), Some(256));
         assert_eq!(gpu::carry_group(256, 7_167), Some(128));
-        assert_eq!(gpu::carry_group(256, 27), None);
+        assert_eq!(gpu::carry_group(256, 79), None);
+        assert_eq!(gpu::carry_group(256, 80), Some(2));
+        assert_eq!(gpu::carry_group(1, 80), Some(1));
+        assert_eq!(gpu::carry_group(300, 16_384), Some(256));
+        assert_eq!(gpu::carry_group(0, 16_384), None);
 
         // COR-13: exact boundary and overflow checks for GPU dispatch indices.
         assert!(gpu::check_crt64_indices(1_431_655_765, 0, false, 256).is_ok());
@@ -5488,6 +5564,19 @@ fn test_dev_entry_points_validate_in_release() {
         // Valid calls immediately after must succeed (caches unpoisoned).
         let _ = dev::dyn_ntt_table32::<P1>(16);
         let _ = dev::dyn_ntt_table64::<Q1>(16);
+
+        // Short leaf tables validate `spine`, `kept`, and full-table requirement (`ntt64_reduced`).
+        let short64 = super::twiddles::short_ntt_table64::<Q1>(1024, 256);
+        dev::ntt64::<Q1, NTTForward>(&mut vec![0u64; 1024], &short64, &SERIAL.with_leaf64(256));
+        refused("dev::ntt64 short leaf table for 4096", &mut || {
+            dev::ntt64::<Q1, NTTForward>(&mut vec![0u64; 4096], &short64, &SERIAL.with_leaf64(256));
+        });
+        refused("dev::ntt64 short leaf table with smaller leaf64", &mut || {
+            dev::ntt64::<Q1, NTTForward>(&mut vec![0u64; 1024], &short64, &SERIAL.with_leaf64(64));
+        });
+        refused("dev::ntt64_reduced short leaf table", &mut || {
+            dev::ntt64_reduced::<Q1, NTTForward>(&mut vec![0u64; 1024], &short64);
+        });
     }
 
     // `dev::ntt_product_scratch_len` and `dev::ntt_product` handle empty operands and reject oversized outputs.

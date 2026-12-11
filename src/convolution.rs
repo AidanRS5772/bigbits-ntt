@@ -356,7 +356,7 @@ pub fn ntt_convolution64<Q: NTTPrime64>(
     if n == 0 {
         return;
     }
-    validate_ntt64::<Q>(n, tw);
+    validate_ntt64::<Q>(n, tw, Some(tuning.leaf64));
     placed(tuning.pool_from64, n.saturating_mul(3), tuning, |tuning| convolution64::<Q>(a_buf, Some(b_buf), res, tw, buf_scratch, tuning))
 }
 
@@ -367,7 +367,7 @@ pub fn ntt_sqr_convolution64<Q: NTTPrime64>(buf: &[u64], res: &mut [u64], tw: &i
     if n == 0 {
         return;
     }
-    validate_ntt64::<Q>(n, tw);
+    validate_ntt64::<Q>(n, tw, Some(tuning.leaf64));
     placed(tuning.pool_from64, n.saturating_mul(2), tuning, |tuning| convolution64::<Q>(buf, None, res, tw, &mut [], tuning))
 }
 
