@@ -502,11 +502,89 @@ fn profile_one() {
     if let Some(cap) = std::env::var("NTT_LANES_CAP").ok().and_then(|cap| cap.parse().ok()) {
         cap_lanes(cap);
     }
+    let gates = if std::env::var("NTT_GATED").is_ok() { &OPEN } else { &SERIAL };
+    if let Some(t) = match kind.as_str() {
+        "pool_sqr_carried" | "wide_sqr_carried" => Some({
+            let a = limbs(n, 1);
+            let tuning = if kind.starts_with("pool") { gates.with_wide(None) } else { gates.with_wide(Some(0)) };
+            let product = Product::new(n, n, &tuning).unwrap();
+            let mut scratch = vec![0u64; product.scratch_len()];
+            let mut out = vec![0u64; 2 * n];
+            best(|| {
+                product.sqr(black_box(&a), &mut out, &mut scratch);
+            })
+        }),
+        "unbalanced_carried" | "unbalanced_carried_gated" => Some({
+            let m: usize = env_or("NTT_M", (n / 16).max(1));
+            let (a, b) = (limbs(n, 1), limbs(m, 2));
+            let tuning = if kind.ends_with("_gated") { *OPEN } else { *SERIAL };
+            let product = Product::new(n, m, &tuning).unwrap();
+            let mut scratch = vec![0u64; product.scratch_len()];
+            let mut out = vec![0u64; n + m];
+            best(|| {
+                product.mul(black_box(&a), &b, &mut out, &mut scratch);
+            })
+        }),
+        "lent_product" | "lent_product64" => Some({
+            let (a, b) = (limbs(n, 1), limbs(n, 2));
+            let tuning = if kind == "lent_product64" { gates.with_wide(Some(0)) } else { gates.with_wide(None) };
+            let mut tables = vec![0u64; Product::table_len(n, n, &tuning).unwrap()];
+            let scratch_len = Product::new_in(n, n, &mut tables, &tuning).unwrap().scratch_len();
+            let mut scratch = vec![0u64; scratch_len];
+            let mut out = vec![0u64; 2 * n];
+            best(|| {
+                let product = Product::new_in(n, n, black_box(&mut tables), &tuning).unwrap();
+                product.mul(black_box(&a), &b, &mut out, &mut scratch);
+            })
+        }),
+        #[cfg(feature = "wgpu")]
+        "cold_device_product" => Some({
+            assert!(super::gpu::adapter().is_some(), "no device to time");
+            let tuning = SERIAL.with_device_from(Some(0));
+            // Warm adapter, device, and pipelines at a small size first so the timed call measures
+            // cold 30-bit twiddle setup and execution at `n`.
+            let (wa, wb) = (limbs(64, 1), limbs(64, 2));
+            let warm = Product::new(64, 64, &tuning).unwrap();
+            let (mut wout, mut wscratch) = (vec![0u64; 128], vec![0u64; warm.scratch_len()]);
+            let before_warm = super::gpu::PRODUCTS.get();
+            warm.mul(&wa, &wb, &mut wout, &mut wscratch);
+            assert!(super::gpu::PRODUCTS.get() > before_warm, "cold_device_product warmup declined on device");
+            let (a, b) = (limbs(n, 1), limbs(n, 2));
+            let mut out = vec![1u64; 2 * n];
+            let mut scratch = vec![1u64; Product::new(n, n, &tuning).unwrap().scratch_len()];
+            let before = super::gpu::PRODUCTS.get();
+            let start = Instant::now();
+            let product = Product::new(n, n, &tuning).unwrap();
+            product.mul(black_box(&a), &b, &mut out, &mut scratch);
+            let took = start.elapsed().as_nanos() as f64;
+            black_box(&out);
+            assert!(n == 0 || super::gpu::PRODUCTS.get() > before, "cold_device_product declined on device");
+            took
+        }),
+        #[cfg(feature = "wgpu")]
+        "device_unbalanced" => Some({
+            assert!(super::gpu::adapter().is_some(), "no device to time");
+            let m: usize = env_or("NTT_M", (n / 16).max(1));
+            let (a, b) = (limbs(n, 1), limbs(m, 2));
+            let tuning = SERIAL.with_device_from(Some(0));
+            let product = Product::new(n, m, &tuning).unwrap();
+            let (mut out, mut scratch) = (vec![0u64; n + m], vec![0u64; product.scratch_len()]);
+            let before = super::gpu::PRODUCTS.get();
+            let took = best(|| {
+                product.mul(black_box(&a), &b, &mut out, &mut scratch);
+            });
+            assert!(n == 0 || m == 0 || super::gpu::PRODUCTS.get() > before, "device_unbalanced declined on device");
+            took
+        }),
+        _ => None,
+    } {
+        println!("\none {kind} {n} {t:.3}");
+        return;
+    }
     let (a, b) = (limbs((n / 2).max(1), 1), limbs((n / 2).max(1), 2));
     let (a, b) = (&a[..], &b[..]);
     let (mut res, mut second) = (vec![0u32; n], vec![0u32; n]);
     let mut table = vec![0u64; n];
-    let gates = if std::env::var("NTT_GATED").is_ok() { &OPEN } else { &SERIAL };
     let t = match kind.as_str() {
         "forward64" | "backward64" | "reduced64" | "ntt_forward64" | "ntt_backward64" => {
             let tw = dyn_ntt_table64::<Q1>(n);
