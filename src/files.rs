@@ -356,7 +356,7 @@ impl Product<'static> {
         apart_opened(&[out, scratch], &inputs)?;
         let len = a.words().len();
         let product = Product::new(len, len, &tuning.with_leaf_roots64(Some(0)))?;
-        let mut work = Output::scratch(scratch, product.scratch_len(), &inputs)?;
+        let mut work = Output::scratch(scratch, product.sqr_scratch_len(), &inputs)?;
         let mut limbs = Output::create(out, 2 * len, &inputs)?;
         product.sqr(a.words(), limbs.words(), work.words());
         Ok(limbs.done()?)
@@ -407,7 +407,8 @@ impl Convolution<'_> {
             None => &one,
         };
         let len = self.len();
-        let mut work = Output::scratch(scratch, self.scratch_len(), inputs)?;
+        let need = if y.is_none() { self.sqr_scratch_len() } else { self.scratch_len() };
+        let mut work = Output::scratch(scratch, need, inputs)?;
         let mut limbs = Output::create(out, 3 * len, inputs)?;
         let words = limbs.words();
         let (lo, rest) = words.split_at_mut(len);

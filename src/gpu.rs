@@ -3816,13 +3816,15 @@ pub(crate) fn product64(n: usize, a: &[u64], b: Option<&[u64]>, mut limbs: Out<'
     if whole(1) <= budget {
         ladder.push(Mode64::Rows(Rows64::new(n, t, most)));
     }
-    assert!(scratch.len() >= 3 * n + y, "a 60-bit product's scratch is too short to hold it out of core");
     // Out of core a row's job and a batch each fit a sixteenth of the budget, then pieces halve while
-    // that shrinks them.
-    let out = Rows64::new(n, t, most.min((budget / 64).min(usize::MAX as u64) as usize));
-    let halved = std::iter::successors(Some(out), |rows| Some(Rows64::new(n, t, rows.piece() / 2)).filter(|half| half.piece() < rows.piece()));
+    // that shrinks them; skipped when the caller's scratch is too short (e.g. a 30-bit plan or
+    // square falling over to 60-bit on the GPU), so VRAM modes still run and CPU fallback stays clean.
+    let out_modes = (scratch.len() >= 3 * n + y).then(|| {
+        let out = Rows64::new(n, t, most.min((budget / 64).min(usize::MAX as u64) as usize));
+        std::iter::successors(Some(out), |rows| Some(Rows64::new(n, t, rows.piece() / 2)).filter(|half| half.piece() < rows.piece()))
+    });
     let mut why = None;
-    for mode in ladder.into_iter().chain(halved.map(Mode64::Out)) {
+    for mode in ladder.into_iter().chain(out_modes.into_iter().flatten().map(Mode64::Out)) {
         let out = limbs.reborrow();
         let got = match &mode {
             #[cfg(test)]
@@ -3848,7 +3850,7 @@ pub(crate) fn product64(n: usize, a: &[u64], b: Option<&[u64]>, mut limbs: Out<'
             }
         }
     }
-    Err(why.expect("out of core is always tried"))
+    Err(why.unwrap_or_else(|| too_large("a 60-bit product's scratch is too short to hold it out of core")))
 }
 
 // How a 60-bit product is held, in the order tried: whole with tables kept, whole with one prime's

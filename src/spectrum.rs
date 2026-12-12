@@ -1397,7 +1397,12 @@ unsafe fn add_range<V: Lanes, P: NTTPrime32, F: Flag, M: Flag, K: Flag>(acc: *mu
     let mut i = from;
     while i < to {
         let (a, b) = (V::load(x.add(i)), V::load(y.add(i)));
-        let term = if K::ON { Red::pointwise_mul(a, b, p_inv, kw, kf, &m) } else { Red::fold(Red::pointwise(a, b, p_inv, &m), &m) };
+        let term = if K::ON {
+            Red::pointwise_mul(a, b, p_inv, kw, kf, &m)
+        } else {
+            let pw = Red::pointwise(a, b, p_inv, &m);
+            if <Red as Reduce>::ROUNDED { Red::fold(pw, &m) } else { pw }
+        };
         settle::<V, F, M>(acc, i, term, &m);
         i += V::N;
     }
@@ -1605,6 +1610,7 @@ struct AddTerms64<'s> {
     wide: bool,
 }
 
+#[derive(Clone, Copy)]
 struct PreparedPlain64<'s> {
     x: &'s [u64],
     y: &'s [u64],
@@ -1615,6 +1621,7 @@ struct PreparedPlain64<'s> {
     wide: bool,
 }
 
+#[derive(Clone, Copy)]
 struct Prepared64<'s> {
     x: &'s [u64],
     y: &'s [u64],
@@ -1626,11 +1633,773 @@ struct Prepared64<'s> {
     wide: bool,
 }
 
+impl PreparedPlain64<'_> {
+    #[inline(always)]
+    fn kind_rank(&self) -> u8 {
+        if self.plain { 1 } else { 0 }
+    }
+}
+
+impl Prepared64<'_> {
+    #[inline(always)]
+    fn kind_rank(&self) -> u8 {
+        if self.twist.is_some() {
+            0
+        } else if !self.plain {
+            1
+        } else {
+            2
+        }
+    }
+}
+
+// Insertion sort on <= TERMS_BATCH (8) items by kind rank, preserving order within equal ranks.
+fn sort_by_kind<T: Copy>(items: &mut [T], rank: impl Fn(&T) -> u8) {
+    for i in 1..items.len() {
+        let cur = items[i];
+        let r = rank(&cur);
+        let mut j = i;
+        while j > 0 && rank(&items[j - 1]) > r {
+            items[j] = items[j - 1];
+            j -= 1;
+        }
+        items[j] = cur;
+    }
+}
+
+// Compile-time term evaluator for fused 2..=4 term 60-bit kernels: zero runtime branches in loops.
+trait Kind64<'a>: Copy {
+    type Param: Copy;
+    type RunConst: Copy;
+    type VecState<V: Lanes64>: Copy;
+    const TWISTED: bool;
+    fn run_const<Q: NTTPrime64>(param: Self::Param, g: usize) -> Self::RunConst;
+    fn splat<V: Lanes64>(rc: Self::RunConst) -> Self::VecState<V>;
+    unsafe fn eval<V: Lanes64, Q: NTTPrime64>(x: V, y: V, st: Self::VecState<V>, l: usize, p: V) -> V;
+}
+
+#[derive(Clone, Copy)]
+struct PlainKind64;
+
+impl<'a> Kind64<'a> for PlainKind64 {
+    type Param = ();
+    type RunConst = ();
+    type VecState<V: Lanes64> = ();
+    const TWISTED: bool = false;
+    #[inline(always)]
+    fn run_const<Q: NTTPrime64>(_: (), _: usize) {}
+    #[inline(always)]
+    fn splat<V: Lanes64>(_: ()) {}
+    #[inline(always)]
+    unsafe fn eval<V: Lanes64, Q: NTTPrime64>(x: V, y: V, _: (), _: usize, _: V) -> V {
+        point_on::<V, Q>(x, y)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScaledKind64;
+
+impl<'a> Kind64<'a> for ScaledKind64 {
+    type Param = [u64; 2];
+    type RunConst = [u64; 2];
+    type VecState<V: Lanes64> = [V; 2];
+    const TWISTED: bool = false;
+    #[inline(always)]
+    fn run_const<Q: NTTPrime64>(k: [u64; 2], _: usize) -> [u64; 2] {
+        k
+    }
+    #[inline(always)]
+    fn splat<V: Lanes64>(k: [u64; 2]) -> [V; 2] {
+        splat2::<V>(k)
+    }
+    #[inline(always)]
+    unsafe fn eval<V: Lanes64, Q: NTTPrime64>(x: V, y: V, kv: [V; 2], _: usize, p: V) -> V {
+        point_settled_on::<V, Q>(x, shoup_on(y, kv, p))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TwistedKind64;
+
+impl<'a> Kind64<'a> for TwistedKind64 {
+    type Param = &'a Twist64;
+    type RunConst = (&'a Twist64, [u64; 2]);
+    type VecState<V: Lanes64> = ([V; 2], *const u64, *const u64);
+    const TWISTED: bool = true;
+    #[inline(always)]
+    fn run_const<Q: NTTPrime64>(tw: &'a Twist64, g: usize) -> (&'a Twist64, [u64; 2]) {
+        (tw, tw.run_constant::<Q>(g))
+    }
+    #[inline(always)]
+    fn splat<V: Lanes64>((tw, r): (&'a Twist64, [u64; 2])) -> ([V; 2], *const u64, *const u64) {
+        (splat2::<V>(r), tw.w.as_ptr(), tw.wq.as_ptr())
+    }
+    #[inline(always)]
+    unsafe fn eval<V: Lanes64, Q: NTTPrime64>(x: V, y: V, (rv, w, wq): ([V; 2], *const u64, *const u64), l: usize, p: V) -> V {
+        let xr = shoup_on(x, rv, p);
+        let yt = shoup_on(y, [V::load(w.add(l)), V::load(wq.add(l))], p);
+        point_settled_on::<V, Q>(xr, yt)
+    }
+}
+
+// Compile-time operand load graphs for shared-operand deduplication in registers.
+trait Operands64<const K: usize>: Copy {
+    type Ptrs: Copy;
+    unsafe fn load<V: Lanes64>(ptrs: Self::Ptrs, at: usize) -> [(V, V); K];
+}
+
+#[derive(Clone, Copy)]
+struct Distinct<const K: usize>;
+
+impl<const K: usize> Operands64<K> for Distinct<K> {
+    type Ptrs = [(*const u64, *const u64); K];
+    #[inline(always)]
+    unsafe fn load<V: Lanes64>(ptrs: Self::Ptrs, at: usize) -> [(V, V); K] {
+        core::array::from_fn(|i| (V::load(ptrs[i].0.add(at)), V::load(ptrs[i].1.add(at))))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Squares<const K: usize>;
+
+impl<const K: usize> Operands64<K> for Squares<K> {
+    type Ptrs = [*const u64; K];
+    #[inline(always)]
+    unsafe fn load<V: Lanes64>(ptrs: Self::Ptrs, at: usize) -> [(V, V); K] {
+        core::array::from_fn(|i| {
+            let v = V::load(ptrs[i].add(at));
+            (v, v)
+        })
+    }
+}
+
+// 2 terms sharing one operand: (v0, v1), (v0, v2).
+#[derive(Clone, Copy)]
+struct Shared2XX;
+
+impl Operands64<2> for Shared2XX {
+    type Ptrs = [*const u64; 3];
+    #[inline(always)]
+    unsafe fn load<V: Lanes64>(p: Self::Ptrs, at: usize) -> [(V, V); 2] {
+        let (v0, v1, v2) = (V::load(p[0].add(at)), V::load(p[1].add(at)), V::load(p[2].add(at)));
+        [(v0, v1), (v0, v2)]
+    }
+}
+
+// 2 terms chained: (v0, v1), (v1, v2).
+#[derive(Clone, Copy)]
+struct Shared2YX;
+
+impl Operands64<2> for Shared2YX {
+    type Ptrs = [*const u64; 3];
+    #[inline(always)]
+    unsafe fn load<V: Lanes64>(p: Self::Ptrs, at: usize) -> [(V, V); 2] {
+        let (v0, v1, v2) = (V::load(p[0].add(at)), V::load(p[1].add(at)), V::load(p[2].add(at)));
+        [(v0, v1), (v1, v2)]
+    }
+}
+
+// 3 terms forming a 3-cycle over 3 distinct operands: (v0, v1), (v1, v2), (v2, v0).
+#[derive(Clone, Copy)]
+struct Cycle3;
+
+impl Operands64<3> for Cycle3 {
+    type Ptrs = [*const u64; 3];
+    #[inline(always)]
+    unsafe fn load<V: Lanes64>(p: Self::Ptrs, at: usize) -> [(V, V); 3] {
+        let (v0, v1, v2) = (V::load(p[0].add(at)), V::load(p[1].add(at)), V::load(p[2].add(at)));
+        [(v0, v1), (v1, v2), (v2, v0)]
+    }
+}
+
+// 3 terms pairwise over 3 distinct operands: (v0, v1), (v0, v2), (v1, v2).
+#[derive(Clone, Copy)]
+struct Star3;
+
+impl Operands64<3> for Star3 {
+    type Ptrs = [*const u64; 3];
+    #[inline(always)]
+    unsafe fn load<V: Lanes64>(p: Self::Ptrs, at: usize) -> [(V, V); 3] {
+        let (v0, v1, v2) = (V::load(p[0].add(at)), V::load(p[1].add(at)), V::load(p[2].add(at)));
+        [(v0, v1), (v0, v2), (v1, v2)]
+    }
+}
+
+// Branchless signed-term accumulator parameters: `s_i = if minus { 3p - t_i } else { t_i }`,
+// encoded as `(t_i ^ mask_i) + (minus ? 3p + 1 : 0)` with all biases summed once into `bias`.
+#[inline(always)]
+fn sign_masks64<Q: NTTPrime64, const K: usize>(minus: [bool; K]) -> ([u64; K], u64) {
+    let mut masks = [0u64; K];
+    let mut bias = 0u64;
+    let step = (3 * Q::P).wrapping_add(1);
+    for i in 0..K {
+        if minus[i] {
+            masks[i] = u64::MAX;
+            bias = bias.wrapping_add(step);
+        }
+    }
+    (masks, bias)
+}
+
+struct Fused2Kernel64<'a, F, K0: Kind64<'a>, K1: Kind64<'a>, L: Operands64<2>> {
+    acc: &'a mut [u64],
+    ptrs: L::Ptrs,
+    p0: K0::Param,
+    p1: K1::Param,
+    at: usize,
+    log_run: u32,
+    masks: [u64; 2],
+    bias: u64,
+    flags: PhantomData<(F, L)>,
+}
+
+impl<'a, Q: NTTPrime64, F: Flag, K0: Kind64<'a>, K1: Kind64<'a>, L: Operands64<2>> Kernel64<Q> for Fused2Kernel64<'a, F, K0, K1, L> {
+    #[inline(always)]
+    unsafe fn run<V: Lanes64>(self) {
+        let (len, acc) = (self.acc.len(), self.acc.as_mut_ptr());
+        if !K0::TWISTED && !K1::TWISTED {
+            let rc = (K0::run_const::<Q>(self.p0, 0), K1::run_const::<Q>(self.p1, 0));
+            let mut at = fused2_on::<V, Q, F, K0, K1, L>(acc, self.ptrs, rc, self.masks, self.bias, 0, len, 0);
+            if <V::Narrow as Lanes64>::N < V::N {
+                at = fused2_on::<V::Narrow, Q, F, K0, K1, L>(acc, self.ptrs, rc, self.masks, self.bias, at, len, 0);
+            }
+            if <V::Narrow as Lanes64>::N > 1 {
+                fused2_on::<u64, Q, F, K0, K1, L>(acc, self.ptrs, rc, self.masks, self.bias, at, len, 0);
+            }
+            return;
+        }
+        let log_run = self.log_run;
+        let run = 1usize << log_run;
+        let mask = run - 1;
+        let mut i = 0;
+        while i < len {
+            let pos = self.at + i;
+            let g = pos >> log_run;
+            let l0 = pos & mask;
+            let end = (i + (run - l0)).min(len);
+            let rc = (K0::run_const::<Q>(self.p0, g), K1::run_const::<Q>(self.p1, g));
+            let mut at = fused2_on::<V, Q, F, K0, K1, L>(acc, self.ptrs, rc, self.masks, self.bias, i, end, l0);
+            if <V::Narrow as Lanes64>::N < V::N {
+                at = fused2_on::<V::Narrow, Q, F, K0, K1, L>(acc, self.ptrs, rc, self.masks, self.bias, at, end, l0 + (at - i));
+            }
+            if <V::Narrow as Lanes64>::N > 1 {
+                fused2_on::<u64, Q, F, K0, K1, L>(acc, self.ptrs, rc, self.masks, self.bias, at, end, l0 + (at - i));
+            }
+            i = end;
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fused2_on<'a, V: Lanes64, Q: NTTPrime64, F: Flag, K0: Kind64<'a>, K1: Kind64<'a>, L: Operands64<2>>(
+    acc: *mut u64,
+    ptrs: L::Ptrs,
+    (rc0, rc1): (K0::RunConst, K1::RunConst),
+    masks: [u64; 2],
+    bias: u64,
+    mut at: usize,
+    end: usize,
+    mut l: usize,
+) -> usize {
+    let (s0, s1) = (K0::splat::<V>(rc0), K1::splat::<V>(rc1));
+    let (p, four, eight) = (V::splat(Q::P), V::splat(4 * Q::P), V::splat(8 * Q::P));
+    let (m0, m1, bias) = (V::splat(masks[0]), V::splat(masks[1]), V::splat(bias));
+    while at + V::N <= end {
+        let [(x0, y0), (x1, y1)] = L::load::<V>(ptrs, at);
+        let t0 = K0::eval::<V, Q>(x0, y0, s0, l, p);
+        let t1 = K1::eval::<V, Q>(x1, y1, s1, l, p);
+        let sum = if F::ON {
+            bias.vadd(t0.vxor(m0)).vadd(t1.vxor(m1))
+        } else {
+            let cur = V::load(acc.add(at));
+            debug_assert!(cur.top() < 4 * Q::P);
+            cur.vadd(bias).vadd(t0.vxor(m0)).vadd(t1.vxor(m1))
+        };
+        if F::ON {
+            debug_assert!(sum.top() < 8 * Q::P);
+            sum.under(four).store(acc.add(at));
+        } else {
+            debug_assert!(sum.top() < 16 * Q::P);
+            sum.under(eight).under(four).store(acc.add(at));
+        }
+        at += V::N;
+        l += V::N;
+    }
+    at
+}
+
+struct Fused3Kernel64<'a, F, K0: Kind64<'a>, K1: Kind64<'a>, K2: Kind64<'a>, L: Operands64<3>> {
+    acc: &'a mut [u64],
+    ptrs: L::Ptrs,
+    p0: K0::Param,
+    p1: K1::Param,
+    p2: K2::Param,
+    at: usize,
+    log_run: u32,
+    masks: [u64; 3],
+    bias: u64,
+    flags: PhantomData<(F, L)>,
+}
+
+impl<'a, Q: NTTPrime64, F: Flag, K0: Kind64<'a>, K1: Kind64<'a>, K2: Kind64<'a>, L: Operands64<3>> Kernel64<Q> for Fused3Kernel64<'a, F, K0, K1, K2, L> {
+    #[inline(always)]
+    unsafe fn run<V: Lanes64>(self) {
+        let (len, acc) = (self.acc.len(), self.acc.as_mut_ptr());
+        if !K0::TWISTED && !K1::TWISTED && !K2::TWISTED {
+            let rc = (K0::run_const::<Q>(self.p0, 0), K1::run_const::<Q>(self.p1, 0), K2::run_const::<Q>(self.p2, 0));
+            let mut at = fused3_on::<V, Q, F, K0, K1, K2, L>(acc, self.ptrs, rc, self.masks, self.bias, 0, len, 0);
+            if <V::Narrow as Lanes64>::N < V::N {
+                at = fused3_on::<V::Narrow, Q, F, K0, K1, K2, L>(acc, self.ptrs, rc, self.masks, self.bias, at, len, 0);
+            }
+            if <V::Narrow as Lanes64>::N > 1 {
+                fused3_on::<u64, Q, F, K0, K1, K2, L>(acc, self.ptrs, rc, self.masks, self.bias, at, len, 0);
+            }
+            return;
+        }
+        let log_run = self.log_run;
+        let run = 1usize << log_run;
+        let mask = run - 1;
+        let mut i = 0;
+        while i < len {
+            let pos = self.at + i;
+            let g = pos >> log_run;
+            let l0 = pos & mask;
+            let end = (i + (run - l0)).min(len);
+            let rc = (K0::run_const::<Q>(self.p0, g), K1::run_const::<Q>(self.p1, g), K2::run_const::<Q>(self.p2, g));
+            let mut at = fused3_on::<V, Q, F, K0, K1, K2, L>(acc, self.ptrs, rc, self.masks, self.bias, i, end, l0);
+            if <V::Narrow as Lanes64>::N < V::N {
+                at = fused3_on::<V::Narrow, Q, F, K0, K1, K2, L>(acc, self.ptrs, rc, self.masks, self.bias, at, end, l0 + (at - i));
+            }
+            if <V::Narrow as Lanes64>::N > 1 {
+                fused3_on::<u64, Q, F, K0, K1, K2, L>(acc, self.ptrs, rc, self.masks, self.bias, at, end, l0 + (at - i));
+            }
+            i = end;
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fused3_on<'a, V: Lanes64, Q: NTTPrime64, F: Flag, K0: Kind64<'a>, K1: Kind64<'a>, K2: Kind64<'a>, L: Operands64<3>>(
+    acc: *mut u64,
+    ptrs: L::Ptrs,
+    (rc0, rc1, rc2): (K0::RunConst, K1::RunConst, K2::RunConst),
+    masks: [u64; 3],
+    bias: u64,
+    mut at: usize,
+    end: usize,
+    mut l: usize,
+) -> usize {
+    let (s0, s1, s2) = (K0::splat::<V>(rc0), K1::splat::<V>(rc1), K2::splat::<V>(rc2));
+    let (p, four, eight) = (V::splat(Q::P), V::splat(4 * Q::P), V::splat(8 * Q::P));
+    let (m0, m1, m2, bias) = (V::splat(masks[0]), V::splat(masks[1]), V::splat(masks[2]), V::splat(bias));
+    while at + V::N <= end {
+        let [(x0, y0), (x1, y1), (x2, y2)] = L::load::<V>(ptrs, at);
+        let t0 = K0::eval::<V, Q>(x0, y0, s0, l, p);
+        let t1 = K1::eval::<V, Q>(x1, y1, s1, l, p);
+        let t2 = K2::eval::<V, Q>(x2, y2, s2, l, p);
+        let mut sum = if F::ON {
+            bias
+        } else {
+            let cur = V::load(acc.add(at));
+            debug_assert!(cur.top() < 4 * Q::P);
+            cur.vadd(bias)
+        };
+        sum = sum.vadd(t0.vxor(m0)).vadd(t1.vxor(m1)).vadd(t2.vxor(m2));
+        debug_assert!(sum.top() < 16 * Q::P);
+        sum.under(eight).under(four).store(acc.add(at));
+        at += V::N;
+        l += V::N;
+    }
+    at
+}
+
+struct Fused4Kernel64<'a, F, K0: Kind64<'a>, K1: Kind64<'a>, K2: Kind64<'a>, K3: Kind64<'a>, L: Operands64<4>> {
+    acc: &'a mut [u64],
+    ptrs: L::Ptrs,
+    p0: K0::Param,
+    p1: K1::Param,
+    p2: K2::Param,
+    p3: K3::Param,
+    at: usize,
+    log_run: u32,
+    masks: [u64; 4],
+    bias: u64,
+    flags: PhantomData<(F, L)>,
+}
+
+impl<'a, Q: NTTPrime64, F: Flag, K0: Kind64<'a>, K1: Kind64<'a>, K2: Kind64<'a>, K3: Kind64<'a>, L: Operands64<4>> Kernel64<Q>
+    for Fused4Kernel64<'a, F, K0, K1, K2, K3, L>
+{
+    #[inline(always)]
+    unsafe fn run<V: Lanes64>(self) {
+        let (len, acc) = (self.acc.len(), self.acc.as_mut_ptr());
+        if !K0::TWISTED && !K1::TWISTED && !K2::TWISTED && !K3::TWISTED {
+            let rc = (
+                K0::run_const::<Q>(self.p0, 0),
+                K1::run_const::<Q>(self.p1, 0),
+                K2::run_const::<Q>(self.p2, 0),
+                K3::run_const::<Q>(self.p3, 0),
+            );
+            let mut at = fused4_on::<V, Q, F, K0, K1, K2, K3, L>(acc, self.ptrs, rc, self.masks, self.bias, 0, len, 0);
+            if <V::Narrow as Lanes64>::N < V::N {
+                at = fused4_on::<V::Narrow, Q, F, K0, K1, K2, K3, L>(acc, self.ptrs, rc, self.masks, self.bias, at, len, 0);
+            }
+            if <V::Narrow as Lanes64>::N > 1 {
+                fused4_on::<u64, Q, F, K0, K1, K2, K3, L>(acc, self.ptrs, rc, self.masks, self.bias, at, len, 0);
+            }
+            return;
+        }
+        let log_run = self.log_run;
+        let run = 1usize << log_run;
+        let mask = run - 1;
+        let mut i = 0;
+        while i < len {
+            let pos = self.at + i;
+            let g = pos >> log_run;
+            let l0 = pos & mask;
+            let end = (i + (run - l0)).min(len);
+            let rc = (
+                K0::run_const::<Q>(self.p0, g),
+                K1::run_const::<Q>(self.p1, g),
+                K2::run_const::<Q>(self.p2, g),
+                K3::run_const::<Q>(self.p3, g),
+            );
+            let mut at = fused4_on::<V, Q, F, K0, K1, K2, K3, L>(acc, self.ptrs, rc, self.masks, self.bias, i, end, l0);
+            if <V::Narrow as Lanes64>::N < V::N {
+                at = fused4_on::<V::Narrow, Q, F, K0, K1, K2, K3, L>(acc, self.ptrs, rc, self.masks, self.bias, at, end, l0 + (at - i));
+            }
+            if <V::Narrow as Lanes64>::N > 1 {
+                fused4_on::<u64, Q, F, K0, K1, K2, K3, L>(acc, self.ptrs, rc, self.masks, self.bias, at, end, l0 + (at - i));
+            }
+            i = end;
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fused4_on<'a, V: Lanes64, Q: NTTPrime64, F: Flag, K0: Kind64<'a>, K1: Kind64<'a>, K2: Kind64<'a>, K3: Kind64<'a>, L: Operands64<4>>(
+    acc: *mut u64,
+    ptrs: L::Ptrs,
+    (rc0, rc1, rc2, rc3): (K0::RunConst, K1::RunConst, K2::RunConst, K3::RunConst),
+    masks: [u64; 4],
+    bias: u64,
+    mut at: usize,
+    end: usize,
+    mut l: usize,
+) -> usize {
+    let (s0, s1, s2, s3) = (K0::splat::<V>(rc0), K1::splat::<V>(rc1), K2::splat::<V>(rc2), K3::splat::<V>(rc3));
+    let (p, four, eight) = (V::splat(Q::P), V::splat(4 * Q::P), V::splat(8 * Q::P));
+    let (m0, m1, m2, m3, bias) = (V::splat(masks[0]), V::splat(masks[1]), V::splat(masks[2]), V::splat(masks[3]), V::splat(bias));
+    while at + V::N <= end {
+        let [(x0, y0), (x1, y1), (x2, y2), (x3, y3)] = L::load::<V>(ptrs, at);
+        let t0 = K0::eval::<V, Q>(x0, y0, s0, l, p);
+        let t1 = K1::eval::<V, Q>(x1, y1, s1, l, p);
+        let t2 = K2::eval::<V, Q>(x2, y2, s2, l, p);
+        let t3 = K3::eval::<V, Q>(x3, y3, s3, l, p);
+        let mut sum = if F::ON {
+            bias
+        } else {
+            let cur = V::load(acc.add(at));
+            debug_assert!(cur.top() < 4 * Q::P);
+            cur.vadd(bias)
+        };
+        sum = sum.vadd(t0.vxor(m0)).vadd(t1.vxor(m1)).vadd(t2.vxor(m2)).vadd(t3.vxor(m3));
+        debug_assert!(sum.top() < 16 * Q::P);
+        sum.under(eight).under(four).store(acc.add(at));
+        at += V::N;
+        l += V::N;
+    }
+    at
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fused2<'a, Q: NTTPrime64, K0: Kind64<'a>, K1: Kind64<'a>>(
+    acc: &'a mut [u64],
+    ptrs: [(*const u64, *const u64); 2],
+    p0: K0::Param,
+    p1: K1::Param,
+    at: usize,
+    log_run: u32,
+    minus: [bool; 2],
+    fresh: bool,
+) {
+    let (masks, bias) = sign_masks64::<Q, 2>(minus);
+    let [(x0, y0), (x1, y1)] = ptrs;
+    typed!(F = fresh => {
+        if x0 == y0 && x1 == y1 {
+            on_lanes64::<Q, _>(Fused2Kernel64::<F, K0, K1, Squares<2>> { acc, ptrs: [x0, x1], p0, p1, at, log_run, masks, bias, flags: PhantomData });
+        } else if x0 == x1 {
+            on_lanes64::<Q, _>(Fused2Kernel64::<F, K0, K1, Shared2XX> { acc, ptrs: [x0, y0, y1], p0, p1, at, log_run, masks, bias, flags: PhantomData });
+        } else if y0 == x1 {
+            on_lanes64::<Q, _>(Fused2Kernel64::<F, K0, K1, Shared2YX> { acc, ptrs: [x0, y0, y1], p0, p1, at, log_run, masks, bias, flags: PhantomData });
+        } else {
+            on_lanes64::<Q, _>(Fused2Kernel64::<F, K0, K1, Distinct<2>> { acc, ptrs, p0, p1, at, log_run, masks, bias, flags: PhantomData });
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fused3<'a, Q: NTTPrime64, K0: Kind64<'a>, K1: Kind64<'a>, K2: Kind64<'a>>(
+    acc: &'a mut [u64],
+    ptrs: [(*const u64, *const u64); 3],
+    p0: K0::Param,
+    p1: K1::Param,
+    p2: K2::Param,
+    at: usize,
+    log_run: u32,
+    minus: [bool; 3],
+    fresh: bool,
+) {
+    let (masks, bias) = sign_masks64::<Q, 3>(minus);
+    let [(x0, y0), (x1, y1), (x2, y2)] = ptrs;
+    typed!(F = fresh => {
+        if x0 == y0 && x1 == y1 && x2 == y2 {
+            on_lanes64::<Q, _>(Fused3Kernel64::<F, K0, K1, K2, Squares<3>> { acc, ptrs: [x0, x1, x2], p0, p1, p2, at, log_run, masks, bias, flags: PhantomData });
+        } else if y0 == x1 && y1 == x2 && y2 == x0 {
+            on_lanes64::<Q, _>(Fused3Kernel64::<F, K0, K1, K2, Cycle3> { acc, ptrs: [x0, y0, y1], p0, p1, p2, at, log_run, masks, bias, flags: PhantomData });
+        } else if x0 == x1 && y0 == x2 && y1 == y2 {
+            on_lanes64::<Q, _>(Fused3Kernel64::<F, K0, K1, K2, Star3> { acc, ptrs: [x0, y0, y1], p0, p1, p2, at, log_run, masks, bias, flags: PhantomData });
+        } else {
+            on_lanes64::<Q, _>(Fused3Kernel64::<F, K0, K1, K2, Distinct<3>> { acc, ptrs, p0, p1, p2, at, log_run, masks, bias, flags: PhantomData });
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fused4<'a, Q: NTTPrime64, K0: Kind64<'a>, K1: Kind64<'a>, K2: Kind64<'a>, K3: Kind64<'a>>(
+    acc: &'a mut [u64],
+    ptrs: [(*const u64, *const u64); 4],
+    p0: K0::Param,
+    p1: K1::Param,
+    p2: K2::Param,
+    p3: K3::Param,
+    at: usize,
+    log_run: u32,
+    minus: [bool; 4],
+    fresh: bool,
+) {
+    let (masks, bias) = sign_masks64::<Q, 4>(minus);
+    let [(x0, y0), (x1, y1), (x2, y2), (x3, y3)] = ptrs;
+    typed!(F = fresh => {
+        if x0 == y0 && x1 == y1 && x2 == y2 && x3 == y3 {
+            on_lanes64::<Q, _>(Fused4Kernel64::<F, K0, K1, K2, K3, Squares<4>> { acc, ptrs: [x0, x1, x2, x3], p0, p1, p2, p3, at, log_run, masks, bias, flags: PhantomData });
+        } else {
+            on_lanes64::<Q, _>(Fused4Kernel64::<F, K0, K1, K2, K3, Distinct<4>> { acc, ptrs, p0, p1, p2, p3, at, log_run, masks, bias, flags: PhantomData });
+        }
+    });
+}
+
+// Reorder equal-kind adjacent terms in a 3-term slice so a 3-cycle or star matches `Cycle3`/`Star3`.
+fn align_shared3<T: Copy>(items: &mut [T; 3], rank: impl Fn(&T) -> u8, ptrs: impl Fn(&T) -> (*const u64, *const u64)) {
+    let matches = |s: &[T; 3]| {
+        let [(x0, y0), (x1, y1), (x2, y2)] = [ptrs(&s[0]), ptrs(&s[1]), ptrs(&s[2])];
+        (y0 == x1 && y1 == x2 && y2 == x0) || (x0 == x1 && y0 == x2 && y1 == y2)
+    };
+    if matches(items) {
+        return;
+    }
+    let r = [rank(&items[0]), rank(&items[1]), rank(&items[2])];
+    if r[0] == r[1] {
+        items.swap(0, 1);
+        if matches(items) {
+            return;
+        }
+        items.swap(0, 1);
+    }
+    if r[1] == r[2] {
+        items.swap(1, 2);
+        if matches(items) {
+            return;
+        }
+        items.swap(1, 2);
+    }
+    if r[0] == r[2] {
+        // All three ranks equal (sorted): try remaining cyclic/transposed orders.
+        for &(a, b, c) in &[(0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)] {
+            let cand = [items[a], items[b], items[c]];
+            if matches(&cand) {
+                *items = cand;
+                return;
+            }
+        }
+    }
+}
+
+fn dispatch_plain_sub<Q: NTTPrime64>(acc: &mut [u64], abs: usize, items: &[PreparedPlain64<'_>], fresh: bool) {
+    let end = abs + acc.len();
+    match items.len() {
+        2 => {
+            let mut s = [items[0], items[1]];
+            if s[0].kind_rank() == s[1].kind_rank() {
+                let (x0, y0) = (s[0].x[abs..end].as_ptr(), s[0].y[abs..end].as_ptr());
+                let (x1, y1) = (s[1].x[abs..end].as_ptr(), s[1].y[abs..end].as_ptr());
+                if x0 != y0 && x0 != x1 && y0 != x1 && x0 == y1 {
+                    s.swap(0, 1);
+                }
+            }
+            let ptrs = [
+                (s[0].x[abs..end].as_ptr(), s[0].y[abs..end].as_ptr()),
+                (s[1].x[abs..end].as_ptr(), s[1].y[abs..end].as_ptr()),
+            ];
+            let minus = [s[0].minus, s[1].minus];
+            match (s[0].plain, s[1].plain) {
+                (true, true) => run_fused2::<Q, PlainKind64, PlainKind64>(acc, ptrs, (), (), abs, 0, minus, fresh),
+                (false, true) => run_fused2::<Q, ScaledKind64, PlainKind64>(acc, ptrs, s[0].k, (), abs, 0, minus, fresh),
+                (false, false) => run_fused2::<Q, ScaledKind64, ScaledKind64>(acc, ptrs, s[0].k, s[1].k, abs, 0, minus, fresh),
+                _ => unreachable!("sorted scaled before plain"),
+            }
+        }
+        3 => {
+            let mut s = [items[0], items[1], items[2]];
+            align_shared3(&mut s, PreparedPlain64::kind_rank, |t| (t.x[abs..end].as_ptr(), t.y[abs..end].as_ptr()));
+            let ptrs = [
+                (s[0].x[abs..end].as_ptr(), s[0].y[abs..end].as_ptr()),
+                (s[1].x[abs..end].as_ptr(), s[1].y[abs..end].as_ptr()),
+                (s[2].x[abs..end].as_ptr(), s[2].y[abs..end].as_ptr()),
+            ];
+            let minus = [s[0].minus, s[1].minus, s[2].minus];
+            match (s[0].plain, s[1].plain, s[2].plain) {
+                (true, true, true) => run_fused3::<Q, PlainKind64, PlainKind64, PlainKind64>(acc, ptrs, (), (), (), abs, 0, minus, fresh),
+                (false, true, true) => run_fused3::<Q, ScaledKind64, PlainKind64, PlainKind64>(acc, ptrs, s[0].k, (), (), abs, 0, minus, fresh),
+                (false, false, true) => run_fused3::<Q, ScaledKind64, ScaledKind64, PlainKind64>(acc, ptrs, s[0].k, s[1].k, (), abs, 0, minus, fresh),
+                (false, false, false) => run_fused3::<Q, ScaledKind64, ScaledKind64, ScaledKind64>(acc, ptrs, s[0].k, s[1].k, s[2].k, abs, 0, minus, fresh),
+                _ => unreachable!("sorted scaled before plain"),
+            }
+        }
+        4 => {
+            let s = [items[0], items[1], items[2], items[3]];
+            let ptrs = [
+                (s[0].x[abs..end].as_ptr(), s[0].y[abs..end].as_ptr()),
+                (s[1].x[abs..end].as_ptr(), s[1].y[abs..end].as_ptr()),
+                (s[2].x[abs..end].as_ptr(), s[2].y[abs..end].as_ptr()),
+                (s[3].x[abs..end].as_ptr(), s[3].y[abs..end].as_ptr()),
+            ];
+            let minus = [s[0].minus, s[1].minus, s[2].minus, s[3].minus];
+            match (s[0].plain, s[1].plain, s[2].plain, s[3].plain) {
+                (true, true, true, true) => run_fused4::<Q, PlainKind64, PlainKind64, PlainKind64, PlainKind64>(acc, ptrs, (), (), (), (), abs, 0, minus, fresh),
+                (false, true, true, true) => run_fused4::<Q, ScaledKind64, PlainKind64, PlainKind64, PlainKind64>(acc, ptrs, s[0].k, (), (), (), abs, 0, minus, fresh),
+                (false, false, true, true) => run_fused4::<Q, ScaledKind64, ScaledKind64, PlainKind64, PlainKind64>(acc, ptrs, s[0].k, s[1].k, (), (), abs, 0, minus, fresh),
+                (false, false, false, true) => run_fused4::<Q, ScaledKind64, ScaledKind64, ScaledKind64, PlainKind64>(acc, ptrs, s[0].k, s[1].k, s[2].k, (), abs, 0, minus, fresh),
+                (false, false, false, false) => run_fused4::<Q, ScaledKind64, ScaledKind64, ScaledKind64, ScaledKind64>(acc, ptrs, s[0].k, s[1].k, s[2].k, s[3].k, abs, 0, minus, fresh),
+                _ => unreachable!("sorted scaled before plain"),
+            }
+        }
+        _ => unreachable!("plain sub-batch length must be 2..=4"),
+    }
+}
+
+fn dispatch_mixed_sub<Q: NTTPrime64>(acc: &mut [u64], abs: usize, items: &[Prepared64<'_>], twists: &[Twist64], fresh: bool) {
+    let end = abs + acc.len();
+    let log_run = items[0].twist.map_or(0, |idx| twists[idx].log_run);
+    match items.len() {
+        2 => {
+            let mut s = [items[0], items[1]];
+            if s[0].kind_rank() == s[1].kind_rank() {
+                let (x0, y0) = (s[0].x[abs..end].as_ptr(), s[0].y[abs..end].as_ptr());
+                let (x1, y1) = (s[1].x[abs..end].as_ptr(), s[1].y[abs..end].as_ptr());
+                if x0 != y0 && x0 != x1 && y0 != x1 && x0 == y1 {
+                    s.swap(0, 1);
+                }
+            }
+            let ptrs = [
+                (s[0].x[abs..end].as_ptr(), s[0].y[abs..end].as_ptr()),
+                (s[1].x[abs..end].as_ptr(), s[1].y[abs..end].as_ptr()),
+            ];
+            let minus = [s[0].minus, s[1].minus];
+            match (s[0].kind_rank(), s[1].kind_rank()) {
+                (0, 0) => {
+                    let (tw0, tw1) = (&twists[s[0].twist.unwrap()], &twists[s[1].twist.unwrap()]);
+                    debug_assert_eq!(tw0.log_run, tw1.log_run);
+                    run_fused2::<Q, TwistedKind64, TwistedKind64>(acc, ptrs, tw0, tw1, abs, log_run, minus, fresh);
+                }
+                (0, 1) => run_fused2::<Q, TwistedKind64, ScaledKind64>(acc, ptrs, &twists[s[0].twist.unwrap()], s[1].k, abs, log_run, minus, fresh),
+                (0, 2) => run_fused2::<Q, TwistedKind64, PlainKind64>(acc, ptrs, &twists[s[0].twist.unwrap()], (), abs, log_run, minus, fresh),
+                (1, 1) => run_fused2::<Q, ScaledKind64, ScaledKind64>(acc, ptrs, s[0].k, s[1].k, abs, 0, minus, fresh),
+                (1, 2) => run_fused2::<Q, ScaledKind64, PlainKind64>(acc, ptrs, s[0].k, (), abs, 0, minus, fresh),
+                (2, 2) => run_fused2::<Q, PlainKind64, PlainKind64>(acc, ptrs, (), (), abs, 0, minus, fresh),
+                _ => unreachable!("sorted twisted < scaled < plain"),
+            }
+        }
+        3 => {
+            let mut s = [items[0], items[1], items[2]];
+            align_shared3(&mut s, Prepared64::kind_rank, |t| (t.x[abs..end].as_ptr(), t.y[abs..end].as_ptr()));
+            let ptrs = [
+                (s[0].x[abs..end].as_ptr(), s[0].y[abs..end].as_ptr()),
+                (s[1].x[abs..end].as_ptr(), s[1].y[abs..end].as_ptr()),
+                (s[2].x[abs..end].as_ptr(), s[2].y[abs..end].as_ptr()),
+            ];
+            let minus = [s[0].minus, s[1].minus, s[2].minus];
+            match (s[0].kind_rank(), s[1].kind_rank(), s[2].kind_rank()) {
+                (0, 0, 1) => {
+                    let (tw0, tw1) = (&twists[s[0].twist.unwrap()], &twists[s[1].twist.unwrap()]);
+                    debug_assert_eq!(tw0.log_run, tw1.log_run);
+                    run_fused3::<Q, TwistedKind64, TwistedKind64, ScaledKind64>(acc, ptrs, tw0, tw1, s[2].k, abs, log_run, minus, fresh);
+                }
+                (0, 0, 2) => {
+                    let (tw0, tw1) = (&twists[s[0].twist.unwrap()], &twists[s[1].twist.unwrap()]);
+                    debug_assert_eq!(tw0.log_run, tw1.log_run);
+                    run_fused3::<Q, TwistedKind64, TwistedKind64, PlainKind64>(acc, ptrs, tw0, tw1, (), abs, log_run, minus, fresh);
+                }
+                (0, 1, 1) => run_fused3::<Q, TwistedKind64, ScaledKind64, ScaledKind64>(acc, ptrs, &twists[s[0].twist.unwrap()], s[1].k, s[2].k, abs, log_run, minus, fresh),
+                (0, 1, 2) => run_fused3::<Q, TwistedKind64, ScaledKind64, PlainKind64>(acc, ptrs, &twists[s[0].twist.unwrap()], s[1].k, (), abs, log_run, minus, fresh),
+                (0, 2, 2) => run_fused3::<Q, TwistedKind64, PlainKind64, PlainKind64>(acc, ptrs, &twists[s[0].twist.unwrap()], (), (), abs, log_run, minus, fresh),
+                (1, 1, 1) => run_fused3::<Q, ScaledKind64, ScaledKind64, ScaledKind64>(acc, ptrs, s[0].k, s[1].k, s[2].k, abs, 0, minus, fresh),
+                (1, 1, 2) => run_fused3::<Q, ScaledKind64, ScaledKind64, PlainKind64>(acc, ptrs, s[0].k, s[1].k, (), abs, 0, minus, fresh),
+                (1, 2, 2) => run_fused3::<Q, ScaledKind64, PlainKind64, PlainKind64>(acc, ptrs, s[0].k, (), (), abs, 0, minus, fresh),
+                (2, 2, 2) => run_fused3::<Q, PlainKind64, PlainKind64, PlainKind64>(acc, ptrs, (), (), (), abs, 0, minus, fresh),
+                _ => unreachable!("sorted twisted (<=2) < scaled < plain"),
+            }
+        }
+        4 => {
+            let s = [items[0], items[1], items[2], items[3]];
+            let ptrs = [
+                (s[0].x[abs..end].as_ptr(), s[0].y[abs..end].as_ptr()),
+                (s[1].x[abs..end].as_ptr(), s[1].y[abs..end].as_ptr()),
+                (s[2].x[abs..end].as_ptr(), s[2].y[abs..end].as_ptr()),
+                (s[3].x[abs..end].as_ptr(), s[3].y[abs..end].as_ptr()),
+            ];
+            let minus = [s[0].minus, s[1].minus, s[2].minus, s[3].minus];
+            match (s[0].kind_rank(), s[1].kind_rank(), s[2].kind_rank(), s[3].kind_rank()) {
+                (0, 0, 1, 1) => {
+                    let (tw0, tw1) = (&twists[s[0].twist.unwrap()], &twists[s[1].twist.unwrap()]);
+                    debug_assert_eq!(tw0.log_run, tw1.log_run);
+                    run_fused4::<Q, TwistedKind64, TwistedKind64, ScaledKind64, ScaledKind64>(acc, ptrs, tw0, tw1, s[2].k, s[3].k, abs, log_run, minus, fresh);
+                }
+                (0, 0, 1, 2) => {
+                    let (tw0, tw1) = (&twists[s[0].twist.unwrap()], &twists[s[1].twist.unwrap()]);
+                    debug_assert_eq!(tw0.log_run, tw1.log_run);
+                    run_fused4::<Q, TwistedKind64, TwistedKind64, ScaledKind64, PlainKind64>(acc, ptrs, tw0, tw1, s[2].k, (), abs, log_run, minus, fresh);
+                }
+                (0, 0, 2, 2) => {
+                    let (tw0, tw1) = (&twists[s[0].twist.unwrap()], &twists[s[1].twist.unwrap()]);
+                    debug_assert_eq!(tw0.log_run, tw1.log_run);
+                    run_fused4::<Q, TwistedKind64, TwistedKind64, PlainKind64, PlainKind64>(acc, ptrs, tw0, tw1, (), (), abs, log_run, minus, fresh);
+                }
+                (0, 1, 1, 1) => run_fused4::<Q, TwistedKind64, ScaledKind64, ScaledKind64, ScaledKind64>(acc, ptrs, &twists[s[0].twist.unwrap()], s[1].k, s[2].k, s[3].k, abs, log_run, minus, fresh),
+                (0, 1, 1, 2) => run_fused4::<Q, TwistedKind64, ScaledKind64, ScaledKind64, PlainKind64>(acc, ptrs, &twists[s[0].twist.unwrap()], s[1].k, s[2].k, (), abs, log_run, minus, fresh),
+                (0, 1, 2, 2) => run_fused4::<Q, TwistedKind64, ScaledKind64, PlainKind64, PlainKind64>(acc, ptrs, &twists[s[0].twist.unwrap()], s[1].k, (), (), abs, log_run, minus, fresh),
+                (0, 2, 2, 2) => run_fused4::<Q, TwistedKind64, PlainKind64, PlainKind64, PlainKind64>(acc, ptrs, &twists[s[0].twist.unwrap()], (), (), (), abs, log_run, minus, fresh),
+                (1, 1, 1, 1) => run_fused4::<Q, ScaledKind64, ScaledKind64, ScaledKind64, ScaledKind64>(acc, ptrs, s[0].k, s[1].k, s[2].k, s[3].k, abs, 0, minus, fresh),
+                (1, 1, 1, 2) => run_fused4::<Q, ScaledKind64, ScaledKind64, ScaledKind64, PlainKind64>(acc, ptrs, s[0].k, s[1].k, s[2].k, (), abs, 0, minus, fresh),
+                (1, 1, 2, 2) => run_fused4::<Q, ScaledKind64, ScaledKind64, PlainKind64, PlainKind64>(acc, ptrs, s[0].k, s[1].k, (), (), abs, 0, minus, fresh),
+                (1, 2, 2, 2) => run_fused4::<Q, ScaledKind64, PlainKind64, PlainKind64, PlainKind64>(acc, ptrs, s[0].k, (), (), (), abs, 0, minus, fresh),
+                (2, 2, 2, 2) => run_fused4::<Q, PlainKind64, PlainKind64, PlainKind64, PlainKind64>(acc, ptrs, (), (), (), (), abs, 0, minus, fresh),
+                _ => unreachable!("sorted twisted (<=2) < scaled < plain"),
+            }
+        }
+        _ => unreachable!("mixed sub-batch length must be 2..=4"),
+    }
+}
+
 impl AddTerms64<'_> {
     #[inline(never)]
     fn on_plain<Q: NTTPrime64>(&self, j: usize, points: &mut [u64], t: &Tuning) {
         let n = points.len();
-        debug_assert!(self.items.len() <= TERMS_BATCH);
+        let count = self.items.len();
+        debug_assert!(count <= TERMS_BATCH);
         let mut prepared = [const { MaybeUninit::<PreparedPlain64<'_>>::uninit() }; TERMS_BATCH];
         for (slot, &(xs, ys, term)) in self.items.iter().enumerate() {
             let (x, y) = (&xs[j * n..(j + 1) * n], &ys[j * n..(j + 1) * n]);
@@ -1639,9 +2408,35 @@ impl AddTerms64<'_> {
             let wide = self.wide && slot == 0 && !term.fresh;
             prepared[slot].write(PreparedPlain64 { x, y, k: shoup_of64::<Q>(k), plain, fresh: term.fresh, minus: term.minus(), wide });
         }
-        // SAFETY: `self.items.len()` entries of `prepared` are initialized.
-        let prepared = unsafe { core::slice::from_raw_parts(prepared.as_ptr().cast::<PreparedPlain64<'_>>(), self.items.len()) };
+        // SAFETY: `count` entries of `prepared` are initialized.
+        let prepared = unsafe { core::slice::from_raw_parts_mut(prepared.as_mut_ptr().cast::<PreparedPlain64<'_>>(), count) };
         let grain = pool_grain(n, t);
+        if !self.wide && count >= 2 {
+            let fresh = prepared[0].fresh;
+            debug_assert!(prepared[1..].iter().all(|term| !term.fresh));
+            sort_by_kind(prepared, PreparedPlain64::kind_rank);
+            if count <= 4 {
+                each_stretch([points], grain, 0, &|base, [stretch]| {
+                    dispatch_plain_sub::<Q>(stretch, base, prepared, fresh);
+                });
+            } else {
+                let split = if count == 5 { 3 } else { 4 };
+                let chunk = t.twist_run.clamp(256, 512);
+                each_stretch([points], grain, 0, &|base, [stretch]| {
+                    let mut off = 0;
+                    while off < stretch.len() {
+                        let abs = base + off;
+                        let end_abs = ((abs / chunk + 1) * chunk).min(base + stretch.len());
+                        let len = end_abs - abs;
+                        let acc = &mut stretch[off..off + len];
+                        dispatch_plain_sub::<Q>(acc, abs, &prepared[..split], fresh);
+                        dispatch_plain_sub::<Q>(acc, abs, &prepared[split..], false);
+                        off += len;
+                    }
+                });
+            }
+            return;
+        }
         let chunk = t.twist_run.clamp(256, 512);
         each_stretch([points], grain, 0, &|base, [stretch]| {
             let mut off = 0;
@@ -1650,7 +2445,7 @@ impl AddTerms64<'_> {
                 let end_abs = ((abs / chunk + 1) * chunk).min(base + stretch.len());
                 let len = end_abs - abs;
                 let acc = &mut stretch[off..off + len];
-                for term in prepared {
+                for term in &*prepared {
                     let (x, y) = (&term.x[abs..end_abs], &term.y[abs..end_abs]);
                     if term.fresh {
                         typed!(M = term.minus, K = !term.plain => {
@@ -1672,7 +2467,8 @@ impl AddTerms64<'_> {
     #[inline(never)]
     fn on_twisted<Q: NTTPrime64>(&self, j: usize, points: &mut [u64], t: &Tuning) {
         let n = points.len();
-        debug_assert!(self.items.len() <= TERMS_BATCH);
+        let count = self.items.len();
+        debug_assert!(count <= TERMS_BATCH);
         let mut twists = [const { MaybeUninit::<Twist64>::uninit() }; TWISTS_BATCH64];
         let mut prepared = [const { MaybeUninit::<Prepared64<'_>>::uninit() }; TERMS_BATCH];
         let mut twists_len = 0;
@@ -1690,10 +2486,36 @@ impl AddTerms64<'_> {
             let wide = self.wide && slot == 0 && !term.fresh;
             prepared[slot].write(Prepared64 { x, y, k: k_shoup, plain, twist, fresh: term.fresh, minus: term.minus(), wide });
         }
-        // SAFETY: `self.items.len()` entries of `prepared` and `twists_len` entries of `twists` are initialized.
-        let prepared = unsafe { core::slice::from_raw_parts(prepared.as_ptr().cast::<Prepared64<'_>>(), self.items.len()) };
+        // SAFETY: `count` entries of `prepared` and `twists_len` entries of `twists` are initialized.
+        let prepared = unsafe { core::slice::from_raw_parts_mut(prepared.as_mut_ptr().cast::<Prepared64<'_>>(), count) };
         let twists = unsafe { core::slice::from_raw_parts(twists.as_ptr().cast::<Twist64>(), twists_len) };
         let grain = pool_grain(n, t);
+        if !self.wide && count >= 2 {
+            let fresh = prepared[0].fresh;
+            debug_assert!(prepared[1..].iter().all(|term| !term.fresh));
+            sort_by_kind(prepared, Prepared64::kind_rank);
+            if count <= 4 {
+                each_stretch([points], grain, 0, &|base, [stretch]| {
+                    dispatch_mixed_sub::<Q>(stretch, base, prepared, twists, fresh);
+                });
+            } else {
+                let split = if count == 5 { 3 } else { 4 };
+                let chunk = t.twist_run.clamp(256, 512);
+                each_stretch([points], grain, 0, &|base, [stretch]| {
+                    let mut off = 0;
+                    while off < stretch.len() {
+                        let abs = base + off;
+                        let end_abs = ((abs / chunk + 1) * chunk).min(base + stretch.len());
+                        let len = end_abs - abs;
+                        let acc = &mut stretch[off..off + len];
+                        dispatch_mixed_sub::<Q>(acc, abs, &prepared[..split], twists, fresh);
+                        dispatch_mixed_sub::<Q>(acc, abs, &prepared[split..], twists, false);
+                        off += len;
+                    }
+                });
+            }
+            return;
+        }
         let chunk = t.twist_run.clamp(256, 512);
         each_stretch([points], grain, 0, &|base, [stretch]| {
             let mut off = 0;
@@ -1702,7 +2524,7 @@ impl AddTerms64<'_> {
                 let end_abs = ((abs / chunk + 1) * chunk).min(base + stretch.len());
                 let len = end_abs - abs;
                 let acc = &mut stretch[off..off + len];
-                for term in prepared {
+                for term in &*prepared {
                     let (x, y) = (&term.x[abs..end_abs], &term.y[abs..end_abs]);
                     let twist = term.twist.map(|idx| &twists[idx]);
                     if term.fresh {

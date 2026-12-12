@@ -91,6 +91,9 @@ mod m1 {
     // Under this table any plan of the pool's for n coefficients has at most 8 n + 120 points: the
     // six cheapest primes come to 8 n just past 15 2^20, and at 65 coefficients to 120 over.
     pub(crate) const POINTS32: Points = (8, 120);
+    // Serial 30-bit scratch with one shared second buffer: `(sum(n_j) + max(n_j)).div_ceil(2)`
+    // u64 words stays within `5 n + 59`.
+    pub(crate) const TURN_POINTS32: Points = (5, 59);
 
     // 3/8 of a point a word for a power of two, 3/4 for a mixed size, whatever the word.
     pub(crate) const REORDER_WORK: ReorderWork = [(6, 12), (6, 12)];
@@ -155,6 +158,8 @@ mod x86_64 {
     // The same line as the M1's and further over it at its worst: six primes at 128 points for 65
     // coefficients.
     pub(crate) const POINTS32: Points = (8, 248);
+    // Serial 30-bit scratch with one shared second buffer stays within `5 n + 123`.
+    pub(crate) const TURN_POINTS32: Points = (5, 123);
 
     // Under the M1's count a reordering went to the pool where it lost to one thread with the calls
     // apart: 9 to 41% at 147,456 to 262,144 32-bit words, 14 to 19% at 262,144 64-bit words on six
@@ -184,6 +189,8 @@ mod wasm32 {
     ];
     // With no 27 size the six cheapest primes come to 8.4 n (just past 5 2^21), so the line is 9 n.
     pub(crate) const POINTS32: Points = (9, 39);
+    // Serial 30-bit scratch with one shared second buffer stays within `6 n + 10`.
+    pub(crate) const TURN_POINTS32: Points = (6, 10);
 
     #[cfg(test)]
     pub(crate) const POOL_COST_BOUND: (u64, u64) = (13, 10);

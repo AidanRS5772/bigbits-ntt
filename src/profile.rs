@@ -508,7 +508,7 @@ fn profile_one() {
             let a = limbs(n, 1);
             let tuning = if kind.starts_with("pool") { gates.with_wide(None) } else { gates.with_wide(Some(0)) };
             let product = Product::new(n, n, &tuning).unwrap();
-            let mut scratch = vec![0u64; product.scratch_len()];
+            let mut scratch = vec![0u64; product.sqr_scratch_len()];
             let mut out = vec![0u64; 2 * n];
             best(|| {
                 product.sqr(black_box(&a), &mut out, &mut scratch);

@@ -1736,6 +1736,7 @@ pub(crate) trait Lanes64: Copy {
     unsafe fn store(self, dst: *mut u64);
     fn vadd(self, rhs: Self) -> Self;
     fn vsub(self, rhs: Self) -> Self;
+    fn vxor(self, rhs: Self) -> Self;
     // Each lane under 2kp brought under kp (kp at most 2^63), by the difference's sign.
     fn under(self, kp: Self) -> Self;
     // Each lane brought under kp for any u64 `self` and `kp` (used for 16p > 2^63).
@@ -1826,6 +1827,10 @@ impl Lanes64 for u64 {
         self.wrapping_sub(rhs)
     }
     #[inline(always)]
+    fn vxor(self, rhs: Self) -> Self {
+        self ^ rhs
+    }
+    #[inline(always)]
     fn under(self, kp: Self) -> Self {
         self.min(self.wrapping_sub(kp))
     }
@@ -1898,6 +1903,10 @@ impl Lanes64 for Avx2x64 {
     #[inline(always)]
     fn vsub(self, rhs: Self) -> Self {
         unsafe { Avx2x64(core::arch::x86_64::_mm256_sub_epi64(self.0, rhs.0)) }
+    }
+    #[inline(always)]
+    fn vxor(self, rhs: Self) -> Self {
+        unsafe { Avx2x64(core::arch::x86_64::_mm256_xor_si256(self.0, rhs.0)) }
     }
     #[inline(always)]
     fn under(self, kp: Self) -> Self {
@@ -2090,6 +2099,10 @@ impl Lanes64 for Avx512x64 {
         unsafe { Avx512x64(core::arch::x86_64::_mm512_sub_epi64(self.0, rhs.0)) }
     }
     #[inline(always)]
+    fn vxor(self, rhs: Self) -> Self {
+        unsafe { Avx512x64(core::arch::x86_64::_mm512_xor_si512(self.0, rhs.0)) }
+    }
+    #[inline(always)]
     fn under(self, kp: Self) -> Self {
         use core::arch::x86_64::*;
         unsafe { Avx512x64(_mm512_min_epu64(self.0, _mm512_sub_epi64(self.0, kp.0))) }
@@ -2249,6 +2262,10 @@ impl Lanes64 for Wasm64 {
     #[inline(always)]
     fn vsub(self, rhs: Self) -> Self {
         Wasm64(core::arch::wasm32::i64x2_sub(self.0, rhs.0))
+    }
+    #[inline(always)]
+    fn vxor(self, rhs: Self) -> Self {
+        Wasm64(core::arch::wasm32::v128_xor(self.0, rhs.0))
     }
     #[inline(always)]
     fn under(self, kp: Self) -> Self {

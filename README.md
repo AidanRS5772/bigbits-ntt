@@ -253,7 +253,9 @@ the plan's length for spectra: 2 N for a product of N-limb operands.)
 | Buffer | Constants | AArch64 | x86-64 | WebAssembly |
 |---|---|---|---|---|
 | a `Product`'s tables, its scratch | `Product::TABLE_SLOPE`, `TABLE_EXTRA`; `SCRATCH_SLOPE`, `SCRATCH_EXTRA` | 16 N + 120 | 16 N + 248 | 18 N + 39 |
+| a `Product`'s scratch with the primes in turn | `Product::SCRATCH_TURN_SLOPE`, `SCRATCH_TURN_EXTRA` | 10 N + 59 | 10 N + 123 | 12 N + 10 |
 | 30-bit tables, a 30-bit convolution's scratch | `TABLE_SLOPE32`, `TABLE_EXTRA32`; `Convolution::SCRATCH_SLOPE32`, `SCRATCH_EXTRA32` | 16 N + 120 | 16 N + 248 | 18 N + 39 |
+| a 30-bit convolution's scratch with the primes in turn | `Convolution::SCRATCH_TURN_SLOPE32`, `SCRATCH_TURN_EXTRA32` | 10 N + 59 | 10 N + 123 | 12 N + 10 |
 | a 30-bit spectrum | `SpectrumPlan::SPECTRUM_SLOPE32`, `SPECTRUM_EXTRA32` | 8 N + 60 | 8 N + 124 | 10 N + 20 |
 | 60-bit tables, a 60-bit convolution's scratch | `TABLE_SLOPE64`, `TABLE_EXTRA64`; `Convolution::SCRATCH_SLOPE64`, `SCRATCH_EXTRA64` | 14 N + 6 | 14 N + 6 | 14 N + 6 |
 | the same scratch with the primes in turn | `Convolution::SCRATCH_TURN_SLOPE64`, `SCRATCH_TURN_EXTRA64` | 10 N + 4 | 10 N + 4 | 10 N + 4 |
@@ -265,13 +267,16 @@ the plan's length for spectra: 2 N for a product of N-limb operands.)
   table of its own takes AArch64's.
 - **The 60-bit tier's hold to 135 2^38 coefficients** (about 3.7 10^13); its sizes are further
   apart past that.
-- **The primes run in turn**, sharing one buffer, where a call does not reach the pool
-  (`pool_from64` is `None` in `Tuning::preset(1)`) or the tuning has `turn64` at `Some(0)`.
+- **The primes run in turn**, sharing one second buffer, where a call does not reach the pool
+  (`pool_from` and `pool_from64` are `None` in `Tuning::preset(1)` and `Tuning::default()`), or on
+  the 60-bit tier where `turn64` is `Some(0)`. Squaring (`sqr`) needs no second buffer at all on
+  direct plans (including every square plan `Product::new(n, n, ..)`), `Convolution`, and normal
+  chunked plans (`sqr_scratch_len`, within the spectrum line; always at most `scratch_len`).
 - **The lines are the worst case.** A plan says what it really takes (`table_len`, `scratch_len`,
-  `spectrum_len`), which is less at most lengths: about 12 N words on the 30-bit tier, against
-  the line's 16 N. Tables, scratch and spectrum storage may be longer than asked, and so may a
-  product's limbs (its top limb then goes in them); a convolution's coefficients are exactly
-  `len`, so slice those.
+  `sqr_scratch_len`, `spectrum_len`), which is less at most lengths: about 12 N words of tables
+  and 7 N words of serial scratch on the 30-bit tier, against the lines' 16 N and 10 N. Tables,
+  scratch and spectrum storage may be longer than asked, and so may a product's limbs (its top
+  limb then goes in them); a convolution's coefficients are exactly `len`, so slice those.
 
 Where N is a const generic, an array's length cannot be worked out from it, but a count of rows
 that does not depend on N can be. So the constants size a buffer as `SLOPE` rows of N words and
@@ -301,7 +306,7 @@ impl<const N: usize, const K: usize, const E: usize> Words<N, K, E> {
 /// a b for two N-limb integers, with every buffer on the stack.
 fn mul<const N: usize>(a: &[u64; N], b: &[u64; N]) -> Result<[[u64; N]; 2], NttError> {
     let mut tables = Words::<N, { Product::TABLE_SLOPE }, { Product::TABLE_EXTRA }>::new();
-    let mut scratch = Words::<N, { Product::SCRATCH_SLOPE }, { Product::SCRATCH_EXTRA }>::new();
+    let mut scratch = Words::<N, { Product::SCRATCH_TURN_SLOPE }, { Product::SCRATCH_TURN_EXTRA }>::new();
     let mut out = [[0u64; N]; 2];
     let product = Product::new_in(N, N, tables.words(), &Tuning::preset(1))?;
     product.mul(a, b, out.as_flattened_mut(), scratch.words());

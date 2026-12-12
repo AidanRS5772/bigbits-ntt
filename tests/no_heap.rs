@@ -160,7 +160,7 @@ fn chunked_products_on_lent_tables_take_no_heap() {
             // Confirm chunking actually engaged and stayed strictly inside linear bounds.
             assert!(scr < direct.scratch_len(), "expected chunked scratch < direct for ({la}, {lb}) under {tuning:?}");
             assert!(tbl <= Product::TABLE_SLOPE * (la + lb) / 2 + Product::TABLE_EXTRA);
-            assert!(scr <= Product::SCRATCH_SLOPE * (la + lb) / 2 + Product::SCRATCH_EXTRA);
+            assert!(scr <= Product::SCRATCH_TURN_SLOPE * (la + lb) / 2 + Product::SCRATCH_TURN_EXTRA);
 
             let mut tables = vec![DIRTY; tbl];
             let mut scratch = vec![DIRTY; scr];
@@ -332,25 +332,33 @@ impl<const N: usize, const K: usize, const E: usize> Words<N, K, E> {
 // The product of two N-limb integers with everything on the stack, sized by `Product`'s constants
 // (a slope is the rows of N words: it counts a limb of each operand): its limbs, and how often it
 // asked for memory.
-fn product_on_the_stack<const N: usize>(a: &[u64; N], b: &[u64; N], tuning: &Tuning) -> ([[u64; N]; 2], usize) {
+fn product_on_the_stack<const N: usize>(a: &[u64; N], b: &[u64; N], tuning: &Tuning) -> ([[u64; N]; 2], [[u64; N]; 2], usize) {
     let mut tables = Words::<N, { Product::TABLE_SLOPE }, { Product::TABLE_EXTRA }>::new();
-    let mut scratch = Words::<N, { Product::SCRATCH_SLOPE }, { Product::SCRATCH_EXTRA }>::new();
+    let mut scratch = Words::<N, { Product::SCRATCH_TURN_SLOPE }, { Product::SCRATCH_TURN_EXTRA }>::new();
     let mut out = [[DIRTY; N]; 2];
+    let mut sq = [[DIRTY; N]; 2];
     let made = allocations(|| {
         let product = Product::new_in(N, N, tables.words(), tuning).unwrap();
+        assert!(product.sqr_scratch_len() <= product.scratch_len());
+        if N >= 7 {
+            assert!(product.sqr_scratch_len() < product.scratch_len());
+        }
         product.mul(a, b, out.as_flattened_mut(), scratch.words());
+        product.sqr(a, sq.as_flattened_mut(), &mut scratch.words()[..product.sqr_scratch_len()]);
     });
-    (out, made)
+    (out, sq, made)
 }
 
 // The same through a `Convolution` of the pool's primes: the coefficients' low words.
 fn convolution_on_the_stack<const N: usize>(x: &[u64; N], y: &[u64; N], tuning: &Tuning) -> ([[u64; N]; 2], usize) {
     let mut tables = Words::<N, { Convolution::TABLE_SLOPE32 }, { Convolution::TABLE_EXTRA32 }>::new();
-    let mut scratch = Words::<N, { Convolution::SCRATCH_SLOPE32 }, { Convolution::SCRATCH_EXTRA32 }>::new();
+    let mut scratch = Words::<N, { Convolution::SCRATCH_TURN_SLOPE32 }, { Convolution::SCRATCH_TURN_EXTRA32 }>::new();
     let (mut lo, mut mid, mut hi) = ([[DIRTY; N]; 2], [[DIRTY; N]; 2], [[DIRTY; N]; 2]);
     let made = allocations(|| {
         let conv = Convolution::cpu32_in(Shape::Linear { a: N, b: N }, tables.words(), tuning).unwrap();
         let len = conv.len();
+        assert!(conv.sqr_scratch_len() <= conv.scratch_len());
+        conv.sqr(x, &mut lo.as_flattened_mut()[..len], &mut mid.as_flattened_mut()[..len], &mut hi.as_flattened_mut()[..len], &mut scratch.words()[..conv.sqr_scratch_len()]).unwrap();
         conv.mul(x, y, &mut lo.as_flattened_mut()[..len], &mut mid.as_flattened_mut()[..len], &mut hi.as_flattened_mut()[..len], scratch.words()).unwrap();
     });
     (lo, made)
@@ -377,11 +385,12 @@ fn on_the_stack<const N: usize>() {
     let mut low = Vec::new();
     for tuning in tiers() {
         let cached = Product::new(N, N, &tuning).unwrap();
-        let mut want = vec![DIRTY; 2 * N];
+        let (mut want, mut want_sq) = (vec![DIRTY; 2 * N], vec![DIRTY; 2 * N]);
         cached.mul(&a, &b, &mut want, &mut vec![DIRTY; cached.scratch_len()]);
-        let (got, made) = product_on_the_stack(&a, &b, &tuning);
+        cached.sqr(&a, &mut want_sq, &mut vec![DIRTY; cached.sqr_scratch_len()]);
+        let (got, got_sq, made) = product_on_the_stack(&a, &b, &tuning);
         assert_eq!(made, 0, "a product of {N} limbs on the stack allocated, {tuning:?}");
-        assert!(got.as_flattened() == want, "a product of {N} limbs on the stack, {tuning:?}");
+        assert!(got.as_flattened() == want && got_sq.as_flattened() == want_sq, "a product of {N} limbs on the stack, {tuning:?}");
         // A coefficient's low word is the same on either tier.
         let conv = Convolution::cpu64(Shape::Linear { a: N, b: N }, &tuning).unwrap();
         let (mut lo, mut mid, mut hi) = (vec![DIRTY; 2 * N - 1], vec![DIRTY; 2 * N - 1], vec![DIRTY; 2 * N - 1]);

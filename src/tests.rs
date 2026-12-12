@@ -463,6 +463,7 @@ fn lanes64_agree_with<V: Lanes64>(name: &str) {
         assert!(lanes(va.vadd(vb)) == each(&u64::wrapping_add), "{name}: vadd of {a:?}, {b:?}");
         assert!(lanes(va.vsub(vb)) == each(&u64::wrapping_sub), "{name}: vsub of {a:?}, {b:?}");
         assert!(lanes(va.mul_lo(vb)) == each(&u64::wrapping_mul), "{name}: mul_lo of {a:?}, {b:?}");
+        assert!(lanes(va.vxor(vb)) == each(&core::ops::BitXor::bitxor), "{name}: vxor of {a:?}, {b:?}");
         assert!(lanes(va.mul_hi(vb)) == each(&high), "{name}: mul_hi of {a:?}, {b:?}");
         for p in NTT_PRIMES64 {
             let vp = V::splat(p);
@@ -883,6 +884,67 @@ fn spectra_leave(seed: u64, pool: bool, t: &Tuning) -> Vec<Vec<u64>> {
         let mut other = plan.zeroed(parts.next().unwrap());
         other.mul_add_shifted(&x, &x, 64 * 2, Sign::Plus);
         out.push(other.words().to_vec());
+        // Fused `mul_add_terms`: fresh & non-fresh, plain/scaled/twisted, shared operands,
+        // squares, split 5..=8 sub-batches, and wide (`forward()`) + multi-batch transition.
+        let mut fused = vec![0u64; w];
+        let mut f = plan.zeroed(&mut fused);
+        // Fresh 2-term plain (`Fused2Kernel64<On>` `under(4p)` + `Shared2XX`).
+        f.mul_add_terms(&[(&x, &y, 0, Sign::Minus), (&x, &z, 0, Sign::Minus)]);
+        out.push(f.words().to_vec());
+        // Non-fresh 3-term twisted/plain (`Cycle3`).
+        f.mul_add_terms(&[
+            (&x, &y, 0, Sign::Plus),
+            (&y, &z, 64 * (len as u64 / 4) + 7, Sign::Minus),
+            (&z, &x, 64 + 1, Sign::Plus),
+        ]);
+        out.push(f.words().to_vec());
+        // Non-fresh 3-term squares (`Squares<3>`).
+        f.mul_add_terms(&[
+            (&x, &x, 64 * 2, Sign::Minus),
+            (&y, &y, 13, Sign::Plus),
+            (&z, &z, 64, Sign::Minus),
+        ]);
+        out.push(f.words().to_vec());
+        // Non-fresh 4-term plain/scaled (`Distinct<4>`).
+        f.mul_add_terms(&[(&x, &y, 0, Sign::Minus), (&x, &z, 19, Sign::Plus), (&y, &z, 0, Sign::Minus), (&z, &y, 7, Sign::Plus)]);
+        out.push(f.words().to_vec());
+        // Non-fresh 2-term twisted+plain (`Shared2YX`).
+        f.mul_add_terms(&[(&x, &y, 0, Sign::Plus), (&y, &z, 64 * 3, Sign::Minus)]);
+        out.push(f.words().to_vec());
+        // Fresh 5-term plain/scaled (`dispatch_plain_sub` split 3+2 + `Star3` + `Squares<2>`).
+        let mut f2 = plan.zeroed(&mut fused);
+        f2.mul_add_terms(&[
+            (&x, &y, 0, Sign::Plus),
+            (&x, &z, 0, Sign::Minus),
+            (&y, &z, 0, Sign::Plus),
+            (&x, &x, 11, Sign::Minus),
+            (&z, &z, 17, Sign::Plus),
+        ]);
+        out.push(f2.words().to_vec());
+        // Non-fresh 6-term mixed (`dispatch_mixed_sub` split 4+2 + `Squares<4>`).
+        f2.mul_add_terms(&[
+            (&x, &x, 64, Sign::Minus),
+            (&y, &y, 64 * 2 + 5, Sign::Minus),
+            (&z, &z, 9, Sign::Minus),
+            (&x, &x, 0, Sign::Minus),
+            (&y, &z, 0, Sign::Plus),
+            (&x, &y, 13, Sign::Minus),
+        ]);
+        out.push(f2.words().to_vec());
+        // Wide (`forward()`) followed by 9 terms (batch 1 wide fallback -> batch 2 fused).
+        let mut f3 = plan.forward(&(0..len / 3 + 1).map(|_| rng.gen()).collect::<Vec<u64>>(), &mut fused);
+        f3.mul_add_terms(&[
+            (&x, &y, 0, Sign::Minus),
+            (&y, &z, 7, Sign::Plus),
+            (&z, &x, 0, Sign::Minus),
+            (&x, &x, 0, Sign::Plus),
+            (&y, &y, 13, Sign::Minus),
+            (&z, &z, 0, Sign::Plus),
+            (&x, &z, 3, Sign::Minus),
+            (&y, &x, 0, Sign::Plus),
+            (&z, &y, 5, Sign::Minus),
+        ]);
+        out.push(f3.words().to_vec());
     }
     out
 }
@@ -1860,7 +1922,8 @@ fn coefficient_sums(x: &[u64], y: &[u64], cyclic: Option<usize>) -> Vec<[u64; 3]
 fn convolved(conv: &Convolution, x: &[u64], y: Option<&[u64]>) -> Vec<[u64; 3]> {
     let len = conv.len();
     let (mut lo, mut mid, mut hi) = (vec![7u64; len], vec![7u64; len], vec![7u64; len]);
-    let mut scratch = vec![0x5ca7_c4ed_5ca7_c4edu64; conv.scratch_len()];
+    let need = if y.is_none() { conv.sqr_scratch_len() } else { conv.scratch_len() };
+    let mut scratch = vec![0x5ca7_c4ed_5ca7_c4edu64; need];
     match y {
         Some(y) => conv.mul(x, y, &mut lo, &mut mid, &mut hi, &mut scratch).unwrap(),
         None => conv.sqr(x, &mut lo, &mut mid, &mut hi, &mut scratch).unwrap(),
@@ -1939,7 +2002,18 @@ fn test_convolutions_are_their_sums() {
             assert_eq!(convolved(&conv, &x, Some(&y)), coefficient_sums(&x, &y, Some(n)), "{la} by {lb} points mod z^{n} - 1, {conv:?}");
             assert_eq!(convolved(&conv, &x, None), coefficient_sums(&x, &x, Some(n)), "{la} points squared mod z^{n} - 1");
             let mut tables = vec![DIRTY; if pool { Convolution::table_len32(shape) } else { Convolution::table_len64(shape) }.unwrap()];
-            assert!(tables.len() == if pool { conv.scratch_len() } else { 6 * n }, "the tables of {n} points a prime");
+            let expected_scratch = if pool {
+                if t == ON_POOL { tables.len() } else { (tables.len() + n).div_ceil(2) }
+            } else if t == ON_POOL {
+                6 * n
+            } else {
+                4 * n
+            };
+            assert_eq!(conv.scratch_len(), expected_scratch, "the scratch of {n} points a prime, pool={pool}, {t:?}");
+            assert_eq!(conv.sqr_scratch_len(), if pool { tables.len().div_ceil(2) } else { 3 * n });
+            if !pool {
+                assert_eq!(tables.len(), 6 * n, "the tables of {n} points a prime");
+            }
             let lent = if pool { Convolution::cpu32_in(shape, &mut tables, &t) } else { Convolution::cpu64_in(shape, &mut tables, &t) }.unwrap();
             assert_eq!(convolved(&lent, &x, Some(&y)), convolved(&conv, &x, Some(&y)), "mod z^{n} - 1 on lent tables, {lent:?}");
             assert_eq!(convolved(&lent, &x, None), convolved(&conv, &x, None), "squared mod z^{n} - 1 on lent tables, {lent:?}");
@@ -2138,6 +2212,118 @@ fn test_spectra_fuse_terms_into_the_same_words() {
             plan.invert(a, &mut l1, &mut m1, &mut h1).unwrap();
             plan.invert(b, &mut l2, &mut m2, &mut h2).unwrap();
             assert!((l1, m1, h1) == (l2, m2, h2), "fused terms' coefficients at {len} points");
+        }
+    }
+}
+
+// OPT-14: exhaustive edge cases for 60-bit `Fused{2,3,4}Kernel64` — every count 1..=10 (including
+// 5..=8 splits in `on_plain` and `on_twisted`), every operand deduplication graph (`Squares<2/3/4>`,
+// `Shared2XX`, `Shared2YX`, swapped `Shared2XY`, `Cycle3` & `Star3` across permutations, `Distinct`),
+// mixed `Twisted`+`Scaled`+`Plain`, `fresh` / non-`fresh` / `wide` (`forward()`), boundary residues
+// (all `Sign::Minus` with `0`/`1`/`u64::MAX`/`Q::P - 1`), and odd non-vector-aligned lengths.
+#[test]
+fn test_opt14_fused64_edge_cases_and_boundaries() {
+    let mut rng = StdRng::seed_from_u64(0x0b14_6464);
+    let bound = Bound::Signed(176);
+    for (round, &len) in [1usize, 2, 3, 5, 7, 9, 15, 21, 25, 27, 45, 135, 300].iter().enumerate() {
+        let t = [SERIAL.with_twist_run(16), ON_POOL.with_twist_run(16), SERIAL.with_twist_run(1024)][round % 3];
+        let plan = SpectrumPlan::cpu64(len, bound, &t).unwrap();
+        let w = plan.spectrum_len();
+        let cap = (len / 3).max(1);
+        let mk = |vals: &[u64]| -> Vec<u64> { (0..cap).map(|i| vals[i % vals.len()]).collect() };
+        let inputs = [
+            mk(&[0, u64::MAX, 1, Q1::P - 1]),
+            mk(&[u64::MAX, Q3::P - 1, 0, Q2::P - 1]),
+            mk(&[1, 0, Q1::P, u64::MAX - 1]),
+            (0..cap).map(|_| rng.gen::<u64>() >> 16).collect(),
+        ];
+        let mut store = vec![0u64; 4 * w];
+        let spectra: Vec<Spectrum> = store.chunks_exact_mut(w).zip(&inputs).map(|(s, x)| plan.forward(x, s)).collect();
+        let max_d = len.saturating_sub(2 * cap - 1) as u64;
+        let check = |init_fwd: bool, lead: &[(usize, usize, u64, Sign)], batch: &[(usize, usize, u64, Sign)], tag: &str| {
+            let (mut one, mut fused) = (vec![0xdead_beefu64; w], vec![0xbeef_deadu64; w]);
+            let (mut a, mut b) = if init_fwd {
+                (plan.forward(&inputs[0], &mut one), plan.forward(&inputs[0], &mut fused))
+            } else {
+                (plan.zeroed(&mut one), plan.zeroed(&mut fused))
+            };
+            for &(i, j, sh, sg) in lead {
+                a.mul_add_shifted(&spectra[i], &spectra[j], sh, sg);
+                b.mul_add_shifted(&spectra[i], &spectra[j], sh, sg);
+            }
+            for &(i, j, sh, sg) in batch {
+                a.mul_add_shifted(&spectra[i], &spectra[j], sh, sg);
+            }
+            let list: Vec<_> = batch.iter().map(|&(i, j, sh, sg)| (&spectra[i], &spectra[j], sh, sg)).collect();
+            b.mul_add_terms(&list);
+            assert_eq!(a.words(), b.words(), "OPT-14 words mismatch ({tag}) at len={len}");
+            let (mut l1, mut m1, mut h1) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
+            let (mut l2, mut m2, mut h2) = (vec![1u64; len], vec![1u64; len], vec![1u64; len]);
+            plan.invert(a, &mut l1, &mut m1, &mut h1).unwrap();
+            plan.invert(b, &mut l2, &mut m2, &mut h2).unwrap();
+            assert_eq!((l1, m1, h1), (l2, m2, h2), "OPT-14 invert mismatch ({tag}) at len={len}");
+        };
+
+        type TermSpec = (usize, usize, u64, Sign);
+        let sh1 = 64 * (max_d / 2) + 7;
+        let sh2 = 64 * max_d + 19;
+        // 2-term: fresh `under(4p)` & non-fresh; Squares<2>, Shared2XX, Shared2YX, swapped Shared2XY, Distinct<2>.
+        let two_cases: &[(&str, &[TermSpec])] = &[
+            ("sq2_minus", &[(0, 0, 0, Sign::Minus), (1, 1, 0, Sign::Minus)]),
+            ("xx_plain_minus", &[(0, 1, 0, Sign::Minus), (0, 2, 0, Sign::Minus)]),
+            ("yx_scaled", &[(0, 1, 5, Sign::Plus), (1, 2, 11, Sign::Minus)]),
+            ("xy_swap_twisted", &[(0, 1, sh1, Sign::Minus), (2, 0, sh2, Sign::Minus)]),
+            ("distinct2_mixed", &[(0, 1, sh1, Sign::Plus), (2, 3, 13, Sign::Minus)]),
+        ];
+        for &(tag, batch) in two_cases {
+            check(false, &[], batch, tag);
+            check(false, &[(0, 1, 0, Sign::Minus)], batch, tag);
+            check(true, &[], batch, tag);
+        }
+        // 3-term: Cycle3 & Star3 in non-canonical orders (testing `align_shared3`), Squares<3>, mixed kinds.
+        let three_cases: &[(&str, &[TermSpec])] = &[
+            ("cycle3_perm", &[(2, 0, 0, Sign::Minus), (0, 1, 0, Sign::Minus), (1, 2, 0, Sign::Minus)]),
+            ("star3_perm", &[(1, 2, 7, Sign::Minus), (0, 2, 11, Sign::Minus), (0, 1, 13, Sign::Minus)]),
+            ("sq3_mixed", &[(0, 0, sh1, Sign::Minus), (1, 1, 9, Sign::Minus), (2, 2, 0, Sign::Minus)]),
+            ("tw2_plain1", &[(0, 1, 0, Sign::Plus), (1, 2, sh1, Sign::Minus), (2, 0, sh2, Sign::Minus)]),
+        ];
+        for &(tag, batch) in three_cases {
+            check(false, &[], batch, tag);
+            check(false, &[(1, 1, 0, Sign::Minus)], batch, tag);
+        }
+        // 4-term: all 4 `Sign::Minus` into non-fresh `acc` (pushes `sum` toward `16p - 1`!), Squares<4> & mixed.
+        let four_all_minus = [
+            (0, 1, 0, Sign::Minus),
+            (1, 2, 7, Sign::Minus),
+            (2, 3, sh1, Sign::Minus),
+            (3, 0, sh2, Sign::Minus),
+        ];
+        let four_sq_minus = [
+            (0, 0, 0, Sign::Minus),
+            (1, 1, 0, Sign::Minus),
+            (2, 2, 0, Sign::Minus),
+            (3, 3, 0, Sign::Minus),
+        ];
+        for &(tag, batch) in &[("four_all_minus", &four_all_minus[..]), ("four_sq_minus", &four_sq_minus[..])] {
+            check(false, &[], batch, tag);
+            check(false, &[(0, 0, 0, Sign::Minus), (1, 1, 0, Sign::Minus)], batch, tag);
+            check(true, &[], batch, tag);
+        }
+        // Counts 5, 6, 7, 8, 9, 10 (exercising split sub-batches in both `on_plain` and `on_twisted`
+        // plus multi-batch `wide = true -> false` transition).
+        let ten_plain: Vec<(usize, usize, u64, Sign)> = (0..10)
+            .map(|k| (k % 4, (k + 1) % 4, if k % 3 == 0 { 0 } else { (k as u64 * 5) % 40 + 1 }, if k % 2 == 0 { Sign::Minus } else { Sign::Plus }))
+            .collect();
+        let ten_mixed: Vec<(usize, usize, u64, Sign)> = (0..10)
+            .map(|k| (k % 4, (k + 2) % 4, if k == 1 { sh1 } else if k == 4 { sh2 } else if k % 2 == 0 { 0 } else { 13 }, Sign::Minus))
+            .collect();
+        for count in [5usize, 6, 7, 8, 9, 10] {
+            check(false, &[], &ten_plain[..count], "plain_split_fresh");
+            check(false, &[(0, 1, 0, Sign::Minus)], &ten_plain[..count], "plain_split_nonfresh");
+            check(true, &[], &ten_plain[..count], "plain_split_wide");
+            check(false, &[], &ten_mixed[..count], "mixed_split_fresh");
+            check(false, &[(0, 1, 0, Sign::Minus)], &ten_mixed[..count], "mixed_split_nonfresh");
+            check(true, &[], &ten_mixed[..count], "mixed_split_wide");
         }
     }
 }
@@ -2947,23 +3133,34 @@ fn test_ntt_product_matches_schoolbook_on_either_tier() {
     assert_eq!(ntt_product_scratch_len(reach + 1, reach + 1, &ON_POOL), Ok(6 * (5 << 22)));
     assert_eq!(ntt_product_scratch_len(reach + 1, reach + 1, &ON_POOL.with_turn64(Some(5 << 22))), Ok(4 * (5 << 22)));
     assert_eq!(ntt_product_scratch_len(reach + 1, reach + 1, &ON_POOL.with_turn64(Some((5 << 22) + 1))), Ok(6 * (5 << 22)));
-    assert_eq!(ntt_product_scratch_len(3, 4, &SERIAL), Ok(ntt_sizes32(6, 3).unwrap().sizes().iter().sum()));
+    let s6 = ntt_sizes32(6, 3).unwrap();
+    let max6 = s6.sizes().iter().copied().max().unwrap();
+    assert_eq!(ntt_product_scratch_len(3, 4, &SERIAL), Ok((s6.points() + max6).div_ceil(2)));
+    assert_eq!(ntt_product_scratch_len(3, 4, &ON_POOL), Ok(s6.points()));
     #[cfg(target_pointer_width = "64")]
     assert_eq!(ntt_product_scratch_len(1 << 60, 1 << 60, &SERIAL), Err(NttTooLarge { coefficients: (1 << 61) - 1, terms: 1 << 60 }));
 }
 
-// Every product's scratch holds a 60-bit product out of core on the device.
+// Pooled 30-bit and every 60-bit product's scratch holds a 60-bit product out of core on the
+// device (`>= 4 * n`), while serial 30-bit (`OPT-03` Part 1, Decision Gate #4 Option 4A) shares
+// one second buffer and may drop below `4 * n` (where `gpu::product64` skips `Mode64::Out` and
+// falls back cleanly to CPU when VRAM overflows).
 #[test]
 fn test_every_products_scratch_holds_the_device_out_of_core() {
     let lengths = (1..=4096).chain(all_sizes64().into_iter().filter(|&s| s <= 1 << 24).flat_map(|s| [s, s + 1]));
+    let mut shorter_serial = 0usize;
     for len in lengths {
         let (la, lb) = (len.div_ceil(2), len / 2 + 1);
         let n = ntt_size64(len, lb).unwrap();
-        for t in [SERIAL, ON_POOL, SERIAL.with_wide(Some(0))] {
+        for t in [ON_POOL, SERIAL.with_wide(Some(0))] {
             let have = ntt_product_scratch_len(la, lb, &t).unwrap();
             assert!(have >= 4 * n, "a product of {len} coefficients asks {have} words, out of core on the device takes {}", 4 * n);
         }
+        let serial = ntt_product_scratch_len(la, lb, &SERIAL).unwrap();
+        assert!(serial <= ntt_product_scratch_len(la, lb, &ON_POOL).unwrap());
+        shorter_serial += (serial < 4 * n) as usize;
     }
+    assert!(shorter_serial > 0, "expected serial 30-bit scratch to shrink below 4*n at some lengths");
 }
 
 // A product's limbs through the crate's call, in exactly the scratch asked for, outputs and scratch
@@ -2971,7 +3168,12 @@ fn test_every_products_scratch_holds_the_device_out_of_core() {
 fn product_limbs(a: &[u64], b: Option<&[u64]>, on: Option<&Plan>, t: &Tuning) -> Vec<u64> {
     let lb = b.unwrap_or(a).len();
     let len = a.len() + lb - 1;
-    let need = on.map_or_else(|| ntt_product_scratch_len(a.len(), lb, t).unwrap(), |plan| plan.scratch_len(t));
+    let need = match (on, b.is_none()) {
+        (Some(plan), true) => plan.sqr_scratch_len(),
+        (Some(plan), false) => plan.scratch_len(t),
+        (None, true) => plan(a.len(), lb, t).unwrap().sqr_scratch_len(),
+        (None, false) => ntt_product_scratch_len(a.len(), lb, t).unwrap(),
+    };
     let mut scratch = vec![0x5ca7_c4ed_5ca7_c4edu64; need];
     let (mut lo, mut mid, mut hi) = (vec![7u64; len], vec![7u64; len], vec![7u64; len]);
     match on {
@@ -2987,7 +3189,8 @@ fn lent_product_limbs(a: &[u64], b: Option<&[u64]>, t: &Tuning) -> Vec<u64> {
     let lb = b.unwrap_or(a).len();
     let mut tables = vec![DIRTY; Product::table_len(a.len(), lb, t).unwrap()];
     let product = Product::new_in(a.len(), lb, &mut tables, t).unwrap();
-    let (mut limbs, mut scratch) = (vec![7u64; product.out_len()], vec![DIRTY; product.scratch_len()]);
+    let need = if b.is_none() { product.sqr_scratch_len() } else { product.scratch_len() };
+    let (mut limbs, mut scratch) = (vec![7u64; product.out_len()], vec![DIRTY; need]);
     let top = match b {
         Some(b) => product.mul(a, b, &mut limbs, &mut scratch),
         None => product.sqr(a, &mut limbs, &mut scratch),
@@ -3194,32 +3397,42 @@ fn test_lent_tables_are_built_across_the_pool() {
 fn test_plans_are_within_their_linear_bounds() {
     assert_eq!(least_extra32(POINTS32.0), POINTS32.1, "this target's `POINTS32.1` is not the least its slope takes");
     assert!(least_extra32(POINTS32.0 - 1) > 1 << 16, "this target's plans are under a lower slope than `POINTS32.0`");
+    assert_eq!(least_turn_extra32(TURN_POINTS32.0), TURN_POINTS32.1, "this target's `TURN_POINTS32.1` is not the least its slope takes");
+    assert!(least_turn_extra32(TURN_POINTS32.0 - 1) > 1 << 16, "this target's serial 30-bit plans are under a lower slope than `TURN_POINTS32.0`");
     let a_point = |words: usize, (slope, extra): (usize, usize), l: usize| words as u64 <= slope as u64 * l as u64 + extra as u64;
     let within = |words: usize, (slope, extra): (usize, usize), l: usize| words as u64 <= slope as u64 / 2 * l as u64 + extra as u64;
     let bounds = [Bound::Terms(1), Bound::Terms(1 << 17), Bound::Terms(1 << 40), Bound::Bits(145), Bound::Signed(150), Bound::Signed(170), Bound::Signed(177)];
     let lengths: Vec<usize> = [0, 1].into_iter().chain(all_sizes().into_iter().chain(all_sizes64()).flat_map(|s| [s - 1, s, s + 1])).collect();
     let (table32, scratch32) = ((Convolution::TABLE_SLOPE32, Convolution::TABLE_EXTRA32), (Convolution::SCRATCH_SLOPE32, Convolution::SCRATCH_EXTRA32));
+    let turn32 = (Convolution::SCRATCH_TURN_SLOPE32, Convolution::SCRATCH_TURN_EXTRA32);
     let (table64, scratch64) = ((Convolution::TABLE_SLOPE64, Convolution::TABLE_EXTRA64), (Convolution::SCRATCH_SLOPE64, Convolution::SCRATCH_EXTRA64));
     let turn64 = (Convolution::SCRATCH_TURN_SLOPE64, Convolution::SCRATCH_TURN_EXTRA64);
     let (spectrum32, spectrum64) = ((SpectrumPlan::SPECTRUM_SLOPE32, SpectrumPlan::SPECTRUM_EXTRA32), (SpectrumPlan::SPECTRUM_SLOPE64, SpectrumPlan::SPECTRUM_EXTRA64));
     let doubled = (2 * POINTS32.0, POINTS32.1);
     assert_eq!((table32, scratch32, (SpectrumPlan::TABLE_SLOPE32, SpectrumPlan::TABLE_EXTRA32)), (doubled, doubled, doubled));
+    assert_eq!(turn32, (2 * TURN_POINTS32.0, TURN_POINTS32.1));
     assert_eq!(spectrum32, (2 * POINTS32.0.div_ceil(2), POINTS32.1.div_ceil(2)));
     assert_eq!((table64, scratch64, (SpectrumPlan::TABLE_SLOPE64, SpectrumPlan::TABLE_EXTRA64), turn64, spectrum64), ((14, 6), (14, 6), (14, 6), (10, 4), (8, 3)));
     let (product_tables, product_scratch) = ((Product::TABLE_SLOPE, Product::TABLE_EXTRA), (Product::SCRATCH_SLOPE, Product::SCRATCH_EXTRA));
+    let product_turn = (Product::SCRATCH_TURN_SLOPE, Product::SCRATCH_TURN_EXTRA);
     assert!(product_tables.0 >= table32.0.max(table64.0) && product_tables.1 >= table32.1.max(table64.1) && product_scratch == product_tables);
-    let slopes = [table32.0, scratch32.0, table64.0, scratch64.0, turn64.0, spectrum32.0, spectrum64.0, product_tables.0];
+    assert_eq!(product_turn, (turn32.0.max(turn64.0), turn32.1.max(turn64.1)));
+    let slopes = [table32.0, scratch32.0, turn32.0, table64.0, scratch64.0, turn64.0, spectrum32.0, spectrum64.0, product_tables.0, product_turn.0];
     assert!(slopes.iter().all(|slope| slope % 2 == 0), "a slope is a whole number of words a limb of L: {slopes:?}");
-    // What is reached: plans of five and of six primes, a 60-bit scratch side by side that is past the
-    // line of one in turn, and a plan of the pool's on its line.
-    let (mut fives, mut sixes, mut apart, mut on_the_line) = (0, 0, 0, 0);
+    // What is reached: plans of five and of six primes, pooled scratch past the turn line on both
+    // tiers, and plans on the lines.
+    let (mut fives, mut sixes, mut apart32, mut apart64, mut on_the_line, mut on_turn_line) = (0, 0, 0, 0, 0, 0);
     let in_turn = ON_POOL.with_turn64(Some(0));
     for &n in &lengths {
         for bound in bounds {
             if let Some(sizes) = sizes32_holding(n, bound) {
                 assert!(a_point(sizes.points(), POINTS32, n), "{n} coefficients under {bound:?} on {sizes:?}");
+                let max_n = sizes.sizes().iter().copied().max().unwrap_or(0);
+                let turn_words = (sizes.points() + max_n).div_ceil(2);
+                assert!(a_point(turn_words, TURN_POINTS32, n), "{n} coefficients serial scratch under {bound:?} on {sizes:?}");
                 (fives, sixes) = (fives + (sizes.cnt == 5) as usize, sixes + (sizes.cnt == 6) as usize);
                 on_the_line += (sizes.points() == POINTS32.0 * n + POINTS32.1) as usize;
+                on_turn_line += (turn_words == TURN_POINTS32.0 * n + TURN_POINTS32.1) as usize;
                 let plan = SpectrumPlan::cpu32(n, bound, &ON_POOL).unwrap();
                 let (tbl, sp) = SpectrumPlan::lens32(n, bound).unwrap();
                 assert_eq!((tbl, sp), (SpectrumPlan::table_len32(n, bound).unwrap(), SpectrumPlan::spectrum_len32(n, bound).unwrap()));
@@ -3243,14 +3456,17 @@ fn test_plans_are_within_their_linear_bounds() {
             for t in [SERIAL, ON_POOL, in_turn] {
                 if let Ok(conv) = Convolution::cpu32(shape, &t) {
                     assert!(within(Convolution::table_len32(shape).unwrap(), table32, l) && within(conv.scratch_len(), scratch32, l), "{shape:?} on the pool's primes");
-                    assert!(conv.sqr_scratch_len() <= conv.scratch_len());
+                    assert!(conv.sqr_scratch_len() <= conv.scratch_len() && within(conv.sqr_scratch_len(), spectrum32, l), "{shape:?} 30-bit sqr scratch");
+                    let turned = t == SERIAL;
+                    assert!(!turned || within(conv.scratch_len(), turn32, l), "{shape:?} 30-bit with its primes in turn, {t:?}");
+                    apart32 += (!turned && !within(conv.scratch_len(), turn32, l)) as usize;
                 }
                 if let Ok(conv) = Convolution::cpu64(shape, &t) {
                     assert!(within(Convolution::table_len64(shape).unwrap(), table64, l) && within(conv.scratch_len(), scratch64, l), "{shape:?} on the 60-bit primes");
-                    assert!(conv.sqr_scratch_len() <= conv.scratch_len());
+                    assert!(conv.sqr_scratch_len() <= conv.scratch_len() && within(conv.sqr_scratch_len(), spectrum64, l), "{shape:?} 60-bit sqr scratch");
                     let turned = t == SERIAL || t == in_turn;
                     assert!(!turned || within(conv.scratch_len(), turn64, l), "{shape:?} with its primes in turn, {t:?}");
-                    apart += (!turned && !within(conv.scratch_len(), turn64, l)) as usize;
+                    apart64 += (!turned && !within(conv.scratch_len(), turn64, l)) as usize;
                 }
                 if let Shape::Linear { a, b } = shape {
                     for t in [t, t.with_wide(Some(0))] {
@@ -3260,41 +3476,82 @@ fn test_plans_are_within_their_linear_bounds() {
                             assert_eq!(scratch, product.scratch_len());
                             assert!(product.sqr_scratch_len() <= product.scratch_len());
                             assert!(within(tables, product_tables, l) && within(scratch, product_scratch, l), "a product of {a} by {b} limbs, {t:?}");
+                            if t.pool_from().is_none() && t.pool_from64().is_none() {
+                                assert!(within(scratch, product_turn, l), "a serial product of {a} by {b} limbs, {t:?}");
+                            }
+                            let sqr_line = (spectrum32.0.max(spectrum64.0), spectrum32.1.max(spectrum64.1));
+                            assert!(within(product.sqr_scratch_len(), sqr_line, l), "a product sqr of {a} by {b} limbs, {t:?}");
                         }
                     }
                 }
             }
         }
     }
-    assert!(fives > 1000 && sixes > 1000 && apart > 100 && on_the_line > 0, "{fives} plans of five primes, {sixes} of six, {apart} apart, {on_the_line} on the line");
+    assert!(
+        fives > 1000 && sixes > 1000 && apart32 > 100 && apart64 > 100 && on_the_line > 0 && on_turn_line > 0,
+        "{fives} plans of five primes, {sixes} of six, {apart32}/{apart64} apart, {on_the_line}/{on_turn_line} on the line"
+    );
     // Unbalanced chunked products (both 30-bit and 60-bit, serial and pooled, tight and default
-    // `chunk_max`) also stay strictly within `TABLE_SLOPE` and `SCRATCH_SLOPE`.
+    // `chunk_max`) also stay strictly within `TABLE_SLOPE` and `SCRATCH_SLOPE` — and within
+    // `SCRATCH_TURN_SLOPE` whenever serial (Hazard #4C).
     let mut chunked_seen = 0usize;
+    let mut chunked_serial_seen = 0usize;
     let chunk_tunings = [
         SERIAL.with_chunk_from(Some(0)).with_chunk_min_short(1),
+        SERIAL.with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_ratio(2),
         ON_POOL.with_chunk_from(Some(0)).with_chunk_min_short(1),
         SERIAL.with_chunk_from(Some(0)).with_chunk_min_short(1).with_wide(Some(0)),
+        SERIAL.with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_ratio(2).with_wide(Some(0)),
         ON_POOL.with_chunk_from(Some(0)).with_chunk_min_short(1).with_wide(Some(0)),
         ON_POOL.with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_max(64).with_chunk_max64(64),
     ];
-    for s in [1usize, 7, 64, 256, 1024, 4096, 16384] {
-        for ratio in [2usize, 5, 8, 16, 64] {
+    let sqr_line = (spectrum32.0.max(spectrum64.0), spectrum32.1.max(spectrum64.1));
+    for s in [1usize, 7, 17, 33, 64, 65, 129, 256, 257, 513, 1024, 1025, 4096, 4097, 16384] {
+        for ratio in [2usize, 3, 5, 8, 16, 64] {
             let l = s * ratio;
             let total = l + s;
             for t in &chunk_tunings {
                 if let Ok(product) = Product::new(l, s, t) {
-                    if matches!(product.mode(), Some(ProductMode::Chunked { .. })) {
+                    let is_serial = t.pool_from().is_none() && t.pool_from64().is_none();
+                    if let Some(ProductMode::Chunked { inner, chunk_len, short_cap, .. }) = product.mode() {
                         chunked_seen += 1;
+                        chunked_serial_seen += is_serial as usize;
+                        if s <= chunk_len {
+                            assert!(short_cap <= chunk_len, "expected short_cap <= chunk_len when s <= chunk_len for ({l}, {s})");
+                            assert_eq!(product.sqr_scratch_len(), inner.sqr_scratch_len(), "chunked sqr_scratch_len not halved for ({l}, {s})");
+                            assert!(within(product.sqr_scratch_len(), sqr_line, total), "chunked sqr_scratch_len past spectrum line for ({l}, {s})");
+                        }
                     }
                     let (tables, scratch) = Product::lens(l, s, t).unwrap();
                     assert_eq!((tables, scratch), (Product::table_len(l, s, t).unwrap(), Product::scratch_len_for(l, s, t).unwrap()));
                     assert_eq!(scratch, product.scratch_len());
+                    assert!(product.sqr_scratch_len() <= product.scratch_len());
                     assert!(within(tables, product_tables, total) && within(scratch, product_scratch, total), "chunked product {l} by {s}, {t:?}");
+                    if is_serial {
+                        assert!(within(scratch, product_turn, total), "serial chunked product {l} by {s} exceeded SCRATCH_TURN_SLOPE, {t:?}");
+                    }
                 }
             }
         }
     }
-    assert!(chunked_seen > 50, "expected >50 chunked plans checked against linear bounds, saw {chunked_seen}");
+    // Regression: serial 30-bit tier-preserving `Chunked` plans with `s <= chunk_len` and smooth
+    // slack (e.g. `(13_000_000, 6_500_000)`) must cap `short_cap <= chunk_len`, halve
+    // `sqr_scratch_len()` to `inner.sqr_scratch_len()`, and stay inside the spectrum line.
+    for (l, s) in [(13_000_000usize, 6_500_000usize), (14_000_000, 7_000_000), (15_000_000, 7_500_000)] {
+        let t = SERIAL.with_wide(None);
+        let prod = Product::new(l, s, &t).unwrap();
+        let total = l + s;
+        assert!(within(prod.scratch_len(), product_turn, total), "serial ({l}, {s}) exceeded SCRATCH_TURN_SLOPE");
+        if let Some(ProductMode::Chunked { inner, chunk_len, short_cap, .. }) = prod.mode() {
+            assert!(s <= chunk_len && short_cap <= chunk_len, "({l}, {s}): chunk_len={chunk_len}, short_cap={short_cap}");
+            assert_eq!(prod.sqr_scratch_len(), inner.sqr_scratch_len());
+            assert!(within(prod.sqr_scratch_len(), sqr_line, total), "({l}, {s}) sqr_scratch_len exceeded spectrum line");
+        }
+    }
+    assert!(
+        chunked_seen > 50 && chunked_serial_seen > 20,
+        "expected >50 chunked (>20 serial) plans checked against linear bounds, saw {chunked_seen}/{chunked_serial_seen}"
+    );
     // The 60-bit tier's lines hold to their reach and not past it.
     #[cfg(target_pointer_width = "64")]
     {
@@ -3715,7 +3972,10 @@ fn test_the_tier_boundary_is_the_tunings() {
     assert!(matches!(plan(la, lb, &SERIAL.with_wide(Some(len))), Ok(Plan::Wide(n)) if n == size));
     assert_eq!(ntt_product_scratch_len(la, lb, &SERIAL.with_wide(Some(0))), Ok(4 * size));
     assert_eq!(ntt_product_scratch_len(la, lb, &ON_POOL.with_wide(Some(0))), Ok(6 * size));
-    assert_eq!(ntt_product_scratch_len(la, lb, &SERIAL), Ok(ntt_sizes32(len, lb).unwrap().sizes().iter().sum()));
+    let s = ntt_sizes32(len, lb).unwrap();
+    let max_s = s.sizes().iter().copied().max().unwrap();
+    assert_eq!(ntt_product_scratch_len(la, lb, &SERIAL), Ok((s.points() + max_s).div_ceil(2)));
+    assert_eq!(ntt_product_scratch_len(la, lb, &ON_POOL), Ok(s.points()));
 
     let mut rng = StdRng::seed_from_u64(0x71e2);
     for (la, lb) in [(1usize, 1usize), (13, 12), (150, 91), (513, 512)] {
@@ -4582,12 +4842,21 @@ mod device {
             let b: Option<Vec<u64>> = lb.map(|lb| (0..lb).map(|_| rng.gen()).collect());
             let b = b.as_deref();
             let want = wide_limbs(&a, b);
+            // Decision Gate #4 Option 4A: `wide` (60-bit plan) holds `Mode64::Out` (`>= 4*n` mul /
+            // `3*n` sqr), while serial `Plan::Pool` (`DEVICE64`) skips `Mode64::Out` when scratch
+            // is shorter and falls back cleanly to CPU.
             gpu::OOM64.set(u32::MAX);
-            let got = product_limbs(&a, b, None, &DEVICE64);
+            let got = product_limbs(&a, b, None, &DEVICE64.with_wide(Some(0)));
             let ways = u32::MAX - gpu::OOM64.get();
             gpu::OOM64.set(0);
             assert!(got == want, "{la} by {lb:?} limbs, every way out of memory, on the CPU");
             assert!(ways >= 3 + 4, "{la} by {lb:?} limbs: {ways} ways of holding it");
+            gpu::OOM64.set(u32::MAX);
+            let got_serial = product_limbs(&a, b, None, &DEVICE64);
+            let serial_ways = u32::MAX - gpu::OOM64.get();
+            gpu::OOM64.set(0);
+            assert!(got_serial == want, "{la} by {lb:?} limbs serial Plan::Pool OOM fallback");
+            assert!(serial_ways == 3 || serial_ways == ways, "{la} by {lb:?} limbs: unexpected serial ways {serial_ways}");
             for words in [6, 4] {
                 let mut last = usize::MAX;
                 for failures in 3..ways {
@@ -4612,12 +4881,23 @@ mod device {
         let mut rng = StdRng::seed_from_u64(0x00e4);
         let (a, b): (Vec<u64>, Vec<u64>) = ((0..3000).map(|_| rng.gen()).collect(), (0..2000).map(|_| rng.gen()).collect());
         let want = wide_limbs(&a, Some(&b));
+        // Pooled and wide plans hold `Mode64::Out` (`3 + 7` ways); serial `Plan::Pool` (`DEVICE64`)
+        // skips `Mode64::Out` (`3` ways) and falls back cleanly to CPU (Decision Gate #4 Option 4A).
+        for t in [DEVICE64.with_pool_from(Some(0)), DEVICE64.with_wide(Some(0))] {
+            gpu::OOM64.set(u32::MAX);
+            let got = product_limbs(&a, Some(&b), None, &t);
+            let ways = u32::MAX - gpu::OOM64.get();
+            gpu::OOM64.set(0);
+            assert!(got == want, "a product every way ran out of memory on, on the CPU, {t:?}");
+            assert!(ways == 3 + 7, "{ways} ways of holding the product, where three and seven out of core were, {t:?}");
+        }
         gpu::OOM64.set(u32::MAX);
-        let got = product_limbs(&a, Some(&b), None, &DEVICE64);
-        let ways = u32::MAX - gpu::OOM64.get();
+        let got_serial = product_limbs(&a, Some(&b), None, &DEVICE64);
+        let serial_ways = u32::MAX - gpu::OOM64.get();
         gpu::OOM64.set(0);
-        assert!(got == want, "a product every way ran out of memory on, on the CPU");
-        assert!(ways == 3 + 7, "{ways} ways of holding the product, where three and seven out of core were");
+        assert!(got_serial == want, "serial Plan::Pool OOM fallback to CPU");
+        assert_eq!(serial_ways, 3, "serial Plan::Pool with short scratch should try the 3 VRAM ways and skip Mode64::Out");
+        let ways = 3 + 7;
         for failures in 0..ways {
             gpu::OOM64.set(failures);
             let got = device64_limbs(&a, Some(&b), &DEVICE64);
@@ -4941,8 +5221,9 @@ mod device {
             let operands = [(vec![u64::MAX; la], vec![u64::MAX; lb]), ((0..la).map(|_| rng.gen()).collect(), (0..lb).map(|_| rng.gen()).collect())];
             for (a, b) in &operands {
                 let want = schoolbook(a, b)[..la + lb].to_vec();
+                let n64 = ntt_size64(la + lb - 1, la.min(lb)).unwrap();
                 for &(t, oom, way) in &ways {
-                    for t in [t, t.with_wide(Some(0))] {
+                    for t in [t, t.with_pool_from(Some(0)), t.with_wide(Some(0))] {
                         let product = Product::new(la, lb, &t).unwrap();
                         assert_eq!(product.scratch_len(), Product::new(la, lb, &t.with_device_from(None)).unwrap().scratch_len());
                         let mut got = vec![3u64; product.out_len()];
@@ -4952,14 +5233,28 @@ mod device {
                         gpu::OOM64.set(0);
                         got.push(top);
                         if la > 7 {
-                            assert_eq!(gpu::MODE64.get(), way, "{la} by {lb} limbs after {oom} ways out of memory, {t:?}");
+                            if way == 3 && product.scratch_len() < 4 * n64 {
+                                // Decision Gate #4 Option 4A: serial `Plan::Pool` skips `Mode64::Out`
+                                // and falls back cleanly to CPU when VRAM modes decline.
+                                assert_eq!(gpu::MODE64.get(), u32::MAX, "short scratch should fall back to CPU, {t:?}");
+                            } else {
+                                assert_eq!(gpu::MODE64.get(), way, "{la} by {lb} limbs after {oom} ways out of memory, {t:?}");
+                            }
                         }
                         assert!(got == want, "{la} by {lb} limbs held in way {way}, {t:?}");
                         if la == lb {
                             let mut got = vec![3u64; 2 * la + 1];
                             gpu::OOM64.set(oom);
-                            let top = product.sqr(a, &mut got, &mut vec![9u64; product.scratch_len()]);
+                            gpu::MODE64.set(u32::MAX);
+                            let top = product.sqr(a, &mut got, &mut vec![9u64; product.sqr_scratch_len()]);
                             gpu::OOM64.set(0);
+                            if la > 7 {
+                                if way == 3 && product.sqr_scratch_len() < 3 * n64 {
+                                    assert_eq!(gpu::MODE64.get(), u32::MAX, "short sqr scratch should fall back to CPU, {t:?}");
+                                } else {
+                                    assert_eq!(gpu::MODE64.get(), way, "{la} limbs squared after {oom} ways out of memory, {t:?}");
+                                }
+                            }
                             assert!(got == schoolbook(a, a) && top == 0, "{la} limbs squared, held in way {way}");
                         }
                     }

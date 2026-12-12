@@ -97,6 +97,10 @@ fn products(shapes: &[(usize, usize)], words: &mut u64) {
             let mut tables = vec![DIRTY; tbl];
             let product = Product::new_in(la, lb, &mut tables, &tuning).unwrap();
             assert_eq!(product.scratch_len(), scr);
+            assert!(product.sqr_scratch_len() <= scr);
+            if tuning.pool_from().is_none() && tuning.pool_from64().is_none() {
+                assert!(scr <= Product::SCRATCH_TURN_SLOPE * (la + lb) / 2 + Product::SCRATCH_TURN_EXTRA);
+            }
             let mut scratch = vec![DIRTY; scr];
             assert!(product.out_len() == la + lb - 1 && product.takes(la, lb));
 
@@ -149,6 +153,10 @@ fn chunked_products(words: &mut u64) {
             let mut tables = vec![DIRTY; tbl];
             let product = Product::new_in(la, lb, &mut tables, &tuning).unwrap();
             assert_eq!(product.scratch_len(), scr);
+            assert!(product.sqr_scratch_len() <= scr);
+            if tuning.pool_from().is_none() && tuning.pool_from64().is_none() {
+                assert!(scr <= Product::SCRATCH_TURN_SLOPE * (la + lb) / 2 + Product::SCRATCH_TURN_EXTRA);
+            }
             let mut scratch = vec![DIRTY; scr];
             assert!(product.out_len() == la + lb - 1 && product.takes(la, lb) && product.takes(lb, la));
 
@@ -201,6 +209,14 @@ fn convolutions(words: &mut u64) {
                     let mut tables = vec![DIRTY; if pool { Convolution::table_len32(shape) } else { Convolution::table_len64(shape) }.unwrap()];
                     let conv = if pool { Convolution::cpu32_in(shape, &mut tables, &tuning) } else { Convolution::cpu64_in(shape, &mut tables, &tuning) }.unwrap();
                     let len = conv.len();
+                    let bound_l = match shape {
+                        Shape::Linear { a, b } => a + b,
+                        Shape::Cyclic { n } => n,
+                    };
+                    if pool && tuning.pool_from().is_none() {
+                        assert!(conv.scratch_len() <= Convolution::SCRATCH_TURN_SLOPE32 * bound_l / 2 + Convolution::SCRATCH_TURN_EXTRA32);
+                    }
+                    assert!(conv.sqr_scratch_len() <= conv.scratch_len());
                     let cyclic = matches!(shape, Shape::Cyclic { .. }).then_some(len);
                     let (mut lo, mut mid, mut hi, mut scratch) = (vec![DIRTY; len], vec![DIRTY; len], vec![DIRTY; len], vec![DIRTY; conv.scratch_len()]);
                     conv.mul(&x, &y, &mut lo, &mut mid, &mut hi, &mut scratch).unwrap();
@@ -353,6 +369,7 @@ fn errors_are_said_without_a_heap() {
     assert_eq!(Tuning::preset(1).with_device_group(0).device_group(), Tuning::DEVICE_GROUP_RANGE.0);
     assert_eq!(Tuning::preset(1).with_device_group(u32::MAX).device_group(), Tuning::DEVICE_GROUP_RANGE.1);
     const { assert!(SpectrumPlan::MAX_LEN32_SIX < SpectrumPlan::MAX_LEN32_FIVE && SpectrumPlan::MAX_LEN32_FIVE < SpectrumPlan::MAX_LEN64) };
+    const { assert!(Product::SCRATCH_TURN_SLOPE < Product::SCRATCH_SLOPE && Convolution::SCRATCH_TURN_SLOPE32 < Convolution::SCRATCH_SLOPE32) };
     assert_eq!((SpectrumPlan::MAX_SIGNED_BITS32, SpectrumPlan::MAX_SIGNED_BITS64), (177, 177));
     assert!(SpectrumPlan::lens32(SpectrumPlan::MAX_LEN32_FIVE, Bound::Terms(1)).is_ok());
     assert!(matches!(SpectrumPlan::lens32(SpectrumPlan::MAX_LEN32_FIVE + 1, Bound::Terms(1)), Err(NttError::TooLarge { .. })));

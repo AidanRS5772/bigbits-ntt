@@ -7,7 +7,8 @@ use super::field::{
 };
 use super::size::{
     cyclic32, cyclic64, least_cyclic32, least_cyclic64, ntt_cost, ntt_size64, ntt_sizes32, size64_holding, sizes32_holding, Bound, NttError,
-    NttSizes, NttTooLarge, MAX_LEN32_FIVE, MAX_LEN32_SIX, MAX_LEN64, MODULUS64, NTT_MAX_PRIMES, POINTS32, TABLE_POINTS64, TURN_POINTS64,
+    NttSizes, NttTooLarge, MAX_LEN32_FIVE, MAX_LEN32_SIX, MAX_LEN64, MODULUS64, NTT_MAX_PRIMES, POINTS32, TABLE_POINTS64, TURN_POINTS32,
+    TURN_POINTS64,
 };
 use super::transform::{core_halves, each_stretch, fills64, loaded_under, pool_grain, stretches, transform32_on, transform64, transform64_of, under, Shared};
 use super::twiddles::{lend32, lend64, validate_ntt32, validate_ntt64, with_tables32, with_tables64, Lent, LentTables32, LentTables64, NTTBackward, NTTForward, NTTTwidles32, NTTTwidles64};
@@ -452,16 +453,29 @@ pub(crate) fn plan(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<Plan, 
 }
 
 impl Plan {
-    // A result and a second buffer a prime; on the 60-bit tier with its primes in turn, one shared
-    // second buffer.
+    // A result and a second buffer a prime when running on the pool; when running in turn, one
+    // shared second buffer of the largest prime's size after the contiguous prime results.
     pub(crate) fn scratch_len(&self, tuning: &Tuning) -> usize {
         match self {
-            Plan::Pool(sizes) => sizes.points(),
+            Plan::Pool(sizes) => {
+                let (work, floor) = self.work(false, tuning);
+                if tuning.on_pool || reaches(floor, work) {
+                    sizes.points()
+                } else {
+                    let max_n = sizes.sizes().iter().copied().max().unwrap_or(0);
+                    (sizes.points() + max_n).div_ceil(2)
+                }
+            }
             Plan::Wide(n) => {
                 let (work, floor) = self.work(false, tuning);
-                if in_turn64(*n, reaches(floor, work), tuning) { 4 * n } else { 6 * n }
+                if in_turn64(*n, tuning.on_pool || reaches(floor, work), tuning) { 4 * n } else { 6 * n }
             }
         }
+    }
+
+    // A result buffer a prime, packed contiguously (no second operand buffer).
+    pub(crate) fn sqr_scratch_len(&self) -> usize {
+        self.spectrum_len()
     }
 
     // Whether it holds a convolution of `len` coefficients, each of at most `terms` products of two
@@ -617,6 +631,21 @@ impl ProductMode {
             }
         }
     }
+
+    fn sqr_scratch_len(&self, tuning: &Tuning) -> usize {
+        match *self {
+            ProductMode::Direct(plan) => plan.sqr_scratch_len(),
+            ProductMode::Chunked { inner, chunk_len, short_cap, .. } => {
+                // Whenever `short_cap <= chunk_len`, every `a` accepted by `takes(a, a)` fits in
+                // `inner` directly (`2 * a - 1 <= chunk_len + a - 1 <= inner.min_size()`).
+                if short_cap <= chunk_len {
+                    inner.sqr_scratch_len()
+                } else {
+                    self.scratch_len(tuning)
+                }
+            }
+        }
+    }
 }
 
 fn chunked_work(inner: &Plan, num_chunks: usize, tuning: &Tuning) -> (usize, Option<usize>) {
@@ -710,14 +739,22 @@ fn plan_chunked(len_a: usize, len_b: usize, direct: Plan, tuning: &Tuning) -> Op
         }
     }
     let chunk_len = (min_n - s + 1).min(l.div_ceil(2)).max(1);
+    let num_chunks = l.div_ceil(chunk_len);
+    let (total_work, floor) = chunked_work(&inner, num_chunks, tuning);
+    let pooled = tuning.on_pool || reaches(floor, total_work);
 
-    // Hard compile-time `TABLE_SLOPE` / `SCRATCH_SLOPE` budget gate.
+    // Hard compile-time `TABLE_SLOPE` / `SCRATCH_SLOPE` (or `SCRATCH_TURN_SLOPE` when serial) gate.
     let direct_table_budget = (Product::TABLE_SLOPE / 2)
         .saturating_mul(len_a.saturating_add(len_b))
         .saturating_add(Product::TABLE_EXTRA);
-    let direct_scratch_budget = (Product::SCRATCH_SLOPE / 2)
+    let (scratch_slope, scratch_extra) = if pooled {
+        (Product::SCRATCH_SLOPE, Product::SCRATCH_EXTRA)
+    } else {
+        (Product::SCRATCH_TURN_SLOPE, Product::SCRATCH_TURN_EXTRA)
+    };
+    let direct_scratch_budget = (scratch_slope / 2)
         .saturating_mul(len_a.saturating_add(len_b))
-        .saturating_add(Product::SCRATCH_EXTRA);
+        .saturating_add(scratch_extra);
     let spec_words = inner.spectrum_len();
     let serial_scratch = 2usize.saturating_mul(spec_words);
     if inner.table_len() > direct_table_budget || serial_scratch > direct_scratch_budget {
@@ -730,10 +767,8 @@ fn plan_chunked(len_a: usize, len_b: usize, direct: Plan, tuning: &Tuning) -> Op
     // than `rayon::current_num_threads()` so planning/sizing queries never initialize the global
     // rayon pool and stay identical across every pool width; `product_chunked` clamps `call_lanes`
     // to the active pool at call time.
-    let num_chunks = l.div_ceil(chunk_len);
     let raw_short_cap = min_n - chunk_len + 1;
     let parallel_short_cap = raw_short_cap.min(chunk_len);
-    let (total_work, floor) = chunked_work(&inner, num_chunks, tuning);
     let lanes = if parallel_short_cap >= s && num_chunks >= 2 && reaches(floor, total_work) {
         let threads = plan_threads();
         if threads <= 1 {
@@ -746,7 +781,11 @@ fn plan_chunked(len_a: usize, len_b: usize, direct: Plan, tuning: &Tuning) -> Op
     } else {
         1
     };
-    let short_cap = if lanes > 1 { parallel_short_cap } else { raw_short_cap };
+    // Cap `short_cap <= chunk_len` whenever `s <= chunk_len` (`parallel_short_cap >= s`) so both
+    // parallel chunk groups (Hazard #4B) and serial `Chunked` plans halve `sqr_scratch_len()` to
+    // `inner.sqr_scratch_len()` (no smooth-slack 2x blowup). When `chunk_len < s`, keep
+    // `raw_short_cap` (`lanes == 1`) so `takes(l, s)` and `takes(s, s)` stay valid.
+    let short_cap = if parallel_short_cap >= s { parallel_short_cap } else { raw_short_cap };
     Some(ProductMode::Chunked { inner, chunk_len, short_cap, lanes })
 }
 
@@ -886,6 +925,15 @@ impl Product<'static> {
     pub const SCRATCH_SLOPE: usize = 2 * most(POINTS32.0, TABLE_POINTS64.0);
     /// See [`SCRATCH_SLOPE`](Self::SCRATCH_SLOPE).
     pub const SCRATCH_EXTRA: usize = most(POINTS32.1, TABLE_POINTS64.1);
+    /// With [`SCRATCH_TURN_EXTRA`](Self::SCRATCH_TURN_EXTRA), the lower line a product's scratch
+    /// is under where its primes run in turn, sharing one second buffer: under a tuning that stays
+    /// off the pool ([`pool_from`](Tuning::pool_from) and [`pool_from64`](Tuning::pool_from64)
+    /// both `None`, as in [`Tuning::preset(1)`](Tuning::preset) and [`Tuning::default`]). A slope
+    /// of 10 on AArch64 and x86-64, of 12 on WebAssembly; holds to 135 2^38 coefficients on the
+    /// 60-bit tier.
+    pub const SCRATCH_TURN_SLOPE: usize = 2 * most(TURN_POINTS32.0, TURN_POINTS64.0);
+    /// See [`SCRATCH_TURN_SLOPE`](Self::SCRATCH_TURN_SLOPE).
+    pub const SCRATCH_TURN_EXTRA: usize = most(TURN_POINTS32.1, TURN_POINTS64.1);
 }
 
 const fn most(a: usize, b: usize) -> usize {
@@ -940,10 +988,10 @@ impl<'t> Product<'t> {
         };
         match mode {
             ProductMode::Direct(plan) => len_a.checked_add(len_b - 1).is_some_and(|len| plan.holds(len, len_a.min(len_b))),
-            ProductMode::Chunked { inner, chunk_len, short_cap, lanes } => {
+            ProductMode::Chunked { inner, chunk_len, short_cap, .. } => {
                 let (long, short) = (len_a.max(len_b), len_a.min(len_b));
                 long.checked_add(short - 1).is_some()
-                    && (lanes == 1 || short <= short_cap)
+                    && short <= short_cap
                     && chunk_len.checked_add(short - 1).is_some_and(|need| inner.holds(need, chunk_len.min(short)))
             }
         }
@@ -967,9 +1015,12 @@ impl<'t> Product<'t> {
         self.mode.map_or(0, |mode| mode.scratch_len(&self.tuning))
     }
 
-    /// The limbs of scratch [`sqr`](Self::sqr) takes: at most [`scratch_len`](Self::scratch_len).
+    /// The limbs of scratch [`sqr`](Self::sqr) takes: one packed result buffer per prime (no
+    /// second operand buffer) on every direct plan — including every square plan
+    /// `Product::new(n, n, ..)` — and every chunked plan with `s <= chunk_len`, and always at most
+    /// [`scratch_len`](Self::scratch_len).
     pub fn sqr_scratch_len(&self) -> usize {
-        self.scratch_len()
+        self.mode.map_or(0, |mode| mode.sqr_scratch_len(&self.tuning))
     }
 
     /// `out` = a b. `a` and `b` are of any lengths the plan [`takes`](Self::takes) (others panic),
@@ -1158,6 +1209,15 @@ impl Convolution<'static> {
     pub const SCRATCH_SLOPE32: usize = 2 * POINTS32.0;
     /// See [`SCRATCH_SLOPE32`](Self::SCRATCH_SLOPE32).
     pub const SCRATCH_EXTRA32: usize = POINTS32.1;
+    /// With [`SCRATCH_TURN_EXTRA32`](Self::SCRATCH_TURN_EXTRA32), the lower line a 30-bit plan's
+    /// scratch is under where its primes run in turn, sharing one second buffer: under a tuning
+    /// that stays off the pool ([`pool_from`](Tuning::pool_from) `None`, as in
+    /// [`Tuning::preset(1)`](Tuning::preset) and [`Tuning::default`]). Proved against this
+    /// target's cost table when the crate is built: a slope of 10 on AArch64 and x86-64, of 12 on
+    /// WebAssembly.
+    pub const SCRATCH_TURN_SLOPE32: usize = 2 * TURN_POINTS32.0;
+    /// See [`SCRATCH_TURN_SLOPE32`](Self::SCRATCH_TURN_SLOPE32).
+    pub const SCRATCH_TURN_EXTRA32: usize = TURN_POINTS32.1;
     /// With [`TABLE_EXTRA64`](Self::TABLE_EXTRA64), the line a 60-bit plan's tables are under:
     /// [`table_len64`](Self::table_len64) is at most `TABLE_SLOPE64 * L / 2 + TABLE_EXTRA64` words,
     /// L as for [`TABLE_SLOPE32`](Self::TABLE_SLOPE32), to 135 2^38 coefficients (about 3.7 10^13;
@@ -1247,10 +1307,10 @@ impl<'t> Convolution<'t> {
         self.plan.map_or(0, |plan| plan.scratch_len(&self.tuning))
     }
 
-    /// The `u64` words of scratch [`sqr`](Self::sqr) takes: at most
-    /// [`scratch_len`](Self::scratch_len).
+    /// The `u64` words of scratch [`sqr`](Self::sqr) takes: one packed result buffer per prime (no
+    /// second operand buffer), at most [`scratch_len`](Self::scratch_len).
     pub fn sqr_scratch_len(&self) -> usize {
-        self.scratch_len()
+        self.plan.map_or(0, |plan| plan.sqr_scratch_len())
     }
 
     /// Whether the plan convolves sequences of `x` and `y` points. A cyclic shape takes at most n
@@ -1394,7 +1454,8 @@ fn on_device(plan: &Plan, a: &[u64], b: Option<&[u64]>, out: Out<'_>, scratch: &
     if !reaches(tuning.device_from, len) {
         return false;
     }
-    assert!(out.holds(len) && scratch.len() >= plan.scratch_len(tuning), "a product's outputs or its scratch are too short");
+    let need = if b.is_none() { plan.sqr_scratch_len() } else { plan.scratch_len(tuning) };
+    assert!(out.holds(len) && scratch.len() >= need, "a product's outputs or its scratch are too short");
     if !reaches(tuning.device_wide, len) {
         let sizes = match plan {
             Plan::Pool(sizes) => Ok(*sizes),
@@ -1441,20 +1502,45 @@ pub(crate) fn convolve_on(
     scratch: &mut [u64],
     tuning: &Tuning,
 ) {
-    assert!(out.holds(len) && scratch.len() >= plan.scratch_len(tuning), "a product's outputs or its scratch are too short");
+    let need = if b.is_none() { plan.sqr_scratch_len() } else { plan.scratch_len(tuning) };
+    assert!(out.holds(len) && scratch.len() >= need, "a product's outputs or its scratch are too short");
     let (work, floor) = plan.work(b.is_none(), tuning);
     placed(floor, work, tuning, |tuning| {
         let par = tuning.on_pool;
         let grain = tuning.cut_crt.grain(len, par);
         match plan {
             Plan::Pool(sizes) => {
-                let points = &mut as_points(scratch)[..2 * plan.scratch_len(tuning)];
-                primes32(sizes.primes(), sizes.sizes(), lent.map(Lent::pool), a, b, points, tuning);
-                // Each prime's result is the first half of its part.
                 let mut res: [&[u32]; NTT_MAX_PRIMES] = [&[]; NTT_MAX_PRIMES];
-                let mut rest = &points[..];
-                for (res, &n) in res.iter_mut().zip(sizes.sizes()) {
-                    (*res, rest) = (&rest[..n], &rest[2 * n..]);
+                let points = as_points(scratch);
+                if let Some(b) = b {
+                    if par {
+                        let points = &mut points[..2 * sizes.points()];
+                        primes32(sizes.primes(), sizes.sizes(), lent.map(Lent::pool), a, b, points, tuning);
+                        // Each prime's result is the first half of its part.
+                        let mut rest = &points[..];
+                        for (res, &n) in res.iter_mut().zip(sizes.sizes()) {
+                            (*res, rest) = (&rest[..n], &rest[2 * n..]);
+                        }
+                    } else {
+                        let total = sizes.points();
+                        let max_n = sizes.sizes().iter().copied().max().unwrap_or(0);
+                        let (results, rest) = points.split_at_mut(total);
+                        let second = &mut rest[..max_n];
+                        primes32_turn(sizes.primes(), sizes.sizes(), lent.map(Lent::pool), a, b, results, second, tuning);
+                        // Prime results are packed contiguously with one shared second buffer after them.
+                        let mut rest = &results[..];
+                        for (res, &n) in res.iter_mut().zip(sizes.sizes()) {
+                            (*res, rest) = rest.split_at(n);
+                        }
+                    }
+                } else {
+                    let points = &mut points[..sizes.points()];
+                    primes32_sqr(sizes.primes(), sizes.sizes(), lent.map(Lent::pool), a, points, tuning);
+                    // Prime results are packed contiguously with no second-operand gaps.
+                    let mut rest = &points[..];
+                    for (res, &n) in res.iter_mut().zip(sizes.sizes()) {
+                        (*res, rest) = rest.split_at(n);
+                    }
                 }
                 let (crt, res) = (CRT32.scaled(sizes), &res[..sizes.cnt]);
                 match out {
@@ -1476,7 +1562,18 @@ pub(crate) fn convolve_on(
                 let (r1, rest) = res.split_at_mut(n);
                 let (r2, r3) = rest.split_at_mut(n);
                 let tw = |j: usize| lent.map(|lent| lent.wide(j));
-                if in_turn64(n, par, tuning) {
+                if b.is_none() {
+                    if in_turn64(n, par, tuning) {
+                        prime64::<Q1>(a, None, r1, &mut [], tw(0), tuning);
+                        prime64::<Q2>(a, None, r2, &mut [], tw(1), tuning);
+                        prime64::<Q3>(a, None, r3, &mut [], tw(2), tuning);
+                    } else {
+                        join(
+                            || prime64::<Q1>(a, None, r1, &mut [], tw(0), tuning),
+                            || join(|| prime64::<Q2>(a, None, r2, &mut [], tw(1), tuning), || prime64::<Q3>(a, None, r3, &mut [], tw(2), tuning)),
+                        );
+                    }
+                } else if in_turn64(n, par, tuning) {
                     let second = &mut seconds[..n];
                     prime64::<Q1>(a, b, r1, second, tw(0), tuning);
                     prime64::<Q2>(a, b, r2, second, tw(1), tuning);
@@ -1566,7 +1663,7 @@ pub(crate) fn crt64_stretches(crt: &ScaledCrt64, res: [&[u64]; 3], limbs: [&mut 
 // One pool prime's convolution into the first half of `buf`, the second half its scratch.
 struct Prime32<'a> {
     a: &'a [u64],
-    b: Option<&'a [u64]>,
+    b: &'a [u64],
     buf: &'a mut [u32],
     lent: Option<LentTables32<'a>>,
     tuning: &'a Tuning,
@@ -1576,28 +1673,13 @@ impl NTTPrimeFn for Prime32<'_> {
     type Out = ();
     fn call<P: NTTPrime32>(self) {
         let (res, second) = self.buf.split_at_mut(self.buf.len() / 2);
-        with_tables32!(P, self.lent, res.len(), |tw| convolution32_on::<P>(self.a, self.b, res, tw, second, self.tuning))
+        with_tables32!(P, self.lent, res.len(), |tw| convolution32::<P>(self.a, Some(self.b), res, tw, second, self.tuning))
     }
 }
 
-#[inline(always)]
-fn convolution32_on<P: NTTPrime32>(a: &[u64], b: Option<&[u64]>, res: &mut [u32], tw: &impl NTTTwidles32<P>, second: &mut [u32], tuning: &Tuning) {
-    match b {
-        Some(b) => convolution32::<P>(a, Some(b), res, tw, second, tuning),
-        None => convolution32::<P>(a, None, res, tw, second, tuning),
-    }
-}
-
-fn primes32(primes: &[usize], sizes: &[usize], lent: Option<&[LentTables32<'_>]>, a: &[u64], b: Option<&[u64]>, mut points: &mut [u32], tuning: &Tuning) {
+fn primes32(primes: &[usize], sizes: &[usize], lent: Option<&[LentTables32<'_>]>, a: &[u64], b: &[u64], points: &mut [u32], tuning: &Tuning) {
+    debug_assert!(tuning.on_pool);
     let lent_at = |j: usize| lent.map(|lent| lent[j]);
-    if !tuning.on_pool {
-        for (j, (&prime, &n)) in primes.iter().zip(sizes).enumerate() {
-            let (buf, rest) = points.split_at_mut(2 * n);
-            with_ntt_prime(prime, Prime32 { a, b, buf, lent: lent_at(j), tuning });
-            points = rest;
-        }
-        return;
-    }
     if let [prime] = primes {
         return with_ntt_prime(*prime, Prime32 { a, b, buf: &mut points[..2 * sizes[0]], lent: lent_at(0), tuning });
     }
@@ -1607,6 +1689,79 @@ fn primes32(primes: &[usize], sizes: &[usize], lent: Option<&[LentTables32<'_>]>
     join(
         || primes32(&primes[..half], &sizes[..half], lent_first, a, b, first, tuning),
         || primes32(&primes[half..], &sizes[half..], lent_last, a, b, last, tuning),
+    );
+}
+
+// One pool prime's convolution into `res` using a shared `second` buffer.
+struct Prime32Turn<'a> {
+    a: &'a [u64],
+    b: &'a [u64],
+    res: &'a mut [u32],
+    second: &'a mut [u32],
+    lent: Option<LentTables32<'a>>,
+    tuning: &'a Tuning,
+}
+
+impl NTTPrimeFn for Prime32Turn<'_> {
+    type Out = ();
+    fn call<P: NTTPrime32>(self) {
+        with_tables32!(P, self.lent, self.res.len(), |tw| convolution32::<P>(self.a, Some(self.b), self.res, tw, self.second, self.tuning))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn primes32_turn(
+    primes: &[usize],
+    sizes: &[usize],
+    lent: Option<&[LentTables32<'_>]>,
+    a: &[u64],
+    b: &[u64],
+    mut results: &mut [u32],
+    second: &mut [u32],
+    tuning: &Tuning,
+) {
+    let lent_at = |j: usize| lent.map(|lent| lent[j]);
+    for (j, (&prime, &n)) in primes.iter().zip(sizes).enumerate() {
+        let (res, rest) = results.split_at_mut(n);
+        with_ntt_prime(prime, Prime32Turn { a, b, res, second: &mut second[..n], lent: lent_at(j), tuning });
+        results = rest;
+    }
+}
+
+// One pool prime's square into `res` with no second operand buffer.
+struct Prime32Sqr<'a> {
+    a: &'a [u64],
+    res: &'a mut [u32],
+    lent: Option<LentTables32<'a>>,
+    tuning: &'a Tuning,
+}
+
+impl NTTPrimeFn for Prime32Sqr<'_> {
+    type Out = ();
+    fn call<P: NTTPrime32>(self) {
+        with_tables32!(P, self.lent, self.res.len(), |tw| convolution32::<P>(self.a, None, self.res, tw, &mut [], self.tuning))
+    }
+}
+
+fn primes32_sqr(primes: &[usize], sizes: &[usize], lent: Option<&[LentTables32<'_>]>, a: &[u64], mut points: &mut [u32], tuning: &Tuning) {
+    let lent_at = |j: usize| lent.map(|lent| lent[j]);
+    if !tuning.on_pool {
+        for (j, (&prime, &n)) in primes.iter().zip(sizes).enumerate() {
+            let (res, rest) = points.split_at_mut(n);
+            with_ntt_prime(prime, Prime32Sqr { a, res, lent: lent_at(j), tuning });
+            points = rest;
+        }
+        return;
+    }
+    if let [prime] = primes {
+        return with_ntt_prime(*prime, Prime32Sqr { a, res: &mut points[..sizes[0]], lent: lent_at(0), tuning });
+    }
+    let half = primes.len() / 2;
+    let (first, last) = points.split_at_mut(sizes[..half].iter().sum());
+    let (lent_first, lent_last) = (lent.map(|lent| &lent[..half]), lent.map(|lent| &lent[half..]));
+    join(
+        || primes32_sqr(&primes[..half], &sizes[..half], lent_first, a, first, tuning),
+        || primes32_sqr(&primes[half..], &sizes[half..], lent_last, a, last, tuning),
     );
 }
 

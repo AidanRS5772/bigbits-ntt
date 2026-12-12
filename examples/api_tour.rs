@@ -300,10 +300,12 @@ fn lent_tables(a: &[u64], b: &[u64]) -> Result<(), NttError> {
         let product = Product::new(a.len(), b.len(), &t)?;
         assert!(under(Product::table_len(a.len(), b.len(), &t)?, Product::TABLE_SLOPE, Product::TABLE_EXTRA));
         assert!(under(product.scratch_len(), Product::SCRATCH_SLOPE, Product::SCRATCH_EXTRA));
+        assert!(under(product.scratch_len(), Product::SCRATCH_TURN_SLOPE, Product::SCRATCH_TURN_EXTRA));
     }
     let (conv32, conv64) = (Convolution::cpu32(shape, &t)?, Convolution::cpu64(shape, &t)?);
     assert!(under(Convolution::table_len32(shape)?, Convolution::TABLE_SLOPE32, Convolution::TABLE_EXTRA32));
     assert!(under(conv32.scratch_len(), Convolution::SCRATCH_SLOPE32, Convolution::SCRATCH_EXTRA32));
+    assert!(under(conv32.scratch_len(), Convolution::SCRATCH_TURN_SLOPE32, Convolution::SCRATCH_TURN_EXTRA32));
     assert!(under(Convolution::table_len64(shape)?, Convolution::TABLE_SLOPE64, Convolution::TABLE_EXTRA64));
     // The 60-bit scratch is three primes' side by side on the pool and two's in turn off it, as here.
     assert!(under(Convolution::cpu64(shape, &Tuning::default())?.scratch_len(), Convolution::SCRATCH_SLOPE64, Convolution::SCRATCH_EXTRA64));
@@ -353,7 +355,7 @@ fn on_the_stack<const N: usize>() -> Result<(), NttError> {
     let a: [u64; N] = std::array::from_fn(|i| (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
     let b: [u64; N] = std::array::from_fn(|i| !(i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
     let mut tables = Words::<N, { Product::TABLE_SLOPE }, { Product::TABLE_EXTRA }>::new();
-    let mut scratch = Words::<N, { Product::SCRATCH_SLOPE }, { Product::SCRATCH_EXTRA }>::new();
+    let mut scratch = Words::<N, { Product::SCRATCH_TURN_SLOPE }, { Product::SCRATCH_TURN_EXTRA }>::new();
     let mut out = [[0u64; N]; 2];
     let product = Product::new_in(N, N, tables.words(), &Tuning::preset(1))?;
     // Scratch may be longer than `scratch_len`, and `out` than `out_len`, which is 2 N - 1: in 2 N

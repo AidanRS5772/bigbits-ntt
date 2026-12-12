@@ -21,7 +21,7 @@ pub const NTT_MAX_LEN: usize = 1 << 23;
 pub(crate) const NTT_MAX_TWOS32: usize = 24;
 
 use super::preset::NTT_COSTS;
-pub(crate) use super::preset::POINTS32;
+pub(crate) use super::preset::{POINTS32, TURN_POINTS32};
 #[cfg(all(test, feature = "std"))]
 pub(crate) use super::preset::{POOL_COST_BOUND, POOL_SIX_PRIME_LENGTHS};
 
@@ -180,6 +180,90 @@ const fn most_points32(n: usize) -> Option<usize> {
     Some(if six > five { six } else { five })
 }
 
+// The least 30-bit smooth size at or above `lo` (or `lo` past the largest smooth size): `found32(n)`
+// is constant on `[lo, next_smooth32(lo)]` whenever `lo` is `1` past a smooth size.
+const fn next_smooth32(lo: usize) -> usize {
+    let (mut best, mut part) = (usize::MAX, 0);
+    while part < NTT_ODD_PARTS.len() {
+        let odd = NTT_ODD_PARTS[part];
+        let twos = least_twos(lo, odd) as usize;
+        if twos <= NTT_MAX_TWOS32 {
+            let sz = odd << twos;
+            if sz < best {
+                best = sz;
+            }
+        }
+        part += 1;
+    }
+    if best == usize::MAX { lo } else { best }
+}
+
+// The greatest excess of serial 30-bit scratch words `(sum + max).div_ceil(2)` over `slope * n`
+// across all `n` in `[lo, hi]` where `found32(n)` is constant. Checks every non-cheapest six-prime
+// mask at its exact mid-interval entry point `n_min = max(lo, ceil(pts / POINTS32.0))` whenever
+// `n_min <= hi`, without consulting `TURN_POINTS32`, keeping the compile-time proof non-circular
+// and complete for all `n >= 0`.
+const fn most_turn_over32(lo: usize, hi: usize, slope: usize) -> u64 {
+    let (found, cnt) = found32(lo);
+    if cnt < NTT_MIN_PRIMES {
+        return 0;
+    }
+    let mut taken = [false; NTT_POOL_CNT];
+    let (mut five_sum, mut five_max, mut round) = (0, 0, 0);
+    while round < NTT_MIN_PRIMES {
+        let (mut most, mut at) = (cnt, 0);
+        while at < cnt {
+            if !taken[at] && (most == cnt || found[at].1 > found[most].1) {
+                most = at;
+            }
+            at += 1;
+        }
+        taken[most] = true;
+        let sz = found[most].1;
+        if sz > five_max {
+            five_max = sz;
+        }
+        five_sum += sz;
+        round += 1;
+    }
+    let five = (five_sum + five_max).div_ceil(2);
+    let mut most = (five as u64).saturating_sub(slope as u64 * lo as u64);
+    if cnt >= NTT_MAX_PRIMES {
+        let cheapest_six = (1u32 << NTT_MAX_PRIMES) - 1;
+        let mut mask = 0u32;
+        while mask < (1u32 << cnt) {
+            if mask.count_ones() as usize == NTT_MAX_PRIMES {
+                let (mut pts, mut max_sz, mut at) = (0, 0, 0);
+                while at < cnt {
+                    if (mask >> at) & 1 == 1 {
+                        let sz = found[at].1;
+                        pts += sz;
+                        if sz > max_sz {
+                            max_sz = sz;
+                        }
+                    }
+                    at += 1;
+                }
+                let n_min = if mask == cheapest_six {
+                    lo
+                } else {
+                    let n_req = pts.div_ceil(POINTS32.0);
+                    if n_req > lo { n_req } else { lo }
+                };
+                if n_min <= hi {
+                    let words = (pts + max_sz).div_ceil(2);
+                    let over = (words as u64).saturating_sub(slope as u64 * n_min as u64);
+                    if over > most {
+                        most = over;
+                    }
+                }
+            }
+            mask += 1;
+        }
+    }
+    most
+}
+
 // The excess of a plan's points over `slope` times its coefficients, at its most over every length: the
 // least `extra` the slope takes. A prime's size only changes where n passes a size, and a line is least
 // at the first n past one, so those n (and none, which plans as one point) are all there is to try.
@@ -200,12 +284,40 @@ pub(crate) const fn least_extra32(slope: usize) -> usize {
     most as usize
 }
 
-// **The 30-bit tier's linear bound**, proved for this target's cost table when the crate is built: a
-// plan for n coefficients has at most `POINTS32.0 * n + POINTS32.1` points, whatever its bound. Its
-// tables and its scratch are that many words and a spectrum half. A cyclic plan has every prime at n.
+// The exact maximum excess of a serial 30-bit plan's scratch words over `slope` times its
+// coefficients across every `n >= 0`.
+pub(crate) const fn least_turn_extra32(slope: usize) -> usize {
+    let (mut most, mut part, mut twos) = (0u64, 0, 0);
+    while part <= NTT_ODD_PARTS.len() {
+        let (lo, hi) = if part == NTT_ODD_PARTS.len() {
+            (twos, twos)
+        } else {
+            let lo = (NTT_ODD_PARTS[part] << twos) + 1;
+            (lo, next_smooth32(lo))
+        };
+        let over = most_turn_over32(lo, hi, slope);
+        most = if over > most { over } else { most };
+        twos += 1;
+        if twos > if part == NTT_ODD_PARTS.len() { 1 } else { NTT_MAX_TWOS32 } {
+            (part, twos) = (part + 1, 0);
+        }
+    }
+    most as usize
+}
+
+// **The 30-bit tier's linear bounds**, proved for this target's cost table when the crate is built: a
+// plan for n coefficients has at most `POINTS32.0 * n + POINTS32.1` points, whatever its bound (its
+// tables and parallel scratch are that many words and a spectrum half), and at most
+// `TURN_POINTS32.0 * n + TURN_POINTS32.1` words of serial scratch. A cyclic plan has every prime at
+// n, so serial scratch is at most `(6 n + n).div_ceil(2) <= 4 n`.
 const _: () = {
     assert!(NTT_MAX_PRIMES <= POINTS32.0);
     assert!(least_extra32(POINTS32.0) <= POINTS32.1, "a plan of the pool's has more points than this target's `POINTS32` allows");
+    assert!((NTT_MAX_PRIMES + 1).div_ceil(2) <= TURN_POINTS32.0);
+    assert!(
+        least_turn_extra32(TURN_POINTS32.0) <= TURN_POINTS32.1,
+        "a serial 30-bit plan takes more scratch words than this target's `TURN_POINTS32` allows"
+    );
 };
 
 /// A product too large for the tier asked: too few primes have a transform of `coefficients`
