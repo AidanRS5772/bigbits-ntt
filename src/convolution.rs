@@ -2,7 +2,7 @@
 //! whole product, which chooses its tier.
 use super::crt::{AddCarry, Carry, ScaledCrt32, ScaledCrt64, CRT32, CRT64};
 use super::field::{
-    as_points, by_arch, limb_residue, load_residue, on_lanes64, with_ntt_prime, Flag, Kernel64, Lanes, Lanes64, Modulus,
+    as_points, by_arch, limb_residue, load_residue, on_lanes64, typed, with_ntt_prime, Flag, Kernel64, Lanes, Lanes64, Modulus,
     NTTPrime32, NTTPrime64, NTTPrimeFn, Off, On, Red, Reduce, Q1, Q2, Q3,
 };
 use super::size::{
@@ -257,9 +257,8 @@ fn load_slots<Q: NTTPrime64>(src: &[u64], n: usize, from: usize, out: &mut [u64]
     let have = src.len().min(n + 1 - from).saturating_sub(least);
     let (zeros, limbs) = out.split_at_mut(out.len() - have);
     zeros.fill(0);
-    for (slot, &limb) in limbs.iter_mut().rev().zip(&src[least.min(src.len())..]) {
-        *slot = loaded64::<Q>(limb, takes);
-    }
+    let start = least.min(src.len());
+    load_rev64::<Q>(&src[start..start + have], limbs, takes);
 }
 
 #[inline(always)]
@@ -272,12 +271,57 @@ pub(crate) fn loaded64<Q: NTTPrime64>(limb: u64, takes: u64) -> u64 {
     }
 }
 
+#[inline(always)]
+fn loaded64_on<V: Lanes64, Q: NTTPrime64, Two: Flag>(v: V) -> V {
+    let x = v.under_any(V::splat(16 * Q::P)).under(V::splat(8 * Q::P)).under(V::splat(4 * Q::P));
+    if Two::ON {
+        x.under(V::splat(2 * Q::P))
+    } else {
+        x
+    }
+}
+
+struct LoadRev64<'a, Two> {
+    src: &'a [u64],
+    dst: &'a mut [u64],
+    _two: core::marker::PhantomData<Two>,
+}
+
+impl<Q: NTTPrime64, Two: Flag> Kernel64<Q> for LoadRev64<'_, Two> {
+    #[inline(always)]
+    unsafe fn run<V: Lanes64>(self) {
+        debug_assert!(self.src.len() == self.dst.len());
+        let len = self.src.len();
+        let (src, dst) = (self.src.as_ptr(), self.dst.as_mut_ptr());
+        let mut i = load_rev64_lanes::<V, Q, Two>(src, dst, 0, len);
+        if <V::Narrow as Lanes64>::N < V::N {
+            i = load_rev64_lanes::<V::Narrow, Q, Two>(src, dst, i, len);
+        }
+        if <V::Narrow as Lanes64>::N > 1 {
+            load_rev64_lanes::<u64, Q, Two>(src, dst, i, len);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn load_rev64_lanes<V: Lanes64, Q: NTTPrime64, Two: Flag>(src: *const u64, dst: *mut u64, mut i: usize, len: usize) -> usize {
+    while i + V::N <= len {
+        loaded64_on::<V, Q, Two>(V::load(src.add(i))).reverse().store(dst.add(len - i - V::N));
+        i += V::N;
+    }
+    i
+}
+
+#[inline(always)]
+fn load_rev64<Q: NTTPrime64>(src: &[u64], dst: &mut [u64], takes: u64) {
+    debug_assert!(src.len() == dst.len());
+    typed!(Two = takes == 2 => on_lanes64::<Q, _>(LoadRev64::<Two> { src, dst, _two: core::marker::PhantomData }));
+}
+
 pub(crate) fn load64<Q: NTTPrime64>(limbs: &[u64], slots: &mut [u64], takes: u64, grain: usize) {
     let len = limbs.len();
     if len <= grain {
-        for (slot, &limb) in slots.iter_mut().rev().zip(limbs) {
-            *slot = loaded64::<Q>(limb, takes);
-        }
+        load_rev64::<Q>(limbs, slots, takes);
         return;
     }
     let (first, last) = limbs.split_at(len / 2);
@@ -329,7 +373,7 @@ pub(crate) fn point_settled_on<V: Lanes64, Q: NTTPrime64>(a: V, b: V) -> V {
     let p = V::splat(Q::P);
     debug_assert!(a.top() < 16 * Q::P && b.top() < 2 * Q::P);
     let m = a.mul_lo(b).mul_lo(V::splat(Q::P_INV));
-    a.mul_hi(b).vsub(m.mul_hi(p)).vadd(p)
+    a.mul_hi(b).sub_mul_hi_p(m, p).vadd(p)
 }
 
 // a b / 2^64 for points under 16p: b brought under 2p, the product under 3p.

@@ -2,9 +2,9 @@
 //! them. The core's layers are one table for every length, at `[h + j]` w^j for w a primitive 2h-th
 //! root. Backward is forward's transpose on the same tables: there is no inverse table.
 use super::field::{
-    as_points, by_arch, factor, mod_mul32, mod_mul64, mul_shoup, mul_shoup64, root64, rounded_from, shoup_of64, shoup_pre,
-    shoup_under, size_parts, size_parts64, with_ntt_prime, Lanes, Montgomery, NTTPrime32, NTTPrime64, NTTPrimeFn, Red, Reduce,
-    Q1, Q2, Q3,
+    as_points, by_arch, factor, mod_mul32, mod_mul64, mul_shoup, mul_shoup64, on_lanes64, root64, rounded_from, shoup_of64, shoup_on,
+    shoup_pre, shoup_under, size_parts, size_parts64, splat2, with_ntt_prime, Kernel64, Lanes, Lanes64, Montgomery, NTTPrime32,
+    NTTPrime64, NTTPrimeFn, Red, Reduce, Q1, Q2, Q3,
 };
 // The process's caches': a cache a prime, in a build with `std` alone.
 #[cfg(feature = "std")]
@@ -159,7 +159,7 @@ pub(crate) unsafe fn factors_on<V: Lanes, R: Reduce, P: NTTPrime32>(w: &[u32], w
             let under = left.vmin(left.vsub(p));
             let mut floor = q.vadd(left.vsub(under).mul_hi(per_p));
             if R::ROUNDED {
-                floor = floor.vadd(V::splat(1)).mul_hi(V::splat(1 << 31));
+                floor = floor.vadd(V::splat(1)).shr1();
             }
             floor.store(wp.as_mut_ptr().add(i));
             i += V::N;
@@ -758,19 +758,46 @@ fn fill_layers64<Q: NTTPrime64>(firsts: &[u64], steps: &[[u64; 2]], from: usize,
     }
 }
 
+struct FillLayer64<'a> {
+    first: u64,
+    steps: &'a [[u64; 2]],
+    layer: &'a mut [[u64; 2]],
+}
+
+impl<Q: NTTPrime64> Kernel64<Q> for FillLayer64<'_> {
+    #[inline(always)]
+    unsafe fn run<V: Lanes64>(self) {
+        let Self { first, steps, layer } = self;
+        layer[0] = shoup_of64::<Q>(first);
+        let p = V::splat(Q::P);
+        let mut l = 1;
+        while l < layer.len() {
+            let step = steps[l.trailing_zeros() as usize];
+            let (done, rest) = layer.split_at_mut(l);
+            if V::N > 1 && l >= V::N {
+                let s = splat2::<V>(step);
+                let (src, dst) = (done.as_ptr().cast::<u64>(), rest.as_mut_ptr().cast::<u64>());
+                let mut i = 0;
+                while i < l {
+                    let [root, _] = V::load2(src.add(2 * i));
+                    let w = shoup_on(root, s, p).under(p);
+                    V::store2([w, w.shoup_q::<Q>()], dst.add(2 * i));
+                    i += V::N;
+                }
+            } else {
+                for (next, &[root, _]) in rest[..l].iter_mut().zip(done.iter()) {
+                    *next = shoup_of64::<Q>(under(mul_shoup64(root, step, Q::P), Q::P));
+                }
+            }
+            l *= 2;
+        }
+    }
+}
+
 // A layer from its first root: each half is the one before it times a step.
 #[inline]
 fn fill_layer64<Q: NTTPrime64>(first: u64, steps: &[[u64; 2]], layer: &mut [[u64; 2]]) {
-    layer[0] = shoup_of64::<Q>(first);
-    let mut l = 1;
-    while l < layer.len() {
-        let step = steps[l.trailing_zeros() as usize];
-        let (done, rest) = layer.split_at_mut(l);
-        for (next, &[root, _]) in rest[..l].iter_mut().zip(done.iter()) {
-            *next = shoup_of64::<Q>(under(mul_shoup64(root, step, Q::P), Q::P));
-        }
-        l *= 2;
-    }
+    on_lanes64::<Q, _>(FillLayer64 { first, steps, layer });
 }
 
 /// A 60-bit prime's tables for one transform, built in memory the caller lends: a table a block of

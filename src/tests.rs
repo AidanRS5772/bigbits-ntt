@@ -464,6 +464,19 @@ fn lanes64_agree_with<V: Lanes64>(name: &str) {
         assert!(lanes(va.vsub(vb)) == each(&u64::wrapping_sub), "{name}: vsub of {a:?}, {b:?}");
         assert!(lanes(va.mul_lo(vb)) == each(&u64::wrapping_mul), "{name}: mul_lo of {a:?}, {b:?}");
         assert!(lanes(va.mul_hi(vb)) == each(&high), "{name}: mul_hi of {a:?}, {b:?}");
+        for p in NTT_PRIMES64 {
+            let vp = V::splat(p);
+            assert!(lanes(va.mul_lo_p(vp)) == a.iter().map(|&x| x.wrapping_mul(p)).collect::<Vec<_>>(), "{name}: mul_lo_p of {a:?} by {p}");
+            assert!(lanes(va.mul_hi_p(vp)) == a.iter().map(|&x| high(x, p)).collect::<Vec<_>>(), "{name}: mul_hi_p of {a:?} by {p}");
+            assert!(lanes(vb.sub_mul_lo_p(va, vp)) == b.iter().zip(&a).map(|(&y, &x)| y.wrapping_sub(x.wrapping_mul(p))).collect::<Vec<_>>(), "{name}: sub_mul_lo_p");
+            assert!(lanes(vb.sub_mul_hi_p(va, vp)) == b.iter().zip(&a).map(|(&y, &x)| y.wrapping_sub(high(x, p))).collect::<Vec<_>>(), "{name}: sub_mul_hi_p");
+        }
+        let mixed_p: Vec<u64> = (0..V::N).map(|j| NTT_PRIMES64[j % 3]).collect();
+        let vmp = unsafe { V::load(mixed_p.as_ptr()) };
+        assert!(lanes(va.mul_lo_p(vmp)) == a.iter().zip(&mixed_p).map(|(&x, &p)| x.wrapping_mul(p)).collect::<Vec<_>>(), "{name}: mul_lo_p mixed");
+        assert!(lanes(va.mul_hi_p(vmp)) == a.iter().zip(&mixed_p).map(|(&x, &p)| high(x, p)).collect::<Vec<_>>(), "{name}: mul_hi_p mixed");
+        assert!(lanes(vb.sub_mul_lo_p(va, vmp)) == b.iter().zip(&a).zip(&mixed_p).map(|((&y, &x), &p)| y.wrapping_sub(x.wrapping_mul(p))).collect::<Vec<_>>(), "{name}: sub_mul_lo_p mixed");
+        assert!(lanes(vb.sub_mul_hi_p(va, vmp)) == b.iter().zip(&a).zip(&mixed_p).map(|((&y, &x), &p)| y.wrapping_sub(high(x, p))).collect::<Vec<_>>(), "{name}: sub_mul_hi_p mixed");
         assert!(each(&mul_hi_halves) == each(&high), "the high word from halves, of {a:?}, {b:?}");
         assert!(va.top() == *a.iter().max().unwrap(), "{name}: top of {a:?}");
         assert!(lanes(va.reverse()).iter().rev().eq(a.iter()), "{name}: reverse");
@@ -473,6 +486,15 @@ fn lanes64_agree_with<V: Lanes64>(name: &str) {
         let (vx, vkp) = unsafe { (V::load(x.as_ptr()), V::load(kp.as_ptr())) };
         let want: Vec<u64> = x.iter().zip(&kp).map(|(&x, &kp)| if x < kp { x } else { x - kp }).collect();
         assert!(lanes(vx.under(vkp)) == want, "{name}: under of {x:?} by {kp:?}");
+        for p in NTT_PRIMES64 {
+            let p16 = 16 * p;
+            let want_any: Vec<u64> = a.iter().map(|&v| if v < p16 { v } else { v - p16 }).collect();
+            assert!(lanes(va.under_any(V::splat(p16))) == want_any, "{name}: under_any of {a:?} by 16*{p}");
+        }
+        let any_kp: Vec<u64> = (0..V::N).map(|_| [0, 1, 1 << 63, (1 << 63) + 1, u64::MAX, rng.gen()][rng.gen_range(0..6)]).collect();
+        let vany_kp = unsafe { V::load(any_kp.as_ptr()) };
+        let want_any: Vec<u64> = a.iter().zip(&any_kp).map(|(&v, &k)| if v < k { v } else { v - k }).collect();
+        assert!(lanes(va.under_any(vany_kp)) == want_any, "{name}: under_any of {a:?} by {any_kp:?}");
 
         let (p, w) = (Q3::P, rng.gen_range(0..Q3::P));
         let pair = [w, shoup64(w, p)];
@@ -489,6 +511,18 @@ fn lanes64_agree_with<V: Lanes64>(name: &str) {
         let mut back = vec![0u64; 4 * V::N];
         unsafe { V::store4(four, back.as_mut_ptr()) };
         assert!(back == words, "{name}: store4 after load4");
+        let mut back2 = vec![0u64; 2 * V::N];
+        unsafe { V::store2(two, back2.as_mut_ptr()) };
+        assert!(back2 == words[..2 * V::N], "{name}: store2 after load2");
+        let wq_in: Vec<u64> = (0..V::N).map(|_| word(&mut rng, Q1::P)).collect();
+        let vwq = unsafe { V::load(wq_in.as_ptr()) };
+        assert!(lanes(vwq.shoup_q::<Q1>()) == wq_in.iter().map(|&w| shoup64(w, Q1::P)).collect::<Vec<_>>(), "{name}: shoup_q Q1");
+        let wq_in2: Vec<u64> = (0..V::N).map(|_| word(&mut rng, Q2::P)).collect();
+        let vwq2 = unsafe { V::load(wq_in2.as_ptr()) };
+        assert!(lanes(vwq2.shoup_q::<Q2>()) == wq_in2.iter().map(|&w| shoup64(w, Q2::P)).collect::<Vec<_>>(), "{name}: shoup_q Q2");
+        let wq_in3: Vec<u64> = (0..V::N).map(|_| word(&mut rng, Q3::P)).collect();
+        let vwq3 = unsafe { V::load(wq_in3.as_ptr()) };
+        assert!(lanes(vwq3.shoup_q::<Q3>()) == wq_in3.iter().map(|&w| shoup64(w, Q3::P)).collect::<Vec<_>>(), "{name}: shoup_q Q3");
         let x: Vec<u64> = (0..V::N).map(|_| word(&mut rng, 16 * p)).collect();
         let y: Vec<u64> = (0..V::N).map(|_| word(&mut rng, 16 * p)).collect();
         let (vx, vy) = unsafe { (V::load(x.as_ptr()), V::load(y.as_ptr())) };
@@ -527,6 +561,7 @@ fn lanes_agree_with<V: Lanes>(name: &str, rounding: bool) {
         check(va.vmin(vb), Ord::min, "vmin");
         check(va.mul_lo(vb), u32::wrapping_mul, "mul_lo");
         check(va.mul_hi(vb), |a, b| ((a as u64 * b as u64) >> 32) as u32, "mul_hi");
+        check(va.shr1(), |a, _| a >> 1, "shr1");
         if rounding {
             let doubled = |a: u32, b: u32| ((a as i32 as i64 * b as i32 as i64) >> 31).min(i32::MAX as i64) as u32;
             check(va.mul_hi_dbl(vb), doubled, "mul_hi_dbl");
@@ -3991,6 +4026,114 @@ mod device {
         assert!(lent == [&schoolbook(&a, &b)[..500], &schoolbook(&a, &a)[..600]] && stayed, "a declined product on lent tables");
     }
 
+    // OPT-09: device-generated 30-bit core and outer stage twiddle tables (`roots_kernel32`)
+    // match the CPU's word for word under `Lazy` across all 8 primes, both `mul32` forms, and
+    // power-of-two + composite odd-radix sizes, without populating the CPU twiddle cache.
+    #[test]
+    fn test_device_tables32_match_the_cpu() {
+        if !here("test_device_tables32_match_the_cpu") {
+            return;
+        }
+        struct CheckTables<'a> {
+            sizes: &'a [usize],
+            tunings: &'a [Tuning],
+        }
+        impl NTTPrimeFn for CheckTables<'_> {
+            type Out = ();
+            fn call<P: NTTPrime32>(self) {
+                for &n in self.sizes {
+                    if !crate::twiddles::valid_size32::<P>(n) {
+                        continue;
+                    }
+                    let mut buf = vec![0u64; n];
+                    let cpu = SliceNTTTwidles::<P>::build(&mut buf);
+                    let (outer, core) = crate::twiddles::stages(n);
+                    let want_words = |w: &[u32]| -> Vec<u32> {
+                        let mut wp = vec![0u32; w.len()];
+                        crate::twiddles::factors::<Lazy, P>(w, &mut wp);
+                        w.iter().copied().chain(wp).collect()
+                    };
+                    let want_core = (core >= 2).then(|| want_words(&cpu.core().0[..core]));
+                    let want_stages: Vec<((usize, usize), Vec<u32>)> = outer
+                        .into_iter()
+                        .filter(|&(radix, _)| radix != 0)
+                        .map(|(radix, len)| ((radix, len), want_words(cpu.stage(radix, len).0)))
+                        .collect();
+                    for t in self.tunings {
+                        let (got_core, got_stages) = ok(gpu::table32::<P>(n, t), "30-bit device table");
+                        assert_eq!(got_core, want_core, "core table mismatch mod {} at n={n}, {t:?}", P::P);
+                        assert_eq!(got_stages, want_stages, "stage tables mismatch mod {} at n={n}, {t:?}", P::P);
+                    }
+                }
+            }
+        }
+        let sizes = [1usize, 2, 3, 4, 5, 6, 8, 9, 10, 12, 15, 16, 27, 30, 45, 128, 135, 3 << 10, 5 << 10, 9 << 8, 15 << 8, 27 << 8, 1 << 16];
+        let tunings = [DEVICE, DEVICE.with_device_int64(0)];
+        for idx in 0..NTT_POOL_CNT {
+            with_ntt_prime(idx, CheckTables { sizes: &sizes, tunings: &tunings });
+        }
+        let big = if cfg!(debug_assertions) { &[1usize << 17, 15 << 13][..] } else { &[1usize << 18, 15 << 14, 1 << 20][..] };
+        with_ntt_prime(0, CheckTables { sizes: big, tunings: &[DEVICE] });
+        // Force 2D grid dispatch (y > 1) in `roots_kernel32` via `device_group = 1`.
+        with_ntt_prime(0, CheckTables { sizes: &[15 << 8, 1 << 17], tunings: &[DEVICE.with_device_group(1)] });
+
+        // Running a GPU 30-bit product does not fetch from the CPU twiddle cache, handles pure-odd
+        // (`core == 1`) and incrementally growing/shrinking cores across repeated calls in one process,
+        // and rolls back `state.tables` cleanly if `Gpu::scoped` fails after `ensure_tables32`.
+        let mut rng = StdRng::seed_from_u64(0x0932);
+        gpu::release_buffers();
+        let rollback_sizes = crate::size::ntt_sizes32(3000, 1500).unwrap();
+        let (mutated, restored) = ok(gpu::tables32_rollback_check(&rollback_sizes, &DEVICE), "tables32 rollback from empty");
+        assert!(mutated > 0 && restored, "expected state.tables rollback from empty cache (mutated={mutated}, restored={restored})");
+
+        for len in [1usize, 2, 3, 5, 8, 14, 64, 512, 1000, 4500, 16] {
+            let a: Vec<u64> = (0..len).map(|_| rng.gen()).collect();
+            let b: Vec<u64> = (0..len).map(|_| rng.gen()).collect();
+            let product = Product::new(len, len, &DEVICE).unwrap();
+            let mut out = vec![0u64; product.out_len()];
+            let mut scratch = vec![0u64; product.scratch_len()];
+            let (fetched, ran) = (fetches(), gpu::PRODUCTS.get());
+            let top = product.mul(&a, &b, &mut out, &mut scratch);
+            assert_eq!(gpu::PRODUCTS.get(), ran + 1, "expected GPU product at len={len}");
+            assert_eq!(fetches(), fetched, "GPU 30-bit product populated CPU twiddle cache at len={len}");
+            out.push(top);
+            assert_eq!(out, schoolbook(&a, &b)[..2 * len], "GPU 30-bit product mismatch at len={len}");
+        }
+        // Also verify rollback when upgrading already-cached tables to a larger size.
+        let bigger_sizes = crate::size::ntt_sizes32(40_000, 20_000).unwrap();
+        let (mutated2, restored2) = ok(gpu::tables32_rollback_check(&bigger_sizes, &DEVICE), "tables32 rollback on upgrade");
+        assert!(mutated2 > 0 && restored2, "expected state.tables rollback on upgrade (mutated={mutated2}, restored={restored2})");
+        // Verify pure odd `core == 1` transforms & convolutions on `ensure_table32` + `device_group = 1`.
+        for &n in &[1usize, 3, 5, 9, 15] {
+            let mut got = vec![0u32; n];
+            let a: Vec<u64> = (0..n.min(4)).map(|_| rng.gen()).collect();
+            let b: Vec<u64> = (0..n.min(4)).map(|_| rng.gen()).collect();
+            ok(gpu::convolution::<P1>(&a, Some(&b), &mut got, &DEVICE.with_device_group(1)), "odd core=1 gpu conv");
+            let mut want = vec![0u32; n];
+            let mut tw_buf = vec![0u64; n];
+            let tw = SliceNTTTwidles::<P1>::build(&mut tw_buf);
+            let mut scr = vec![0u32; n];
+            ntt_convolution32::<P1>(&a, &b, &mut want, &tw, &mut scr, &SERIAL);
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!(g % P1::P, w % P1::P, "pure odd core=1 convolution mismatch at n={n}");
+            }
+        }
+        for &n in &[1usize, 3, 9, 27] {
+            let mut got = vec![0u32; n];
+            let a: Vec<u64> = (0..n.min(4)).map(|_| rng.gen()).collect();
+            let b: Vec<u64> = (0..n.min(4)).map(|_| rng.gen()).collect();
+            ok(gpu::convolution::<P8>(&a, Some(&b), &mut got, &DEVICE.with_device_group(1)), "odd core=1 gpu conv P8");
+            let mut want = vec![0u32; n];
+            let mut tw_buf = vec![0u64; n];
+            let tw = SliceNTTTwidles::<P8>::build(&mut tw_buf);
+            let mut scr = vec![0u32; n];
+            ntt_convolution32::<P8>(&a, &b, &mut want, &tw, &mut scr, &SERIAL);
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!(g % P8::P, w % P8::P, "pure odd core=1 convolution P8 mismatch at n={n}");
+            }
+        }
+    }
+
     // The 60-bit device arithmetic and butterflies against the CPU's, word for word, in both word
     // forms.
     fn arithmetic64_holds<Q: NTTPrime64>(seed: u64) {
@@ -4821,6 +4964,168 @@ mod device {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // OPT-04: GPU 60-bit carrying CRT in `Mode64::Rows` and `Mode64::Out`, explicitly covering
+    // Hazard #3 (straddling `total` strictly inside a workgroup with max carry into `top`,
+    // including `count == 1`, interior, `count == group - 1`, and exact boundary `count == 0`),
+    // fallback when `b < group64`, `group64 == 1`, u32-pair WGSL, and zero scratch on `Mode64::Rows`.
+    #[test]
+    fn test_device64_rows_and_out_carrying_crt() {
+        if !here("test_device64_rows_and_out_carrying_crt") {
+            return;
+        }
+        use gpu::reached64::*;
+        let mut rng = StdRng::seed_from_u64(0x04ca_7764);
+        // (la, lb, group64, cap, expect_straddle):
+        // - (4096, 4096): total=8191, n=8192, cap=4096 -> rows=2, b=512, 8191%128=127 (count == group-1)
+        // - (4481, 4481): total=8961, n=9216=9*1024, cap=4096 -> rows=9, b=64, 8961%64=1 (count == 1, odd rows)
+        // - (7681, 7681): total=15361, n=16384, cap=4096 -> rows=4, b=256, 15361%128=1 (count == 1, group=128)
+        // - (4000, 4000): total=7999, n=8192, cap=4096 -> rows=2, b=512, 7999%128=63 (interior)
+        // - (5000, 4000): total=8999, n=9216=9*1024, cap=4096 -> rows=9, b=64, 8999%64=39 (interior, odd rows)
+        // - (4097, 4096): total=8192, n=8192, cap=4096 -> rows=2, b=512, 8192%128=0 (exact boundary)
+        let cases = [
+            (4096usize, 4096usize, 128u32, 4096usize, true),
+            (4481, 4481, 64, 4096, true),
+            (7681, 7681, 128, 4096, true),
+            (4000, 4000, 128, 4096, true),
+            (5000, 4000, 64, 4096, true),
+            (4097, 4096, 128, 4096, false),
+            (4000, 4000, 1, 4096, false),
+        ];
+        for &(la, lb, group, cap, expect_straddle) in &cases {
+            let max_a = vec![u64::MAX; la];
+            let max_b = vec![u64::MAX; lb];
+            let want_max = ones_product(la, lb)[..la + lb].to_vec();
+            assert_eq!(*want_max.last().unwrap(), u64::MAX, "test expects max carry into top");
+            let rand_a: Vec<u64> = (0..la).map(|_| rng.gen()).collect();
+            let rand_b: Vec<u64> = (0..lb).map(|_| rng.gen()).collect();
+            let want_rand = schoolbook(&rand_a, &rand_b)[..la + lb].to_vec();
+            for native in [1u32, 0] {
+                if native == 0 && !(la == 4096 && group == 128) && !(la == 4481 && lb == 4481) {
+                    continue;
+                }
+                let base = DEVICE64.with_wide(Some(0)).with_device_group64(group).with_device_native64(native);
+                let rows_t = base.with_device_chunk64(Some(cap));
+                let out_t = base.with_device_memory64(Some(64 * cap));
+                for (t, want_mode, want_bit, label) in [(rows_t, 2u32, CARRY_ROWS, "Rows"), (out_t, 3u32, CARRY_OUT, "Out")] {
+                    let plan = Product::new(la, lb, &t).unwrap();
+                    let mut scratch = vec![DIRTY; plan.scratch_len()];
+                    for ((a, b), want) in [((&max_a, &max_b), &want_max), ((&rand_a, &rand_b), &want_rand)] {
+                        let mut got = vec![DIRTY; plan.out_len()];
+                        gpu::REACHED64.set(0);
+                        gpu::MODE64.set(u32::MAX);
+                        let top = plan.mul(a, b, &mut got, &mut scratch);
+                        got.push(top);
+                        assert_eq!(gpu::MODE64.get(), want_mode, "{label} mode mismatch for ({la}, {lb}) group={group} native={native}");
+                        let seen = gpu::REACHED64.get();
+                        assert_ne!(seen & want_bit, 0, "{label} did not take carrying CRT for ({la}, {lb}) group={group}");
+                        assert_eq!(seen & CARRY_STRADDLE != 0, expect_straddle, "{label} straddle reach mismatch for ({la}, {lb}) group={group}");
+                        assert_eq!(got, *want, "{label} carried product mismatch for ({la}, {lb}) group={group} native={native}");
+                    }
+                    if la == lb && native == 1 {
+                        let mut got = vec![DIRTY; plan.out_len()];
+                        gpu::REACHED64.set(0);
+                        let top = plan.sqr(&max_a, &mut got, &mut scratch);
+                        got.push(top);
+                        assert_ne!(gpu::REACHED64.get() & want_bit, 0);
+                        assert_eq!(got, want_max, "{label} carried sqr mismatch for ({la}) group={group}");
+                    }
+                }
+            }
+        }
+
+        // Fallback when `b < group64` (small `device_batch64` or `group64 > b`): both `Rows` and `Out`.
+        let (la, lb) = (4096usize, 4096usize);
+        let (max_a, max_b) = (vec![u64::MAX; la], vec![u64::MAX; lb]);
+        let want = ones_product(la, lb)[..la + lb].to_vec();
+        for (t, want_mode, label) in [
+            (DEVICE64.with_wide(Some(0)).with_device_group64(128).with_device_chunk64(Some(4096)).with_device_batch64(Some(64)), 2, "Rows small batch"),
+            (DEVICE64.with_wide(Some(0)).with_device_group64(128).with_device_memory64(Some(64 * 4096)).with_device_batch64(Some(64)), 3, "Out small batch"),
+            (DEVICE64.with_wide(Some(0)).with_device_group64(1024).with_device_chunk64(Some(4096)), 2, "Rows group > b"),
+        ] {
+            let plan = Product::new(la, lb, &t).unwrap();
+            let mut got = vec![DIRTY; plan.out_len()];
+            gpu::REACHED64.set(0);
+            gpu::MODE64.set(u32::MAX);
+            let top = plan.mul(&max_a, &max_b, &mut got, &mut vec![DIRTY; plan.scratch_len()]);
+            got.push(top);
+            assert_eq!(gpu::MODE64.get(), want_mode, "{label}");
+            assert_ne!(gpu::REACHED64.get() & CARRY_FALLBACK, 0, "{label} did not hit fallback");
+            assert_eq!(got, want, "{label} fallback mismatch");
+        }
+
+        // `Mode64::Rows` with carrying CRT drops the `2 * len` host scratch requirement (succeeds with empty scratch).
+        let mut got = vec![DIRTY; la + lb - 1];
+        let mut top = DIRTY;
+        let t = DEVICE64.with_wide(Some(0)).with_device_group64(128).with_device_chunk64(Some(4096));
+        gpu::REACHED64.set(0);
+        gpu::product_rows64_direct(8192, 4096, &max_a, Some(&max_b), &mut got, &mut top, &mut [], false, &t).unwrap();
+        assert_ne!(gpu::REACHED64.get() & CARRY_ROWS, 0);
+        assert_ne!(gpu::REACHED64.get() & CARRY_STRADDLE, 0);
+        got.push(top);
+        assert_eq!(got, want, "Mode64::Rows carried product with empty scratch mismatch");
+
+        // `Mode64::Out` with exact `4 * n` scratch (`together = false`) and `3 * n` scratch (`sqr`) + carrying CRT.
+        let mut got = vec![DIRTY; la + lb - 1];
+        let mut top = DIRTY;
+        let mut scratch4 = vec![DIRTY; 4 * 8192];
+        gpu::REACHED64.set(0);
+        gpu::product_rows64_direct(8192, 4096, &max_a, Some(&max_b), &mut got, &mut top, &mut scratch4, true, &t).unwrap();
+        assert_ne!(gpu::REACHED64.get() & CARRY_OUT, 0);
+        assert_ne!(gpu::REACHED64.get() & CARRY_STRADDLE, 0);
+        got.push(top);
+        assert_eq!(got, want, "Mode64::Out carried mul with 4n scratch mismatch");
+
+        let mut got = vec![DIRTY; la + lb - 1];
+        let mut top = DIRTY;
+        let mut scratch3 = vec![DIRTY; 3 * 8192];
+        gpu::REACHED64.set(0);
+        gpu::product_rows64_direct(8192, 4096, &max_a, None, &mut got, &mut top, &mut scratch3, true, &t).unwrap();
+        assert_ne!(gpu::REACHED64.get() & CARRY_OUT, 0);
+        got.push(top);
+        assert_eq!(got, want, "Mode64::Out carried sqr with 3n scratch mismatch");
+
+        // `WHOLE_ROW` (`split.d == 0`, `rows == 1, len == n`) with carrying CRT in `Rows` (empty scratch) and `Out` (`4n` scratch).
+        for (out_of_core, want_bit, scr_len, label) in [(false, CARRY_ROWS, 0usize, "WHOLE_ROW Rows"), (true, CARRY_OUT, 4 * 8192, "WHOLE_ROW Out")] {
+            let mut got = vec![DIRTY; la + lb - 1];
+            let mut top = DIRTY;
+            let mut scr = vec![DIRTY; scr_len];
+            gpu::REACHED64.set(0);
+            gpu::product_rows64_direct(8192, 8192, &max_a, Some(&max_b), &mut got, &mut top, &mut scr, out_of_core, &t).unwrap();
+            let seen = gpu::REACHED64.get();
+            assert_ne!(seen & WHOLE_ROW, 0, "{label} did not hit WHOLE_ROW");
+            assert_ne!(seen & want_bit, 0, "{label} did not take carrying CRT");
+            assert_ne!(seen & CARRY_STRADDLE, 0, "{label} did not hit straddle");
+            got.push(top);
+            assert_eq!(got, want, "{label} mismatch");
+        }
+
+        // Reused larger plan with tiny operands (`total < len`, hitting `if j0 >= total { break; }` in
+        // `Rows64::finish`) plus interior-row straddle (`rows = 4, len = 4096, total = 5000`).
+        for &(n, cap, ta, tb, expect_straddle) in &[
+            (8192usize, 4096usize, 1usize, 1usize, true),       // total = 1 (< len, count = 1)
+            (8192, 4096, 64, 64, true),                          // total = 127 (count = group - 1)
+            (8192, 4096, 65, 64, false),                         // total = 128 (exact boundary)
+            (8192, 4096, 65, 65, true),                          // total = 129 (count = 1 in wg 1)
+            (8192, 4096, 251, 250, true),                        // total = 500 (interior < b)
+            (16384, 4096, 2501, 2500, true),                     // total = 5000 (straddles row 1 of 4)
+        ] {
+            let (ma, mb) = (vec![u64::MAX; ta], vec![u64::MAX; tb]);
+            let want_t = ones_product(ta, tb)[..ta + tb].to_vec();
+            for (out_of_core, want_bit, scr_len, label) in [(false, CARRY_ROWS, 0usize, "Rows"), (true, CARRY_OUT, 4 * n, "Out")] {
+                let mut got = vec![DIRTY; ta + tb - 1];
+                let mut top = DIRTY;
+                let mut scr = vec![DIRTY; scr_len];
+                gpu::REACHED64.set(0);
+                gpu::product_rows64_direct(n, cap, &ma, Some(&mb), &mut got, &mut top, &mut scr, out_of_core, &t).unwrap();
+                let seen = gpu::REACHED64.get();
+                assert_ne!(seen & want_bit, 0, "{label} ({ta},{tb}) n={n} did not take carrying CRT");
+                assert_eq!(seen & CARRY_STRADDLE != 0, expect_straddle, "{label} ({ta},{tb}) n={n} straddle mismatch");
+                got.push(top);
+                assert_eq!(got, want_t, "{label} ({ta},{tb}) n={n} mismatch");
             }
         }
     }

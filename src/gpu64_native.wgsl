@@ -53,7 +53,7 @@ fn mul_lo_p(x: W, ph: u32) -> W {
 }
 
 fn mul_hi_p(x: W, ph: u32) -> W {
-    let l = u64(u32(x)) * u64(ph);
-    let s = x + (l << 32u);
-    return (x >> 32u) * u64(ph) + (l >> 32u) + u64(u32(s < x));
+    let xh = x >> 32u;
+    let mid = xh + u64(u32(x)) * u64(ph);
+    return xh * u64(ph) + (mid >> 32u);
 }

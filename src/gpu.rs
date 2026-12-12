@@ -8,10 +8,10 @@ compile_error!("the `wgpu` feature takes little-endian targets: limbs cross to t
 
 use super::convolution::Out;
 use super::crt::{Carry, ScaledCrt32, ScaledCrt64, CRT32, CRT64, CRT_BIAS, CRT_DEVICE_WORDS, CRT_K, CRT_K_SHOUP, CRT_OFFSET, CRT_PRODUCTS};
-use super::field::{shoup_of64, shoup_pre, with_ntt_prime, Lazy, Montgomery, NTTPrime32, NTTPrime64, NTTPrimeFn, Red, Reduce, NTT_POOL_CNT, NTT_PRIMES64, Q1, Q2, Q3, QUOTIENT_STEP};
+use super::field::{mod_mul32, shoup_of64, shoup_pre, with_ntt_prime, Montgomery, NTTPrime32, NTTPrime64, NTTPrimeFn, NTT_POOL_CNT, NTT_PRIMES64, Q1, Q2, Q3, QUOTIENT_STEP};
 use super::size::{NttSizes, NTT_MAX_PRIMES};
 use super::transform::{frequency, loaded_under, stage_twists64, steps64, Step64};
-use super::twiddles::{core_kind, core_steps64, dyn_ntt_table32, factors, layer_roots64, legs, stages, times_steps64, Tables32};
+use super::twiddles::{core_kind, core_steps64, layer_roots64, legs, ntt_root32, stages, times_steps64};
 use super::{capped, Tuning};
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -258,6 +258,78 @@ fn load_kernel(out: &mut String, key: &Key) {
     load_slot(out, "src", "limbs", false);
     let _ = writeln!(out, "@compute @workgroup_size(GROUP)\nfn {}(@builtin(global_invocation_id) id: vec3<u32>) {{", key.entry());
     out.push_str("    let s = index(id);\n    if (s >= pr.count) {\n        return;\n    }\n    x[s] = load_slot(s);\n}\n\n");
+}
+
+// A 30-bit table's roots and `Lazy` Shoup second words on the device: core (`pr.len == 0`,
+// `fill_core32`) or an outer stage (`pr.len == len / radix`, `fill_stage`), each built from
+// `O(log n)` step roots in `src` without populating the host twiddle cache.
+fn roots_kernel32(out: &mut String, key: &Key) {
+    let _ = writeln!(out, "@compute @workgroup_size(GROUP)\nfn {}(@builtin(global_invocation_id) id: vec3<u32>) {{", key.entry());
+    out.push_str(
+        "    let e = index(id);
+    if (e >= pr.count) {
+        return;
+    }
+    let p = pr.p;
+    var w = 1u;
+    if (pr.len == 0u) {
+        if (e > 1u) {
+            let d = firstLeadingBit(e);
+            var rest = e ^ (1u << d);
+            if (rest != 0u) {
+                let top = d + 1u;
+                let t0 = countTrailingZeros(rest);
+                w = src[2u * (top - t0)];
+                rest = rest & (rest - 1u);
+                loop {
+                    if (rest == 0u) {
+                        break;
+                    }
+                    let t = countTrailingZeros(rest);
+                    let m = top - t;
+                    let r = mul_shoup(w, src[2u * m], src[2u * m + 1u], p);
+                    w = min(r, r - p);
+                    rest = rest & (rest - 1u);
+                }
+            }
+        }
+    } else {
+        let m = pr.len;
+        var q = 1u;
+        var j = e;
+        loop {
+            if (j < m) {
+                break;
+            }
+            j -= m;
+            q += 1u;
+        }
+        var rest = q * j;
+        if (rest != 0u) {
+            let t0 = countTrailingZeros(rest);
+            w = src[2u * t0];
+            rest = rest & (rest - 1u);
+            loop {
+                if (rest == 0u) {
+                    break;
+                }
+                let t = countTrailingZeros(rest);
+                let r = mul_shoup(w, src[2u * t], src[2u * t + 1u], p);
+                w = min(r, r - p);
+                rest = rest & (rest - 1u);
+            }
+        }
+    }
+    let x4 = w << 2u;
+    let qu = x4 + mulhi(x4, pr.limbs);
+    let left = 0u - qu * p;
+    let wp = qu + u32(left >= p);
+    x[e] = w;
+    x[pr.half + e] = wp;
+}
+
+",
+    );
 }
 
 fn tile_head(out: &mut String, key: &Key) {
@@ -635,7 +707,7 @@ fn term_kernel(out: &mut String, key: &Key) {
         out.push_str("    let run = 1u << pr.n;\n    let l = pr.len + (i & (run - 1u));\n    let g = pr.limbs + 2u * (i >> pr.n);\n");
         out.push_str("    let t = mul_shoup(mul_shoup(prod, twist[l], twist[l + run], pr.p), runs[g], runs[g + 1u], pr.p);\n");
     } else if flags & PLAIN != 0 {
-        out.push_str("    let t = fold(prod, pr.p2);\n");
+        out.push_str("    let t = prod;\n");
     } else {
         out.push_str("    let t = mul_shoup(prod, pr.limbs2, pr.kp, pr.p);\n");
     }
@@ -675,7 +747,7 @@ fn terms_kernel(out: &mut String, key: &Key) {
             out.push_str("        let l = tinfo[m + 1u] + (i & (run - 1u));\n        let g = tinfo[m + 2u] + 2u * (i >> log_run);\n");
             out.push_str("        let t = mul_shoup(mul_shoup(prod, twist[l], twist[l + run], pr.p), runs[g], runs[g + 1u], pr.p);\n");
         } else if tf & PLAIN != 0 {
-            out.push_str("        let t = fold(prod, pr.p2);\n");
+            out.push_str("        let t = prod;\n");
         } else {
             let _ = writeln!(out, "        let m = pr.len + {}u;", 4 * j);
             out.push_str("        let t = mul_shoup(prod, tinfo[m], tinfo[m + 1u], pr.p);\n");
@@ -1524,6 +1596,7 @@ fn described(error: wgpu::Error) -> Declined {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Kernel {
     Load,
+    Roots,
     CoreFwd,
     CoreBwd,
     TileFwd,
@@ -1546,6 +1619,7 @@ impl Kernel {
     fn entry(self) -> &'static str {
         match self {
             Kernel::Load => "load",
+            Kernel::Roots => "roots",
             Kernel::CoreFwd => "core_fwd",
             Kernel::CoreBwd => "core_bwd",
             Kernel::TileFwd => "tile_fwd",
@@ -1918,6 +1992,9 @@ struct State {
     // Pipelines inserted during the current error scope; removed if the scope catches an error.
     pending_pipelines: Vec<Pipe>,
     tables: [Tables; NTT_POOL_CNT],
+    // Previous 30-bit `tables` state for entries mutated in the current error scope; restored if
+    // the scope catches an error so unpopulated/OOM buffers never poison cache.
+    pending_tables: Vec<Table32Undo>,
     tables64: [HashMap<usize, Table64>; 3],
     table64: Option<wgpu::Buffer>,
     // A split 60-bit product's: column tables, row tables, out-of-core rows; for each of two sets in
@@ -1952,6 +2029,12 @@ struct State {
 struct Tables {
     core: Option<(wgpu::Buffer, usize)>,
     stages: Vec<((usize, usize), wgpu::Buffer)>,
+}
+
+struct Table32Undo {
+    idx: usize,
+    prev_core: Option<(wgpu::Buffer, usize)>,
+    prev_stages: usize,
 }
 
 // A 60-bit prime's tables for one odd part: the stages' twists, then each block's core table of 2^cs
@@ -2223,9 +2306,11 @@ impl Gpu {
     }
 
     // `f` with every device error caught; a caught error is the cause of anything `f` failed on,
-    // `undo` gets what `f` made, and any pipelines compiled in this scope are rolled back on error.
+    // `undo` gets what `f` made, and any pipelines or 30-bit tables added in this scope are rolled
+    // back on error.
     fn scoped<R>(&self, state: &mut State, f: impl FnOnce(&mut State) -> Result<R, Declined>, undo: impl FnOnce(R)) -> Result<R, Declined> {
         state.pending_pipelines.clear();
+        state.pending_tables.clear();
         let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let valid = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let got = f(state);
@@ -2244,54 +2329,22 @@ impl Gpu {
             for key in state.pending_pipelines.drain(..) {
                 state.pipelines.remove(&key);
             }
+            for Table32Undo { idx, prev_core, prev_stages } in state.pending_tables.drain(..).rev() {
+                state.tables[idx].core = prev_core;
+                state.tables[idx].stages.truncate(prev_stages);
+            }
         } else {
             state.pending_pipelines.clear();
+            state.pending_tables.clear();
         }
         result
-    }
-
-    fn table<P: NTTPrime32>(&self, w: &[u32], wp: &[u32]) -> Result<wgpu::Buffer, Declined> {
-        let half = 4 * w.len() as u64;
-        let buffer = self.ensure(&mut None, 2 * half, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST)?;
-        self.queue.write_buffer(&buffer, 0, as_bytes(w));
-        if <Red as Reduce>::ROUNDED {
-            // The cache may hold the rounded multiply's second words: Shoup's are built.
-            let mut shoup = vec![0u32; w.len()];
-            factors::<Lazy, P>(w, &mut shoup);
-            self.queue.write_buffer(&buffer, half, as_bytes(&shoup));
-        } else {
-            self.queue.write_buffer(&buffer, half, as_bytes(wp));
-        }
-        Ok(buffer)
-    }
-
-    fn tables<P: NTTPrime32>(&self, have: &mut Tables, n: usize) -> Result<(Prime, Have), Declined> {
-        let (outer, core) = stages(n);
-        let core_short = core >= 2 && have.core.as_ref().is_none_or(|&(_, len)| len < core);
-        let missing = |have: &Tables, (radix, len): (usize, usize)| radix != 0 && have.stages.iter().all(|(at, _)| *at != (radix, len));
-        if core_short || outer.iter().any(|&stage| missing(have, stage)) {
-            let tw = dyn_ntt_table32::<P>(n);
-            if core_short {
-                let (w, wp) = tw.core();
-                have.core = None;
-                have.core = Some((self.table::<P>(&w[..core], &wp[..core])?, core));
-            }
-            for stage in outer {
-                if missing(have, stage) {
-                    let (w, wp) = tw.stage(stage.0, stage.1);
-                    have.stages.push((stage, self.table::<P>(w, wp)?));
-                }
-            }
-        }
-        let table = |&(radix, len): &(usize, usize)| Some((radix, len, have.stages.iter().find(|(at, _)| *at == (radix, len))?.1.clone()));
-        let core = if core >= 2 { have.core.clone() } else { None };
-        Ok((Prime::of::<P>(), Have { core, outer: outer.iter().filter_map(table).collect() }))
     }
 
     fn source(key: &Key) -> String {
         let mut text = format!("{SHADER}\n{}\n", if key.wide { MUL32_WIDE } else { MUL32_HALVES });
         match key.kernel {
             Kernel::Load => load_kernel(&mut text, key),
+            Kernel::Roots => roots_kernel32(&mut text, key),
             Kernel::CoreFwd | Kernel::CoreBwd => core_kernel(&mut text, key),
             Kernel::TileFwd | Kernel::TileBwd => tile_kernel(&mut text, key),
             Kernel::TileMul | Kernel::TileSqr => tile_mul_kernel(&mut text, key),
@@ -2966,6 +3019,22 @@ impl<'g> Job<'g> {
         self.pass64(Key64 { flags, group, ..self.key64(Kernel64::Crt) }, bounds, crt_words64(len_u32, at_u32, crt), (len, 1))
     }
 
+    fn roots32<P: NTTPrime32>(&mut self, half: usize, m: usize, aux_words: &[u32]) -> Result<wgpu::Buffer, Declined> {
+        if half > 0 {
+            u32::try_from(half.checked_mul(2).and_then(|v| v.checked_sub(1)).unwrap_or(usize::MAX))
+                .map_err(|_| too_large(format!("30-bit table of {half} entries exceeds u32")))?;
+        }
+        let bytes = 8 * half as u64;
+        let buffer = self.gpu.ensure(&mut None, bytes, USAGE)?;
+        let aux = self.gpu.write(&mut None, aux_words)?;
+        let prime = Prime::of::<P>();
+        let mut params = prime.params_checked(half, 0, m)?;
+        params[LIMBS] = ((1u64 << 62) / P::P as u64) as u32;
+        let bounds = vec![Bound::whole(buffer.clone(), bytes), Bound::whole(aux, as_bytes(aux_words).len() as u64)];
+        self.pass(self.key(Kernel::Roots), bounds, params, (half, 1))?;
+        Ok(buffer)
+    }
+
     fn passes(&self, n: usize) -> Passes {
         schedule(n.trailing_zeros(), self.layers, self.group, self.columns, self.gpu.limits.max_compute_workgroup_storage_size)
     }
@@ -3355,6 +3424,10 @@ pub(crate) mod reached64 {
     pub(crate) const FIRST: u32 = 8;
     pub(crate) const NONE: u32 = 16;
     pub(crate) const WHOLE_ROW: u32 = 32;
+    pub(crate) const CARRY_ROWS: u32 = 64;
+    pub(crate) const CARRY_OUT: u32 = 128;
+    pub(crate) const CARRY_STRADDLE: u32 = 256;
+    pub(crate) const CARRY_FALLBACK: u32 = 512;
 }
 
 #[cfg(test)]
@@ -3414,10 +3487,10 @@ pub(crate) fn product(sizes: &NttSizes, a: &[u64], b: Option<&[u64]>, out: Out<'
     // Buffers sized by the longest transform, so growing products remake them only as sizes grow.
     let most = sizes.sizes().iter().copied().max().unwrap_or(1) as u64;
     let work = |gpu: &Gpu, state: &mut State, job: &mut Job| {
+        let tables = ensure_tables32(gpu, state, t, sizes)?;
         let ops = Operands::up(gpu, state, a, b, 8 * most, 4 * most)?;
         let mut res = Vec::new();
-        for (slot, (&idx, &n)) in sizes.primes().iter().zip(sizes.sizes()).enumerate() {
-            let (prime, have) = with_ntt_prime(idx, Upload { gpu, have: &mut state.tables[idx], n })?;
+        for (slot, ((prime, have), &n)) in tables.into_iter().zip(sizes.sizes()).enumerate() {
             let x = gpu.ensure(&mut state.points[slot], 4 * n as u64, USAGE)?;
             job.convolution(&x, (&ops.a, a.len()), ops.b(), n, &prime, &have)?;
             res.push((x, n));
@@ -3452,10 +3525,8 @@ pub(crate) fn product_chunked32(
         let base_group = t.device_group.min(max_group(gpu));
         let group = carry_group(base_group, gpu.limits.max_compute_workgroup_storage_size)
             .ok_or_else(|| declined("carrying CRT exceeds the device's workgroup storage"))?;
-        let mut primes = Vec::with_capacity(sizes.cnt);
-        for (&idx, &n) in sizes.primes().iter().zip(sizes.sizes()) {
-            primes.push((n, with_ntt_prime(idx, Upload { gpu, have: &mut state.tables[idx], n })?));
-        }
+        let tables = ensure_tables32(gpu, state, t, sizes)?;
+        let primes: Vec<(usize, (Prime, Have))> = sizes.sizes().iter().copied().zip(tables).collect();
 
         // Upload `short` once; its forward spectrum is built into `b_points` during batch 0
         // (paired with chunk 0's forward passes to read twiddles once) and reused across all chunks.
@@ -3899,7 +3970,7 @@ fn spread(limbs: &[u8], out: [&mut [u64]; 3]) {
 }
 
 // Apply each workgroup's two-limb carry tail from a device carrying CRT pass into `out` and `top`.
-fn apply_carry_tails(out: &mut [u64], top: &mut u64, tails: &[[u8; 8]], group: usize) {
+fn apply_carry_tails_from(out: &mut [u64], top: &mut u64, group: usize, tail: impl Fn(usize) -> (u64, u64)) {
     let len = out.len();
     let groups = len.div_ceil(group);
     let mut add_limb = |idx: usize, v: u64| -> bool {
@@ -3916,7 +3987,7 @@ fn apply_carry_tails(out: &mut [u64], top: &mut u64, tails: &[[u8; 8]], group: u
         }
     };
     for g in 0..groups {
-        let (t0, t1) = (u64::from_le_bytes(tails[2 * g]), u64::from_le_bytes(tails[2 * g + 1]));
+        let (t0, t1) = tail(g);
         let mut i = ((g + 1) * group).min(len);
         let mut carry = add_limb(i, t0) as u64;
         if t1 != 0 || carry != 0 {
@@ -3935,6 +4006,10 @@ fn apply_carry_tails(out: &mut [u64], top: &mut u64, tails: &[[u8; 8]], group: u
             }
         }
     }
+}
+
+fn apply_carry_tails(out: &mut [u64], top: &mut u64, tails: &[[u8; 8]], group: usize) {
+    apply_carry_tails_from(out, top, group, |g| (u64::from_le_bytes(tails[2 * g]), u64::from_le_bytes(tails[2 * g + 1])));
 }
 
 // The CRT's limbs into `out`: apart (lo, mid, hi in turn), or carried on the device (one limb a
@@ -4329,11 +4404,23 @@ impl Rows64 {
         let b = self.narrow();
         let (points, bytes) = (rows * b, 8 * (rows * b) as u64);
         let crt = CRT64.scaled(self.n);
-        let shape = BatchShape { rows, len, b, total: landing.coefficients() };
+        let total = landing.coefficients();
+        let carry_group = match &landing {
+            Landing::Carried { group, .. } => Some(*group as u32),
+            _ => None,
+        };
+        let out_bytes = match carry_group {
+            Some(group) => carried_bytes(points, group),
+            None => 3 * bytes,
+        };
+        let shape = BatchShape { rows, len, b, total };
         let put = |landing: &mut Landing<'_>, res: &mut [Store64; 3], j0: usize, got: &[u8]| landing.put(res, shape, j0, got);
         let host = matches!(res[0], Store64::Host(_));
         let (mut flight, mut gathered) = (None, Vec::with_capacity(if host { points } else { 0 }));
         for (i, j0) in (0..len).step_by(b).enumerate() {
+            if j0 >= total {
+                break;
+            }
             let set = if host { i % 2 } else { 0 };
             let mut job = Job::new(gpu, &self.t);
             let mut batches = Vec::new();
@@ -4358,26 +4445,41 @@ impl Rows64 {
                 }
                 batches.push(batch);
             }
-            let out = gpu.ensure(&mut state.batch_out64[set], 3 * bytes, USAGE)?;
-            let crt_group = job.group64;
-            job.crt64(&batches, &out, points, 0, points, &crt, false, crt_group)?;
+            let out = gpu.ensure(&mut state.batch_out64[set], out_bytes, USAGE)?;
+            let (carry, crt_group) = match carry_group {
+                Some(group) => (true, group),
+                None => (false, job.group64),
+            };
+            job.crt64(&batches, &out, points, 0, points, &crt, carry, crt_group)?;
             if !host {
-                let mapped = job.submit(state, &out, 3 * bytes)?;
-                read(&mapped, 3 * bytes, |got| put(&mut landing, res, j0, got))?;
+                let mapped = job.submit(state, &out, out_bytes)?;
+                read(&mapped, out_bytes, |got| put(&mut landing, res, j0, got))?;
                 continue;
             }
-            let next = job.launch(state, &[Bound::whole(out, 3 * bytes)], set)?;
+            let next = job.launch(state, &[Bound::whole(out, out_bytes)], set)?;
             hand64(&mut flight, Some((next, j0)), gpu, |got, at| put(&mut landing, res, at, got))?;
         }
-        hand64(&mut flight, None, gpu, |got, at| put(&mut landing, res, at, got))
+        hand64(&mut flight, None, gpu, |got, at| put(&mut landing, res, at, got))?;
+        if let Landing::Carried { out, top, group, tails } = landing {
+            *top = 0;
+            apply_carry_tails_from(out, top, group, |g| (tails[g][0], tails[g][1]));
+        }
+        Ok(())
     }
 }
 
-// Where `finish` leaves each batch's limbs: apart, or lo into the product's limbs and mid and hi over
-// the first two primes' residues out of core (each batch writes only words it read).
+// Where `finish` leaves each batch's limbs: apart, lo into the product's limbs with mid and hi
+// over the first two primes' residues out of core (each batch writes only words it read), or
+// carried directly on the device with per-workgroup two-limb tails stitched after all batches land.
 enum Landing<'a> {
     Apart([&'a mut [u64]; 3]),
     Over(&'a mut [u64]),
+    Carried {
+        out: &'a mut [u64],
+        top: &'a mut u64,
+        group: usize,
+        tails: Vec<[u64; 2]>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -4392,11 +4494,51 @@ impl Landing<'_> {
     fn coefficients(&self) -> usize {
         match self {
             Landing::Apart([lo, ..]) | Landing::Over(lo) => lo.len(),
+            Landing::Carried { out, .. } => out.len(),
         }
     }
 
     fn put(&mut self, res: &mut [Store64; 3], BatchShape { rows, len, b, total }: BatchShape, j0: usize, got: &[u8]) {
         let points = rows * b;
+        if let Landing::Carried { out, group, tails, .. } = self {
+            let group = *group;
+            debug_assert!(b >= group && b.is_multiple_of(group));
+            debug_assert!(len.is_multiple_of(group) && j0.is_multiple_of(group));
+            let wgs_per_row = b / group;
+            let raw = got[..8 * points].as_chunks::<8>().0;
+            let batch_tails = got[8 * points..8 * (points + 2 * (points / group))].as_chunks::<8>().0;
+            for r in 0..rows {
+                let row_c0 = r * len + j0;
+                if row_c0 >= total {
+                    break;
+                }
+                let row_count = b.min(total - row_c0);
+                let row_base = r * b;
+                as_bytes_mut(&mut out[row_c0..row_c0 + row_count]).copy_from_slice(&got[8 * row_base..8 * (row_base + row_count)]);
+                let full_wgs = row_count / group;
+                let wg0 = r * wgs_per_row;
+                let gw0 = row_c0 / group;
+                for w in 0..full_wgs {
+                    let wg = wg0 + w;
+                    tails[gw0 + w] = [u64::from_le_bytes(batch_tails[2 * wg]), u64::from_le_bytes(batch_tails[2 * wg + 1])];
+                }
+                let rem = row_count - full_wgs * group;
+                if rem > 0 {
+                    #[cfg(test)]
+                    reach64(reached64::CARRY_STRADDLE);
+                    let wg = wg0 + full_wgs;
+                    let base = wg * group;
+                    let carry0 = u64::from_le_bytes(raw[base + rem]);
+                    let carry1 = if rem + 1 < group {
+                        u64::from_le_bytes(raw[base + rem + 1])
+                    } else {
+                        u64::from_le_bytes(batch_tails[2 * wg])
+                    };
+                    tails[gw0 + full_wgs] = [carry0, carry1];
+                }
+            }
+            return;
+        }
         for k in 0..3 {
             let limb: &mut [u64] = match (&mut *self, k) {
                 (Landing::Apart(limbs), k) => limbs[k],
@@ -4405,6 +4547,7 @@ impl Landing<'_> {
                     Store64::Host(words) => words,
                     Store64::Device(_) => unreachable!("limbs over residues the host does not hold"),
                 },
+                (Landing::Carried { .. }, _) => unreachable!(),
             };
             for r in 0..rows {
                 let c0 = r * len + j0;
@@ -4429,15 +4572,28 @@ fn hand64<T>(flight: &mut Option<(InFlight64, T)>, next: Option<(InFlight64, T)>
 
 // A 60-bit product on rows, on the device or out of core in `scratch`. Limbs go up a batch at a time
 // and load in the batch's first pass (out of core with 6n words of scratch, once for all three primes).
-// Then each prime's rows, then `finish`. Carried, mid and hi wait in the scratch for the carry.
+// Then each prime's rows, then `finish`. Carried products run carrying CRT directly on the device
+// whenever a batch's per-row width is a multiple of the carrying CRT workgroup; otherwise mid and hi
+// wait in the scratch for the host carry.
 fn product_rows64(rows: &Rows64, a: &[u64], b: Option<&[u64]>, mut out: Out<'_>, scratch: &mut [u64], out_of_core: bool) -> Result<(), Declined> {
     #[cfg(test)]
     PIECE64.set(rows.piece());
     let n = rows.n;
     let len = out.coefficients();
     let hi_at = if out_of_core { n } else { len };
-    assert!(scratch.len() >= hi_at + len, "a 60-bit product's scratch is too short for its limbs");
+    let mut carried = false;
     stream(|gpu, state| {
+        let b_cols = rows.narrow();
+        let base_group = rows.t.device_group64.min(max_group(gpu));
+        let carry_g = matches!(out, Out::Carried(..))
+            .then(|| carry_group(base_group, gpu.limits.max_compute_workgroup_storage_size))
+            .flatten()
+            .filter(|&g| b_cols >= g as usize && b_cols.is_multiple_of(g as usize));
+        if out_of_core {
+            assert!(scratch.len() >= 3 * n + if b.is_some() { n } else { 0 }, "a 60-bit product's scratch is too short to hold it out of core");
+        } else if matches!(out, Out::Carried(..)) && carry_g.is_none() {
+            assert!(scratch.len() >= 2 * len, "a 60-bit product's scratch is too short for its limbs");
+        }
         let tables = [rows.column_table::<Q1>(gpu, state, 0)?, rows.column_table::<Q2>(gpu, state, 1)?, rows.column_table::<Q3>(gpu, state, 2)?];
         let words = primes_words64();
         let column = |p: usize| tables[p].as_ref().map(|table| (words[p], table));
@@ -4504,37 +4660,158 @@ fn product_rows64(rows: &Rows64, a: &[u64], b: Option<&[u64]>, mut out: Out<'_>,
                 _ => rows.rows::<Q3>(gpu, state, x, y, limbs),
             }?;
         }
-        let landing = match (&mut out, spare) {
-            (Out::Split([lo, mid, hi]), _) => Landing::Apart([&mut **lo, &mut **mid, &mut **hi]),
-            (Out::Carried(limbs, _), Some(spare)) => {
+        let landing = match (&mut out, carry_g, spare) {
+            (Out::Split([lo, mid, hi]), ..) => Landing::Apart([&mut **lo, &mut **mid, &mut **hi]),
+            (Out::Carried(limbs, top), Some(group), _) => {
+                #[cfg(test)]
+                reach64(if out_of_core { reached64::CARRY_OUT } else { reached64::CARRY_ROWS });
+                carried = true;
+                let group = group as usize;
+                Landing::Carried { out: &mut limbs[..len], top, group, tails: vec![[0; 2]; len.div_ceil(group)] }
+            }
+            (Out::Carried(limbs, _), None, Some(spare)) => {
+                #[cfg(test)]
+                reach64(reached64::CARRY_FALLBACK);
                 let (mid, rest) = spare.split_at_mut(len);
                 Landing::Apart([&mut limbs[..len], mid, &mut rest[..len]])
             }
-            (Out::Carried(limbs, _), None) => Landing::Over(&mut limbs[..len]),
+            (Out::Carried(limbs, _), None, None) => {
+                #[cfg(test)]
+                reach64(reached64::CARRY_FALLBACK);
+                Landing::Over(&mut limbs[..len])
+            }
         };
         rows.finish(gpu, state, &mut xs, [column(0), column(1), column(2)], landing)
     })?;
-    if let Out::Carried(limbs, top) = out {
-        let (mut carry, mid, hi) = (Carry::default(), &scratch[..len], &scratch[hi_at..hi_at + len]);
-        for (limb, (&mid, &hi)) in limbs.iter_mut().zip(mid.iter().zip(hi)) {
-            *limb = carry.step([*limb, mid, hi]);
+    if !carried {
+        if let Out::Carried(limbs, top) = out {
+            let (mut carry, mid, hi) = (Carry::default(), &scratch[..len], &scratch[hi_at..hi_at + len]);
+            for (limb, (&mid, &hi)) in limbs.iter_mut().zip(mid.iter().zip(hi)) {
+                *limb = carry.step([*limb, mid, hi]);
+            }
+            *top = carry.top();
         }
-        *top = carry.top();
     }
     Ok(())
 }
 
-struct Upload<'a> {
-    gpu: &'a Gpu,
-    have: &'a mut Tables,
+struct PendingTable32 {
+    idx: usize,
+    core: Option<(wgpu::Buffer, usize)>,
+    stages: Vec<((usize, usize), wgpu::Buffer)>,
+}
+
+fn have_tables32(have: &Tables, n: usize) -> Option<Have> {
+    let (outer, core) = stages(n);
+    if core >= 2 && have.core.as_ref().is_none_or(|&(_, len)| len < core) {
+        return None;
+    }
+    let mut stage_bufs = Vec::new();
+    for &(radix, len) in &outer {
+        if radix != 0 {
+            let (_, buf) = have.stages.iter().find(|(at, _)| *at == (radix, len))?;
+            stage_bufs.push((radix, len, buf.clone()));
+        }
+    }
+    let core = if core >= 2 { have.core.clone() } else { None };
+    Some(Have { core, outer: stage_bufs })
+}
+
+fn plan_table32<P: NTTPrime32>(job: &mut Job, have: &Tables, n: usize) -> Result<PendingTable32, Declined> {
+    let (outer, core) = stages(n);
+    let new_core = if core >= 2 && have.core.as_ref().is_none_or(|&(_, len)| len < core) {
+        let k = core.trailing_zeros() as usize;
+        let mut aux = Vec::with_capacity(2 * (k + 1));
+        for m in 0..=k {
+            let r = ntt_root32::<P>(1usize << m);
+            aux.push(r);
+            aux.push(shoup_pre(r, P::P));
+        }
+        Some((job.roots32::<P>(core, 0, &aux)?, core))
+    } else {
+        None
+    };
+    let mut new_stages = Vec::new();
+    for (radix, len) in outer {
+        if radix != 0 && have.stages.iter().all(|(at, _)| *at != (radix, len)) && new_stages.iter().all(|(at, _)| *at != (radix, len)) {
+            let m = len / radix;
+            let count = legs(radix, len);
+            let max_exp = (radix - 1) * m.saturating_sub(1);
+            let bits = if max_exp == 0 { 1 } else { (usize::BITS - max_exp.leading_zeros()) as usize };
+            let mut aux = Vec::with_capacity(2 * bits);
+            let mut sq = ntt_root32::<P>(len);
+            for _ in 0..bits {
+                aux.push(sq);
+                aux.push(shoup_pre(sq, P::P));
+                sq = mod_mul32(sq, sq, P::P);
+            }
+            new_stages.push(((radix, len), job.roots32::<P>(count, m, &aux)?));
+        }
+    }
+    Ok(PendingTable32 { idx: P::IDX, core: new_core, stages: new_stages })
+}
+
+struct PlanTable<'a, 'g> {
+    job: &'a mut Job<'g>,
+    have: &'a Tables,
     n: usize,
 }
 
-impl NTTPrimeFn for Upload<'_> {
-    type Out = Result<(Prime, Have), Declined>;
+impl NTTPrimeFn for PlanTable<'_, '_> {
+    type Out = Result<PendingTable32, Declined>;
     fn call<P: NTTPrime32>(self) -> Self::Out {
-        self.gpu.tables::<P>(self.have, self.n)
+        plan_table32::<P>(self.job, self.have, self.n)
     }
+}
+
+fn commit_table32(state: &mut State, built: PendingTable32) {
+    if built.core.is_none() && built.stages.is_empty() {
+        return;
+    }
+    let slot = &mut state.tables[built.idx];
+    let prev_stages = slot.stages.len();
+    let prev_core = if let Some(core) = built.core { slot.core.replace(core) } else { slot.core.clone() };
+    state.pending_tables.push(Table32Undo { idx: built.idx, prev_core, prev_stages });
+    slot.stages.extend(built.stages);
+}
+
+fn ensure_tables32(gpu: &Gpu, state: &mut State, t: &Tuning, sizes: &NttSizes) -> Result<Vec<(Prime, Have)>, Declined> {
+    let all_cached = sizes.primes().iter().zip(sizes.sizes()).all(|(&idx, &n)| have_tables32(&state.tables[idx], n).is_some());
+    if !all_cached {
+        let mut job = Job::new(gpu, t);
+        let mut pending = Vec::new();
+        for (&idx, &n) in sizes.primes().iter().zip(sizes.sizes()) {
+            if have_tables32(&state.tables[idx], n).is_none() {
+                pending.push(with_ntt_prime(idx, PlanTable { job: &mut job, have: &state.tables[idx], n })?);
+            }
+        }
+        if !job.steps.is_empty() {
+            job.send(state)?;
+        }
+        for built in pending {
+            commit_table32(state, built);
+        }
+    }
+    Ok(sizes
+        .primes()
+        .iter()
+        .zip(sizes.sizes())
+        .map(|(&idx, &n)| (with_ntt_prime(idx, PrimeOf), have_tables32(&state.tables[idx], n).expect("tables were just built")))
+        .collect())
+}
+
+#[cfg(test)]
+fn ensure_table32<P: NTTPrime32>(gpu: &Gpu, state: &mut State, t: &Tuning, n: usize) -> Result<(Prime, Have), Declined> {
+    if let Some(have) = have_tables32(&state.tables[P::IDX], n) {
+        return Ok((Prime::of::<P>(), have));
+    }
+    let mut job = Job::new(gpu, t);
+    let built = plan_table32::<P>(&mut job, &state.tables[P::IDX], n)?;
+    if !job.steps.is_empty() {
+        job.send(state)?;
+    }
+    commit_table32(state, built);
+    Ok((Prime::of::<P>(), have_tables32(&state.tables[P::IDX], n).expect("table was just built")))
 }
 
 // Spectra on the device: buffers the caller holds, and each call one submission the host does not wait
@@ -4587,10 +4864,10 @@ impl NTTPrimeFn for PrimeOf {
 pub(crate) fn spectrum_forward32(sizes: &NttSizes, x: &[u64], s: &DeviceSpectrum, t: &Tuning) -> Result<(), Declined> {
     let most = sizes.sizes().iter().copied().max().unwrap_or(1) as u64;
     stream(|gpu, state| {
+        let tables = ensure_tables32(gpu, state, t, sizes)?;
         let (turn, limbs) = spectrum_limbs(gpu, state, x, 8 * most)?;
         let mut job = Job::new(gpu, t);
-        for (buffer, (&idx, &n)) in s.buffers.iter().zip(sizes.primes().iter().zip(sizes.sizes())) {
-            let (prime, have) = with_ntt_prime(idx, Upload { gpu, have: &mut state.tables[idx], n })?;
+        for (buffer, ((prime, have), &n)) in s.buffers.iter().zip(tables.into_iter().zip(sizes.sizes())) {
             let limbs = (Bound::whole(limbs.clone(), 8 * x.len() as u64), x.len());
             job.forward(&[(Bound::whole(buffer.clone(), 4 * n as u64), limbs)], n, &prime, &have, false)?;
         }
@@ -5108,9 +5385,9 @@ pub(crate) fn spectrum_times64(n: usize, acc: &DeviceSpectrum, y: Option<&Device
 pub(crate) fn spectrum_invert32(sizes: &NttSizes, s: &DeviceSpectrum, crt: &ScaledCrt32, from: usize, out: [&mut [u64]; 3], t: &Tuning) -> Result<(), Declined> {
     let len = out[0].len();
     let work = |gpu: &Gpu, state: &mut State, job: &mut Job| {
+        let tables = ensure_tables32(gpu, state, t, sizes)?;
         let mut res = Vec::new();
-        for (buffer, (&idx, &n)) in s.buffers.iter().zip(sizes.primes().iter().zip(sizes.sizes())) {
-            let (prime, have) = with_ntt_prime(idx, Upload { gpu, have: &mut state.tables[idx], n })?;
+        for (buffer, ((prime, have), &n)) in s.buffers.iter().zip(tables.into_iter().zip(sizes.sizes())) {
             job.network(&Bound::whole(buffer.clone(), 4 * n as u64), n, &prime, &have, true, false)?;
             res.push((buffer.clone(), n));
         }
@@ -5175,7 +5452,7 @@ pub(crate) fn transform<P: NTTPrime32, D: super::twiddles::NTTDir>(buf: &mut [u3
     let n = buf.len();
     let input = buf.to_vec();
     let work = |gpu: &Gpu, state: &mut State, job: &mut Job| {
-        let (prime, have) = gpu.tables::<P>(&mut state.tables[P::IDX], n)?;
+        let (prime, have) = ensure_table32::<P>(gpu, state, t, n)?;
         let x = gpu.upload(&mut state.points[0], &input, 0)?;
         job.transform(&x, n, &prime, &have, D::INV)?;
         Ok(x)
@@ -5188,13 +5465,54 @@ pub(crate) fn transform<P: NTTPrime32, D: super::twiddles::NTTDir>(buf: &mut [u3
 pub(crate) fn convolution<P: NTTPrime32>(a: &[u64], b: Option<&[u64]>, res: &mut [u32], t: &Tuning) -> Result<(), Declined> {
     let n = res.len();
     let work = |gpu: &Gpu, state: &mut State, job: &mut Job| {
-        let (prime, have) = gpu.tables::<P>(&mut state.tables[P::IDX], n)?;
+        let (prime, have) = ensure_table32::<P>(gpu, state, t, n)?;
         let x = gpu.ensure(&mut state.points[0], 4 * n as u64, USAGE)?;
         let ops = Operands::up(gpu, state, a, b, 0, 4 * n as u64)?;
         job.convolution(&x, (&ops.a, a.len()), ops.b(), n, &prime, &have)?;
         Ok(x)
     };
     run(t, 4 * n as u64, work, |words| as_bytes_mut(res).copy_from_slice(words))
+}
+
+/// Build fresh 30-bit core and outer stage tables on the device (`roots_kernel32`) for `n` points
+/// mod P, returning `(core_words, outer_stage_words)` with `[w..., wp...]` per table.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn table32<P: NTTPrime32>(n: usize, t: &Tuning) -> Result<(Option<Vec<u32>>, Vec<((usize, usize), Vec<u32>)>), Declined> {
+    let mut core_out = None;
+    let mut stages_out = Vec::new();
+    stream(|gpu, state| {
+        let empty = Tables::default();
+        let mut job = Job::new(gpu, t);
+        let built = plan_table32::<P>(&mut job, &empty, n)?;
+        if !job.steps.is_empty() {
+            job.submit_wait(state)?;
+        }
+        let mut read_buf = |buf: &wgpu::Buffer, words: usize| -> Result<Vec<u32>, Declined> {
+            let bytes = 4 * words as u64;
+            let mut got = vec![0u32; words];
+            let staging = gpu.ensure(&mut state.staging, bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST)?;
+            let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            encoder.copy_buffer_to_buffer(buf, 0, &staging, 0, bytes);
+            gpu.queue.submit([encoder.finish()]);
+            let (sent, mapped) = std::sync::mpsc::channel();
+            staging.slice(..bytes).map_async(wgpu::MapMode::Read, move |r| {
+                let _ = sent.send(r);
+            });
+            gpu.waited(&staging, wgpu::PollType::wait_indefinitely(), &mapped)?;
+            read(&staging, bytes, |bytes| as_bytes_mut(&mut got).copy_from_slice(bytes))?;
+            Ok(got)
+        };
+        if let Some((buf, core)) = built.core {
+            core_out = Some(read_buf(&buf, 2 * core)?);
+        }
+        for (stage, buf) in built.stages {
+            let count = legs(stage.0, stage.1);
+            stages_out.push((stage, read_buf(&buf, 2 * count)?));
+        }
+        Ok(())
+    })?;
+    Ok((core_out, stages_out))
 }
 
 /// Operation `op` of the probe (`gpu.wgsl`) on each case of four words, mod P: two words a case,
@@ -5321,4 +5639,35 @@ pub(crate) fn rows64_chunk_empty_check(n: usize, most: usize, t: &Tuning) -> Res
     assert_eq!(words.len(), 4);
     assert_eq!([words[0].0, words[1].0, words[2].0, words[3].0], [SENT64, FIRST64, LIMB0_64, LIMB0_64 + 1]);
     Ok((rows.split.rows, rows.batch, [words[0].1, words[1].1, words[2].1, words[3].1]))
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn product_rows64_direct(n: usize, cap: usize, a: &[u64], b: Option<&[u64]>, out: &mut [u64], top: &mut u64, scratch: &mut [u64], out_of_core: bool, t: &Tuning) -> Result<(), Declined> {
+    let rows = Rows64::new(n, t, cap);
+    product_rows64(&rows, a, b, Out::Carried(out, top), scratch, out_of_core)
+}
+
+#[cfg(test)]
+pub(crate) fn tables32_rollback_check(sizes: &NttSizes, t: &Tuning) -> Result<(usize, bool), Declined> {
+    type Table32Snap = Vec<(Option<usize>, Vec<(usize, usize)>)>;
+    let gpu = device()?;
+    let snap = |state: &State| -> Table32Snap {
+        state
+            .tables
+            .iter()
+            .map(|tbl| (tbl.core.as_ref().map(|&(_, len)| len), tbl.stages.iter().map(|&(k, _)| k).collect()))
+            .collect()
+    };
+    let before = snap(&gpu.state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut mutated = 0usize;
+    let err = stream(|gpu, state| {
+        let _ = ensure_tables32(gpu, state, t, sizes)?;
+        mutated = state.pending_tables.len();
+        Err(declined("simulated scope failure after ensure_tables32"))
+    });
+    assert!(err.is_err(), "simulated scope failure must decline");
+    let state = gpu.state.lock().unwrap_or_else(|e| e.into_inner());
+    let restored = snap(&state) == before && state.pending_tables.is_empty();
+    Ok((mutated, restored))
 }

@@ -291,6 +291,10 @@ pub(crate) trait Lanes: Copy {
     fn half_sub(self, _rhs: Self) -> Self {
         unreachable!("this target's policy takes no half differences")
     }
+    #[inline(always)]
+    fn shr1(self) -> Self {
+        self.mul_hi(Self::splat(1 << 31))
+    }
     fn all_lt(self, bound: u32) -> bool;
     // For a layer with halves of H < N points: two vectors to every block's first and second halves,
     // and back.
@@ -543,6 +547,10 @@ impl Lanes for u32 {
         ((self as i32 as i64 - rhs as i32 as i64) >> 1) as u32
     }
     #[inline(always)]
+    fn shr1(self) -> Self {
+        self >> 1
+    }
+    #[inline(always)]
     fn all_lt(self, bound: u32) -> bool {
         self < bound
     }
@@ -631,6 +639,10 @@ impl Lanes for Neon {
             let half = vhsubq_s32(vreinterpretq_s32_u32(self.0), vreinterpretq_s32_u32(rhs.0));
             Neon(vreinterpretq_u32_s32(half))
         }
+    }
+    #[inline(always)]
+    fn shr1(self) -> Self {
+        unsafe { Neon(core::arch::aarch64::vshrq_n_u32::<1>(self.0)) }
     }
     #[inline(always)]
     fn prefetch(ptr: *const u32) {
@@ -1726,13 +1738,40 @@ pub(crate) trait Lanes64: Copy {
     fn vsub(self, rhs: Self) -> Self;
     // Each lane under 2kp brought under kp (kp at most 2^63), by the difference's sign.
     fn under(self, kp: Self) -> Self;
+    // Each lane brought under kp for any u64 `self` and `kp` (used for 16p > 2^63).
+    #[inline(always)]
+    fn under_any(self, kp: Self) -> Self {
+        self.under(kp)
+    }
     fn mul_lo(self, rhs: Self) -> Self;
     fn mul_hi(self, rhs: Self) -> Self;
+    // Product with a 60-bit prime `p = 1 + ph * 2^32` (`0 < ph = p >> 32 < 2^32 - 1`).
+    #[inline(always)]
+    fn mul_lo_p(self, p: Self) -> Self {
+        self.mul_lo(p)
+    }
+    #[inline(always)]
+    fn mul_hi_p(self, p: Self) -> Self {
+        self.mul_hi(p)
+    }
+    // `self - q.mul_lo_p(p)`: kept separate so AVX2 does not fold `-(q * p)` into `q * (-p)`.
+    #[inline(always)]
+    fn sub_mul_lo_p(self, q: Self, p: Self) -> Self {
+        self.vsub(q.mul_lo_p(p))
+    }
+    // `self - m.mul_hi_p(p)`: kept separate so AVX2 does not fold `-(xh * ph)` into `xh * (-ph)`.
+    #[inline(always)]
+    fn sub_mul_hi_p(self, m: Self, p: Self) -> Self {
+        self.vsub(m.mul_hi_p(p))
+    }
     // Words in turn taken apart: lane j of vector k is word 2 j + k (4 j + k).
     unsafe fn load2(src: *const u64) -> [Self; 2];
+    unsafe fn store2(x: [Self; 2], dst: *mut u64);
     unsafe fn load4(src: *const u64) -> [Self; 4];
     unsafe fn store4(x: [Self; 4], dst: *mut u64);
     fn reverse(self) -> Self;
+    // Shoup second word `floor(self * 2^64 / Q::PRIME)` for `self < Q::PRIME`.
+    fn shoup_q<Q: Prime64>(self) -> Self;
     // Each lane under 16p brought under 2p.
     #[inline(always)]
     fn settled<Q: Prime64>(self) -> Self {
@@ -1750,7 +1789,7 @@ pub(crate) const MAX_LANES64: usize = 8;
 
 #[inline(always)]
 pub(crate) fn shoup_on<V: Lanes64>(x: V, [w, wq]: [V; 2], p: V) -> V {
-    x.mul_lo(w).vsub(x.mul_hi(wq).mul_lo(p))
+    x.mul_lo(w).sub_mul_lo_p(x.mul_hi(wq), p)
 }
 
 #[inline(always)]
@@ -1803,6 +1842,10 @@ impl Lanes64 for u64 {
         [*src, *src.add(1)]
     }
     #[inline(always)]
+    unsafe fn store2(x: [Self; 2], dst: *mut u64) {
+        (*dst, *dst.add(1)) = (x[0], x[1]);
+    }
+    #[inline(always)]
     unsafe fn load4(src: *const u64) -> [Self; 4] {
         [*src, *src.add(1), *src.add(2), *src.add(3)]
     }
@@ -1813,6 +1856,10 @@ impl Lanes64 for u64 {
     #[inline(always)]
     fn reverse(self) -> Self {
         self
+    }
+    #[inline(always)]
+    fn shoup_q<Q: Prime64>(self) -> Self {
+        shoup_of64::<Q>(self)[1]
     }
     #[inline(always)]
     fn settled<Q: Prime64>(self) -> Self {
@@ -1861,6 +1908,16 @@ impl Lanes64 for Avx2x64 {
         }
     }
     #[inline(always)]
+    fn under_any(self, kp: Self) -> Self {
+        use core::arch::x86_64::*;
+        unsafe {
+            let sign = _mm256_set1_epi64x(i64::MIN);
+            let lt = _mm256_cmpgt_epi64(_mm256_xor_si256(kp.0, sign), _mm256_xor_si256(self.0, sign));
+            let d = _mm256_sub_epi64(self.0, kp.0);
+            Avx2x64(_mm256_castpd_si256(_mm256_blendv_pd(_mm256_castsi256_pd(d), _mm256_castsi256_pd(self.0), _mm256_castsi256_pd(lt))))
+        }
+    }
+    #[inline(always)]
     fn mul_lo(self, rhs: Self) -> Self {
         use core::arch::x86_64::*;
         unsafe {
@@ -1883,6 +1940,48 @@ impl Lanes64 for Avx2x64 {
         }
     }
     #[inline(always)]
+    fn mul_lo_p(self, p: Self) -> Self {
+        use core::arch::x86_64::*;
+        unsafe {
+            let ph = _mm256_srli_epi64::<32>(p.0);
+            let xh = _mm256_srli_epi64::<32>(self.0);
+            let hi = _mm256_add_epi64(xh, _mm256_mul_epu32(self.0, ph));
+            Avx2x64(_mm256_blend_epi32::<0xaa>(self.0, _mm256_slli_epi64::<32>(hi)))
+        }
+    }
+    #[inline(always)]
+    fn mul_hi_p(self, p: Self) -> Self {
+        use core::arch::x86_64::*;
+        unsafe {
+            let ph = _mm256_srli_epi64::<32>(p.0);
+            let xh = _mm256_srli_epi64::<32>(self.0);
+            let mid = _mm256_add_epi64(xh, _mm256_mul_epu32(self.0, ph));
+            Avx2x64(_mm256_add_epi64(_mm256_mul_epu32(xh, ph), _mm256_srli_epi64::<32>(mid)))
+        }
+    }
+    #[inline(always)]
+    fn sub_mul_lo_p(self, q: Self, p: Self) -> Self {
+        use core::arch::x86_64::*;
+        unsafe {
+            let ph = _mm256_srli_epi64::<32>(p.0);
+            let t = _mm256_sub_epi64(self.0, q.0);
+            Avx2x64(_mm256_sub_epi64(t, _mm256_slli_epi64::<32>(_mm256_mul_epu32(q.0, ph))))
+        }
+    }
+    #[inline(always)]
+    fn sub_mul_hi_p(self, m: Self, p: Self) -> Self {
+        use core::arch::x86_64::*;
+        unsafe {
+            let ph = _mm256_srli_epi64::<32>(p.0);
+            let xh = _mm256_srli_epi64::<32>(m.0);
+            let mid = _mm256_add_epi64(xh, _mm256_mul_epu32(m.0, ph));
+            let neg_ph = _mm256_sub_epi64(_mm256_set1_epi64x(1i64 << 32), ph);
+            let t = _mm256_sub_epi64(self.0, _mm256_srli_epi64::<32>(mid));
+            let t = _mm256_add_epi64(t, _mm256_mul_epu32(xh, neg_ph));
+            Avx2x64(_mm256_sub_epi64(t, _mm256_slli_epi64::<32>(xh)))
+        }
+    }
+    #[inline(always)]
     unsafe fn load2(src: *const u64) -> [Self; 2] {
         use core::arch::x86_64::*;
         let (v0, v1) = (Self::load(src).0, Self::load(src.add(4)).0);
@@ -1890,6 +1989,13 @@ impl Lanes64 for Avx2x64 {
             Avx2x64(_mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_unpacklo_epi64(v0, v1))),
             Avx2x64(_mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_unpackhi_epi64(v0, v1))),
         ]
+    }
+    #[inline(always)]
+    unsafe fn store2([a, b]: [Self; 2], dst: *mut u64) {
+        use core::arch::x86_64::*;
+        let (lo, hi) = (_mm256_unpacklo_epi64(a.0, b.0), _mm256_unpackhi_epi64(a.0, b.0));
+        Avx2x64(_mm256_permute2x128_si256::<0x20>(lo, hi)).store(dst);
+        Avx2x64(_mm256_permute2x128_si256::<0x31>(lo, hi)).store(dst.add(4));
     }
     #[inline(always)]
     unsafe fn load4(src: *const u64) -> [Self; 4] {
@@ -1905,6 +2011,34 @@ impl Lanes64 for Avx2x64 {
     #[inline(always)]
     fn reverse(self) -> Self {
         unsafe { Avx2x64(core::arch::x86_64::_mm256_permute4x64_epi64::<0b00_01_10_11>(self.0)) }
+    }
+    #[inline(always)]
+    fn shoup_q<Q: Prime64>(self) -> Self {
+        use core::arch::x86_64::*;
+        unsafe {
+            let (a, f, low) = (self.0, _mm256_set1_epi64x(Q::F as i64), _mm256_set1_epi64x(0xffff_ffff));
+            let (ah, fh) = (_mm256_srli_epi64::<32>(a), _mm256_srli_epi64::<32>(f));
+            let (ll, lh) = (_mm256_mul_epu32(a, f), _mm256_mul_epu32(a, fh));
+            let (hl, hh) = (_mm256_mul_epu32(ah, f), _mm256_mul_epu32(ah, fh));
+            let mid = _mm256_add_epi64(_mm256_srli_epi64::<32>(ll), _mm256_add_epi64(_mm256_and_si256(lh, low), _mm256_and_si256(hl, low)));
+            let carried = _mm256_add_epi64(_mm256_srli_epi64::<32>(lh), _mm256_srli_epi64::<32>(hl));
+            let hi = _mm256_add_epi64(_mm256_add_epi64(hh, carried), _mm256_srli_epi64::<32>(mid));
+            let lo59 = _mm256_and_si256(_mm256_srli_epi64::<27>(mid), _mm256_set1_epi64x(31));
+            let q = _mm256_or_si256(_mm256_slli_epi64::<5>(hi), lo59);
+            let p = _mm256_set1_epi64x(Q::PRIME as i64);
+            let ph = _mm256_set1_epi64x((Q::PRIME >> 32) as i64);
+            // Assemble `q * p = q_lo + ((q_hi + q_lo * ph) << 32)` with `vpblendd` so LLVM keeps
+            // one `vpmuludq` instead of folding `-(q * p)` into a 3-`vpmuludq` general multiply.
+            let q_hi = _mm256_srli_epi64::<27>(hi);
+            let t = _mm256_add_epi64(q_hi, _mm256_mul_epu32(q, ph));
+            let qp = _mm256_blend_epi32::<0xaa>(q, _mm256_slli_epi64::<32>(t));
+            let left = _mm256_sub_epi64(_mm256_setzero_si256(), qp);
+            let d1 = _mm256_sub_epi64(left, p);
+            let d2 = _mm256_sub_epi64(d1, p);
+            let b1 = _mm256_srli_epi64::<63>(d1);
+            let b2 = _mm256_srli_epi64::<63>(d2);
+            Avx2x64(_mm256_sub_epi64(_mm256_add_epi64(q, _mm256_set1_epi64x(2)), _mm256_add_epi64(b1, b2)))
+        }
     }
 }
 
@@ -1978,9 +2112,24 @@ impl Lanes64 for Avx512x64 {
         }
     }
     #[inline(always)]
+    fn mul_hi_p(self, p: Self) -> Self {
+        use core::arch::x86_64::*;
+        unsafe {
+            let ph = _mm512_srli_epi64::<32>(p.0);
+            let xh = _mm512_srli_epi64::<32>(self.0);
+            let mid = _mm512_add_epi64(xh, _mm512_mul_epu32(self.0, ph));
+            Avx512x64(_mm512_add_epi64(_mm512_mul_epu32(xh, ph), _mm512_srli_epi64::<32>(mid)))
+        }
+    }
+    #[inline(always)]
     unsafe fn load2(src: *const u64) -> [Self; 2] {
         let (v0, v1) = (Self::load(src), Self::load(src.add(8)));
         [Self::pick(v0, &PICK64.evens, v1), Self::pick(v0, &PICK64.odds, v1)]
+    }
+    #[inline(always)]
+    unsafe fn store2([a, b]: [Self; 2], dst: *mut u64) {
+        Self::pick(a, &PICK64.turn_low, b).store(dst);
+        Self::pick(a, &PICK64.turn_high, b).store(dst.add(8));
     }
     #[inline(always)]
     unsafe fn load4(src: *const u64) -> [Self; 4] {
@@ -2006,6 +2155,27 @@ impl Lanes64 for Avx512x64 {
     #[inline(always)]
     fn reverse(self) -> Self {
         unsafe { Self::pick(self, &PICK64.reversed, self) }
+    }
+    #[inline(always)]
+    fn shoup_q<Q: Prime64>(self) -> Self {
+        use core::arch::x86_64::*;
+        unsafe {
+            let (a, f, low) = (self.0, _mm512_set1_epi64(Q::F as i64), _mm512_set1_epi64(0xffff_ffff));
+            let (ah, fh) = (_mm512_srli_epi64::<32>(a), _mm512_srli_epi64::<32>(f));
+            let (ll, lh) = (_mm512_mul_epu32(a, f), _mm512_mul_epu32(a, fh));
+            let (hl, hh) = (_mm512_mul_epu32(ah, f), _mm512_mul_epu32(ah, fh));
+            let mid = _mm512_add_epi64(_mm512_srli_epi64::<32>(ll), _mm512_add_epi64(_mm512_and_si512(lh, low), _mm512_and_si512(hl, low)));
+            let carried = _mm512_add_epi64(_mm512_srli_epi64::<32>(lh), _mm512_srli_epi64::<32>(hl));
+            let hi = _mm512_add_epi64(_mm512_add_epi64(hh, carried), _mm512_srli_epi64::<32>(mid));
+            let lo59 = _mm512_and_si512(_mm512_srli_epi64::<27>(mid), _mm512_set1_epi64(31));
+            let q = Avx512x64(_mm512_or_si512(_mm512_slli_epi64::<5>(hi), lo59));
+            let p = Self::splat(Q::PRIME);
+            let d1 = Self::splat(0u64.wrapping_sub(Q::PRIME)).sub_mul_lo_p(q, p);
+            let d2 = d1.vsub(p);
+            let b1 = _mm512_srli_epi64::<63>(d1.0);
+            let b2 = _mm512_srli_epi64::<63>(d2.0);
+            Avx512x64(_mm512_sub_epi64(_mm512_add_epi64(q.0, _mm512_set1_epi64(2)), _mm512_add_epi64(b1, b2)))
+        }
     }
 }
 
@@ -2087,6 +2257,13 @@ impl Lanes64 for Wasm64 {
         Wasm64(v128_bitselect(self.0, d, i64x2_shr(d, 63)))
     }
     #[inline(always)]
+    fn under_any(self, kp: Self) -> Self {
+        use core::arch::wasm32::*;
+        let sign = u64x2_splat(1u64 << 63);
+        let lt = i64x2_gt(v128_xor(kp.0, sign), v128_xor(self.0, sign));
+        Wasm64(v128_bitselect(self.0, i64x2_sub(self.0, kp.0), lt))
+    }
+    #[inline(always)]
     fn mul_lo(self, rhs: Self) -> Self {
         Wasm64(core::arch::wasm32::i64x2_mul(self.0, rhs.0))
     }
@@ -2103,10 +2280,31 @@ impl Lanes64 for Wasm64 {
         Wasm64(i64x2_add(i64x2_add(hh, carried), u64x2_shr(mid, 32)))
     }
     #[inline(always)]
+    fn mul_lo_p(self, p: Self) -> Self {
+        use core::arch::wasm32::*;
+        let ph = u32x4_shuffle::<1, 1, 3, 3>(p.0, p.0);
+        Wasm64(i64x2_add(self.0, u64x2_shl(i32x4_mul(self.0, ph), 32)))
+    }
+    #[inline(always)]
+    fn mul_hi_p(self, p: Self) -> Self {
+        use core::arch::wasm32::*;
+        let ph = u32x4_shuffle::<1, 3, 1, 3>(p.0, p.0);
+        let xl_xh = u32x4_shuffle::<0, 2, 1, 3>(self.0, self.0);
+        let xh = u64x2_shr(self.0, 32);
+        let mid = i64x2_add(xh, u64x2_extmul_low_u32x4(xl_xh, ph));
+        Wasm64(i64x2_add(u64x2_extmul_high_u32x4(xl_xh, ph), u64x2_shr(mid, 32)))
+    }
+    #[inline(always)]
     unsafe fn load2(src: *const u64) -> [Self; 2] {
         use core::arch::wasm32::*;
         let (v0, v1) = (Self::load(src).0, Self::load(src.add(2)).0);
         [Wasm64(u64x2_shuffle::<0, 2>(v0, v1)), Wasm64(u64x2_shuffle::<1, 3>(v0, v1))]
+    }
+    #[inline(always)]
+    unsafe fn store2([a, b]: [Self; 2], dst: *mut u64) {
+        use core::arch::wasm32::*;
+        Wasm64(u64x2_shuffle::<0, 2>(a.0, b.0)).store(dst);
+        Wasm64(u64x2_shuffle::<1, 3>(a.0, b.0)).store(dst.add(2));
     }
     #[inline(always)]
     unsafe fn load4(src: *const u64) -> [Self; 4] {
@@ -2130,6 +2328,26 @@ impl Lanes64 for Wasm64 {
     #[inline(always)]
     fn reverse(self) -> Self {
         Wasm64(core::arch::wasm32::u64x2_shuffle::<1, 0>(self.0, self.0))
+    }
+    #[inline(always)]
+    fn shoup_q<Q: Prime64>(self) -> Self {
+        use core::arch::wasm32::*;
+        let (a, f, low) = (self.0, u64x2_splat(Q::F), u64x2_splat(0xffff_ffff));
+        let (al, ah) = (u32x4_shuffle::<0, 2, 4, 6>(a, a), u32x4_shuffle::<1, 3, 5, 7>(a, a));
+        let (fl, fh) = (u32x4_shuffle::<0, 2, 4, 6>(f, f), u32x4_shuffle::<1, 3, 5, 7>(f, f));
+        let (ll, lh) = (u64x2_extmul_low_u32x4(al, fl), u64x2_extmul_low_u32x4(al, fh));
+        let (hl, hh) = (u64x2_extmul_low_u32x4(ah, fl), u64x2_extmul_low_u32x4(ah, fh));
+        let mid = i64x2_add(u64x2_shr(ll, 32), i64x2_add(v128_and(lh, low), v128_and(hl, low)));
+        let carried = i64x2_add(u64x2_shr(lh, 32), u64x2_shr(hl, 32));
+        let hi = i64x2_add(i64x2_add(hh, carried), u64x2_shr(mid, 32));
+        let lo59 = v128_and(u64x2_shr(mid, 27), u64x2_splat(31));
+        let q = Wasm64(v128_or(u64x2_shl(hi, 5), lo59));
+        let p = Self::splat(Q::PRIME);
+        let d1 = Self::splat(0u64.wrapping_sub(Q::PRIME)).sub_mul_lo_p(q, p);
+        let d2 = d1.vsub(p);
+        let b1 = u64x2_shr(d1.0, 63);
+        let b2 = u64x2_shr(d2.0, 63);
+        Wasm64(i64x2_sub(i64x2_add(q.0, u64x2_splat(2)), i64x2_add(b1, b2)))
     }
 }
 
