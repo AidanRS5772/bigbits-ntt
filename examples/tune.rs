@@ -67,7 +67,7 @@ use bigbits_ntt::dev::{
     ntt_product, ntt_product_scratch_len, ntt_sizes32, ntt_sqr_convolution32, ntt_sqr_convolution64, with_ntt_prime,
     NTTBackward, NTTForward, NTTPrime32, NTTPrimeFn, NTT_ODD_PARTS, NTT_ODD_PARTS64, NTT_POOL, NTT_PRIMES64, Q1,
 };
-use bigbits_ntt::{Bound, Convolution, Shape, Sign, Spectrum, SpectrumPlan, Tuning};
+use bigbits_ntt::{Bound, Convolution, Product, Shape, Sign, Spectrum, SpectrumPlan, Tuning};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::hint::black_box;
@@ -95,6 +95,8 @@ enum Work {
     Conv64 { a: Vec<u64>, b: Vec<u64>, res: Vec<u64>, second: Vec<u64> },
     // A whole product of two operands of as many limbs, on the tier the tuning sends it to.
     Product { a: Vec<u64>, b: Vec<u64>, out: [Vec<u64>; 3], scratch: Vec<u64> },
+    // An unbalanced carried `Product` of `l` by `s` limbs (exercises chunking vs direct).
+    UnbalancedProduct { l: usize, s: usize, a: Vec<u64>, b: Vec<u64>, out: Vec<u64>, scratch: Vec<u64> },
     // A spectrum of as many 64-bit words put in the frequencies' order.
     Order { buf: Vec<u64> },
     // The same of the pool's words.
@@ -238,6 +240,31 @@ impl Figure {
         Self::of(format!("product, {l} limbs an operand"), Work::Product { a: limbs(l, 1), b: limbs(l, 2), out, scratch: vec![0; either] })
     }
 
+    fn unbalanced_product(l: usize, s: usize, max_limbs: usize) -> Option<Self> {
+        if l > max_limbs || s == 0 || l < s {
+            return None;
+        }
+        let one = Tuning::preset(1);
+        let pooled = Tuning::preset(rayon::current_num_threads()).with_pool_from(Some(0)).with_pool_from64(Some(0));
+        let most = [
+            one.with_chunk_from(None),
+            one.with_chunk_from(Some(0)),
+            one.with_wide(Some(0)).with_chunk_from(None),
+            one.with_wide(Some(0)).with_chunk_from(Some(0)),
+            pooled.with_chunk_from(None),
+            pooled.with_chunk_from(Some(0)),
+            pooled.with_wide(Some(0)).with_chunk_from(None),
+            pooled.with_wide(Some(0)).with_chunk_from(Some(0)),
+        ]
+        .iter()
+        .filter_map(|t| Product::scratch_len_for(l, s, t).ok())
+        .max()?;
+        Self::of(
+            format!("unbalanced product, {l} by {s} limbs"),
+            Work::UnbalancedProduct { l, s, a: limbs(l, 1), b: limbs(s, 2), out: vec![0; l + s], scratch: vec![0; most] },
+        )
+    }
+
     fn order(n: usize) -> Option<Self> {
         Self::of(format!("a spectrum of {n} words reordered"), Work::Order { buf: limbs(n, 4) })
     }
@@ -264,6 +291,14 @@ impl Figure {
                 ntt_convolution64::<Q1>(black_box(a), b, res, &tw, second, tuning)
             }
             Work::Product { a, b, out: [lo, mid, hi], scratch } => ntt_product(black_box(a), Some(b), lo, mid, hi, scratch, tuning).unwrap(),
+            Work::UnbalancedProduct { l, s, a, b, out, scratch } => {
+                let product = Product::new(*l, *s, tuning).unwrap();
+                let need = product.scratch_len();
+                if scratch.len() < need {
+                    scratch.resize(need, 0);
+                }
+                black_box(product.mul(black_box(a), b, out, scratch));
+            }
             Work::Order { buf } => ntt_natural_order(black_box(&mut buf[..]), tuning),
             Work::Order32 { buf } => ntt_natural_order(black_box(&mut buf[..]), tuning),
             Work::Ntt32 { prime, buf, back } => with_ntt_prime(*prime, Transform { buf: black_box(buf), back: *back, tuning }),
@@ -630,25 +665,45 @@ impl Tuner {
         // and a square twice, and each tier has its floor, so the sizes are thick about where
         // a row begins to use the pool for that kind; a reordering's count is a part of its
         // points, so its sizes go further up.
-        type Makes = fn(usize, usize) -> [Option<Figure>; 2];
+        type Makes = fn(usize, usize) -> Vec<Option<Figure>>;
         const TRANSFORMS: &[usize] = &[1 << 13, 7 << 11, 15 << 10, 1 << 14, 9 << 11, 5 << 12, 3 << 13, 7 << 12, 15 << 11, 1 << 15, 9 << 12, 5 << 13, 3 << 14, 7 << 13, 15 << 12, 1 << 16, 9 << 13, 5 << 14, 3 << 15, 1 << 17, 1 << 18, 1 << 20, 1 << 22];
         const TERMS: &[usize] = &[1 << 12, 1 << 13, 3 << 12, 1 << 14, 3 << 13, 1 << 15, 3 << 14, 1 << 16, 3 << 15, 1 << 17, 1 << 18, 1 << 20];
-        let kinds: [(&str, &[usize], Makes); 8] = [
-            ("conv", &[1 << 10, 1 << 12, 9 << 9, 5 << 10, 3 << 11, 7 << 10, 1 << 13, 9 << 10, 5 << 11, 3 << 12, 7 << 11, 15 << 10, 1 << 14, 5 << 12, 3 << 13, 7 << 12, 15 << 11, 1 << 15, 3 << 14, 1 << 16, 1 << 17, 1 << 18, 15 << 16, 1 << 20], |n, _| [Figure::conv32(n), Figure::conv64(n)]),
-            ("product", &[128, 512, 2048, 8192, 32768, 131072, 1 << 20], |l, max| [Figure::product(l, max), None]),
-            ("transform", TRANSFORMS, |n, _| [Figure::ntt32(n, false), Figure::ntt64(n, false)]),
-            ("back", TRANSFORMS, |n, _| [Figure::ntt32(n, true), Figure::ntt64(n, true)]),
-            ("square", &[1 << 12, 15 << 9, 1 << 13, 9 << 10, 3 << 12, 7 << 11, 15 << 10, 1 << 14, 9 << 11, 5 << 12, 3 << 13, 1 << 15, 9 << 12, 5 << 13, 3 << 14, 1 << 16, 1 << 18, 1 << 20], |n, _| [Figure::sqr32(n), Figure::sqr64(n)]),
-            ("order", &[1 << 13, 1 << 14, 15 << 11, 1 << 15, 9 << 12, 5 << 13, 3 << 14, 7 << 13, 15 << 12, 1 << 16, 9 << 13, 5 << 14, 3 << 15, 1 << 17, 9 << 14, 5 << 15, 3 << 16, 15 << 14, 1 << 18, 3 << 17, 1 << 19, 1 << 20, 1 << 22], |n, _| [Figure::order32(n), Figure::order(n)]),
-            ("spectrum", TERMS, |n, _| [Figure::term(n, false), Figure::term(n, true)]),
-            ("tables", &[1 << 12, 1 << 13, 1 << 14, 3 << 13, 1 << 15, 3 << 14, 1 << 16, 3 << 15, 15 << 13, 1 << 17, 3 << 16, 1 << 18, 15 << 15, 1 << 19, 1 << 20, 15 << 17, 1 << 22], |n, _| [Figure::tables(n, false), Figure::tables(n, true)]),
+        const UNBALANCED_SHORTS: &[usize] = &[256, 1 << 10, 1 << 12, 1 << 14, 1 << 16, 1 << 18];
+        let kinds: [(&str, &[usize], Makes); 9] = [
+            ("conv", &[1 << 10, 1 << 12, 9 << 9, 5 << 10, 3 << 11, 7 << 10, 1 << 13, 9 << 10, 5 << 11, 3 << 12, 7 << 11, 15 << 10, 1 << 14, 5 << 12, 3 << 13, 7 << 12, 15 << 11, 1 << 15, 3 << 14, 1 << 16, 1 << 17, 1 << 18, 15 << 16, 1 << 20], |n, _| vec![Figure::conv32(n), Figure::conv64(n)]),
+            ("product", &[128, 512, 2048, 8192, 32768, 131072, 1 << 20], |l, max| vec![Figure::product(l, max)]),
+            ("unbalanced", UNBALANCED_SHORTS, |_, _| Vec::new()),
+            ("transform", TRANSFORMS, |n, _| vec![Figure::ntt32(n, false), Figure::ntt64(n, false)]),
+            ("back", TRANSFORMS, |n, _| vec![Figure::ntt32(n, true), Figure::ntt64(n, true)]),
+            ("square", &[1 << 12, 15 << 9, 1 << 13, 9 << 10, 3 << 12, 7 << 11, 15 << 10, 1 << 14, 9 << 11, 5 << 12, 3 << 13, 1 << 15, 9 << 12, 5 << 13, 3 << 14, 1 << 16, 1 << 18, 1 << 20], |n, _| vec![Figure::sqr32(n), Figure::sqr64(n)]),
+            ("order", &[1 << 13, 1 << 14, 15 << 11, 1 << 15, 9 << 12, 5 << 13, 3 << 14, 7 << 13, 15 << 12, 1 << 16, 9 << 13, 5 << 14, 3 << 15, 1 << 17, 9 << 14, 5 << 15, 3 << 16, 15 << 14, 1 << 18, 3 << 17, 1 << 19, 1 << 20, 1 << 22], |n, _| vec![Figure::order32(n), Figure::order(n)]),
+            ("spectrum", TERMS, |n, _| vec![Figure::term(n, false), Figure::term(n, true)]),
+            ("tables", &[1 << 12, 1 << 13, 1 << 14, 3 << 13, 1 << 15, 3 << 14, 1 << 16, 3 << 15, 15 << 13, 1 << 17, 3 << 16, 1 << 18, 15 << 15, 1 << 19, 1 << 20, 15 << 17, 1 << 22], |n, _| vec![Figure::tables(n, false), Figure::tables(n, true)]),
         ];
         if let Some(name) = work.iter().find(|name| kinds.iter().all(|(kind, ..)| kind != name)) {
             panic!("--work takes {}, not {name:?}", kinds.map(|(kind, ..)| kind).join(","));
         }
-        for (_, sizes, makes) in kinds.iter().filter(|(kind, ..)| work.iter().any(|name| name == kind)) {
+        for (kind, sizes, makes) in kinds.iter().filter(|(kind, ..)| work.iter().any(|name| name == kind)) {
             // The sizes asked for (`--sizes`). A figure is made when it is timed and dropped
             // after, so only its own operands are in memory beside what is being measured.
+            if *kind == "unbalanced" {
+                for &s in *sizes {
+                    for ratio in [3usize, 4, 5, 6, 8, 12, 16, 32, 64] {
+                        let l = ratio * s;
+                        if !(from..=to).contains(&l) {
+                            continue;
+                        }
+                        if let Some(mut figure) = Figure::unbalanced_product(l, s, self.max_limbs) {
+                            figure.calibrate(a, self.millis);
+                            figure.run(b);
+                            let (ratio, took) = figure.timed(a, b, 2 * self.pairs, pause);
+                            let says = if ratio >= 1.0 { format!("{:.1}% slower", (ratio - 1.0) * 100.0) } else { format!("{:.3}x faster", 1.0 / ratio) };
+                            println!("    {:<44} {ratio:.3}  {says}  ({:.1} us under A)", figure.name, took / 1e3);
+                        }
+                    }
+                }
+                continue;
+            }
             for &n in sizes.iter().filter(|n| (from..=to).contains(n)) {
                 for mut figure in makes(n, self.max_limbs).into_iter().flatten() {
                     figure.calibrate(a, self.millis);
@@ -762,6 +817,34 @@ impl Tuner {
         self.threshold(t, field, 2.5 * self.tie, false, ladder(limbs, |l| 2 * l - 1, move |l| Figure::product(l, max).into_iter().collect()));
     }
 
+    // Where unbalanced products switch to 1D overlap-add chunking (`chunk_from`).
+    fn chunk(&self, t: &mut Tuning) {
+        println!("\n-- unbalanced product chunking ({} threads)", rayon::current_num_threads());
+        let max = self.max_limbs;
+        let shapes: Vec<(usize, usize)> = [
+            (2048, 256),
+            (4096, 512),
+            (8192, 1024),
+            (16384, 1024),
+            (32768, 4096),
+            (65536, 4096),
+            (131072, 16384),
+            (262144, 16384),
+            (1048576, 65536),
+        ]
+        .into_iter()
+        .filter(|&(l, _)| l <= max)
+        .collect();
+        let steps: Vec<(usize, Step<'_>)> = shapes
+            .into_iter()
+            .map(|(l, s)| {
+                let opens = l + s - 1;
+                (opens, Box::new(move || Figure::unbalanced_product(l, s, max).into_iter().collect()) as Step)
+            })
+            .collect();
+        self.threshold(t, "chunk_from", self.tie, false, steps);
+    }
+
     // Where a product changes tier, and whether the 60-bit core's passes go two a trip.
     fn tiers(&self, t: &mut Tuning) {
         println!("\n-- tiers ({} threads)", rayon::current_num_threads());
@@ -828,8 +911,8 @@ fn main() {
     let flag = |name: &str| args.iter().any(|arg| arg == name);
     let value = |name: &str| args.iter().position(|arg| arg == name).and_then(|at| args.get(at + 1)).cloned();
     if flag("--help") || flag("-h") {
-        println!("tune [--all] [--only sizes,cuts,pool,pool64,tiers,device] [--threads 1,2,4,8] [--thorough] [--rows] [--max-limbs N] [--pause MICROSECONDS]");
-        println!("tune --compare A B [--threads 8] [--inside] [--pause MICROSECONDS] [--work conv,product,transform,back,square,order,spectrum,tables] [--sizes LEAST,MOST]    two tunings, each a list name=value,.. set on the pool's preset (\"\" for the preset; `never` for a field that is off)");
+        println!("tune [--all] [--only sizes,cuts,pool,pool64,tiers,chunk,device] [--threads 1,2,4,8] [--thorough] [--rows] [--max-limbs N] [--pause MICROSECONDS]");
+        println!("tune --compare A B [--threads 8] [--inside] [--pause MICROSECONDS] [--work conv,product,unbalanced,transform,back,square,order,spectrum,tables] [--sizes LEAST,MOST]    two tunings, each a list name=value,.. set on the pool's preset (\"\" for the preset; `never` for a field that is off)");
         return;
     }
     let only: Vec<String> = match value("--only") {
@@ -890,6 +973,9 @@ fn main() {
         }
         if wants("tiers") {
             tuner.tiers(&mut tuning);
+        }
+        if wants("chunk") {
+            tuner.chunk(&mut tuning);
         }
         if wants("device") {
             #[cfg(feature = "wgpu")]

@@ -70,6 +70,7 @@ fn tunings() {
     assert_eq!((mine.cut_light(), mine.named("cut_light.least")), (cut, Some(Some(1 << 13))));
     // By name a field that can be off takes and gives `None`; a plain number refuses it.
     assert!(mine.with_named("trip", None).unwrap().named("trip") == Some(None) && mine.with_named("line", None).is_none());
+    assert!(mine.with_chunk_from(None).chunk_from().is_none() && mine.with_named("chunk_from", Some(0)).unwrap().chunk_from() == Some(0));
     assert!(Tuning::NAMES.iter().all(|name| mine.named(name).is_some() || mine.named(&format!("{name}.least")).is_some()));
 }
 
@@ -110,7 +111,13 @@ fn product(a: &[u64], b: &[u64]) -> Result<(), NttError> {
     let mut out = vec![0u64; a.len() + b.len()];
     product.mul(a, b, &mut out, &mut vec![0u64; product.scratch_len()]);
     assert!(out == whole);
-    println!("Product: {} by {} limbs, both tiers, and a square", a.len(), b.len());
+    // Unbalanced products automatically take 1D overlap-add chunking from `chunk_from` on.
+    let (long, short) = (limbs(3_072, 12), limbs(256, 13));
+    let chunked = Product::new(long.len(), short.len(), &t.with_chunk_from(Some(0)))?;
+    let mut out = vec![0u64; long.len() + short.len()];
+    chunked.mul(&long, &short, &mut out, &mut vec![0u64; chunked.scratch_len()]);
+    assert!(out == schoolbook(&long, &short));
+    println!("Product: {} by {} limbs, both tiers, a square, and an unbalanced chunked product", a.len(), b.len());
     Ok(())
 }
 

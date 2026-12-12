@@ -57,14 +57,19 @@ mod m1 {
         .with_cut_core(Cut { least: 1 << 12, count: 1 })
         .with_cut_crt(Cut { least: 1 << 12, count: 4 })
         .with_cut_last(Cut { least: 1 << 15, count: 8 })
-        .with_split_from(Some(1 << 12));
+        .with_split_from(Some(1 << 12))
+        .with_chunk_from(Some(1 << 14))
+        .with_chunk_ratio(5)
+        .with_chunk_max(1 << 19)
+        .with_chunk_max64(1 << 18)
+        .with_chunk_min_short(256);
 
     // A row per thread count; a pool takes the greatest at or under its width.
     pub(crate) const PRESETS: &[(usize, Tuning)] = &[
         (1, BASE.with_wide(Some(16777215))),
         (2, BASE.with_pool_from(Some(30720)).with_pool_from64(Some(13824)).with_wide(Some(12582911)).with_cut_light(Cut { least: 1 << 10, count: 8 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 10, count: 8 })),
         (4, BASE.with_pool_from(Some(49152)).with_pool_from64(Some(27648)).with_wide(Some(8388607)).with_cut_light(Cut { least: 1 << 12, count: 4 }).with_cut_stage(Cut { least: 1 << 12, count: 1 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 13, count: 8 })),
-        (8, BASE.with_pool_from(Some(98304)).with_pool_from64(Some(73728)).with_wide(Some(8388607)).with_cut_light(Cut { least: 1 << 13, count: 4 }).with_cut_stage(Cut { least: 1 << 12, count: 1 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 13, count: 8 })),
+        (8, BASE.with_pool_from(Some(98304)).with_pool_from64(Some(73728)).with_wide(Some(8388607)).with_chunk_from(Some(1 << 17)).with_cut_light(Cut { least: 1 << 13, count: 4 }).with_cut_stage(Cut { least: 1 << 12, count: 1 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 13, count: 8 })),
     ];
 
     // A convolution's cost a point by size (1024 = 1x at 2^10 points), and the pool search's figures

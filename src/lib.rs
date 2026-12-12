@@ -441,6 +441,11 @@ tuning! {
         /// where the 30-bit one also reaches (a [`Convolution`] or explicit `cpu32`/`cpu64` names
         /// its own). `None`: only past its reach.
         wide, with_wide: Option<usize> = |v| v;
+        /// Coefficients (`len_a + len_b - 1`) from which an unbalanced [`Product`] runs 1D
+        /// overlap-add chunking over its longer operand (reusing the shorter operand's spectrum
+        /// across chunks and keeping unbalanced products inside the 30-bit tier past its single-
+        /// transform reach). `None`: never chunk (always a single full-length transform).
+        chunk_from, with_chunk_from: Option<usize> = |v| v;
         /// The least block of the 60-bit core whose two-layer pass and its quarters' passes share one
         /// trip where the core splits. `None`: never. At least [`Tuning::TRIP_MIN`] (16).
         trip, with_trip: Option<usize> = |v| at_least(v, Tuning::TRIP_MIN);
@@ -564,6 +569,18 @@ tuning! {
         /// The columns of every row that a GPU pass over rows takes at once, where an array is held as
         /// rows or a product runs out of core. `None`: every column. At least 1.
         device_batch64, with_device_batch64: Option<usize> = |v| at_least(v, 1);
+        /// Minimum long-to-short operand ratio (`l / s`) from which a same-tier [`Product`] uses
+        /// 1D overlap-add chunking: 2 to 64.
+        chunk_ratio, with_chunk_ratio: usize = |v| within(v, 2, 64);
+        /// Target maximum inner transform size (points) for a 30-bit chunked [`Product`] (at least
+        /// 64); keeps per-chunk working sets cache-resident.
+        chunk_max, with_chunk_max: usize = |v| within(v, 64, usize::MAX);
+        /// Target maximum inner transform size (points) for a 60-bit chunked [`Product`] (at least
+        /// 64); keeps per-chunk working sets cache- and VRAM-resident.
+        chunk_max64, with_chunk_max64: usize = |v| within(v, 64, usize::MAX);
+        /// Minimum shorter-operand length (limbs) from which same-tier chunking triggers under
+        /// [`chunk_max`](Self::chunk_max): at least 1.
+        chunk_min_short, with_chunk_min_short: usize = |v| within(v, 1, usize::MAX);
     }
 }
 
@@ -671,6 +688,12 @@ impl Tuning {
         pooled
     }
 
+    pub(crate) const fn unpooled(&self) -> Tuning {
+        let mut unpooled = *self;
+        unpooled.on_pool = false;
+        unpooled
+    }
+
     #[inline(always)]
     pub(crate) const fn splits(&self, n: usize) -> bool {
         self.on_pool && reaches(self.split_from, n)
@@ -682,6 +705,7 @@ impl Tuning {
         pool_from64: None,
         split_from: None,
         wide: None,
+        chunk_from: None,
         trip: None,
         trip_layers: 4,
         trip9: None,
@@ -718,6 +742,10 @@ impl Tuning {
         device_chunk64: None,
         device_batch64: Some(1),
         device_memory64: None,
+        chunk_ratio: 2,
+        chunk_max: 64,
+        chunk_max64: 64,
+        chunk_min_short: 1,
         on_pool: false,
     };
 }
@@ -735,6 +763,33 @@ const _: () = {
     assert!(one.with_device_group(0).device_group() == Tuning::DEVICE_GROUP_RANGE.0);
     assert!(one.with_device_group(u32::MAX).device_group() == Tuning::DEVICE_GROUP_RANGE.1);
 };
+
+// Hardware parallelism for sizing parallel chunk lanes during planning without touching rayon's
+// global thread pool (`1` without `std` or on single-threaded targets such as WebAssembly).
+#[inline]
+pub(crate) fn plan_threads() -> usize {
+    #[cfg(feature = "std")]
+    {
+        std::thread::available_parallelism().map(core::num::NonZeroUsize::get).unwrap_or(1)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        1
+    }
+}
+
+// Active rayon pool width (1 without `std`). Only call after `placed()` has entered a pool.
+#[inline]
+pub(crate) fn pool_threads() -> usize {
+    #[cfg(feature = "std")]
+    {
+        rayon::current_num_threads().max(1)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        1
+    }
+}
 
 // Under `floor` the call runs where it is, unsplit; over it, split, on the pool (taken there once from
 // outside it).

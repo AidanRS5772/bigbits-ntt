@@ -988,7 +988,11 @@ pub(crate) const SERIAL: Tuning = Tuning::FLOOR
     .with_cut_stage(Cut { least: 1 << 12, count: 4 })
     .with_cut_core(Cut { least: 1 << 12, count: 1 })
     .with_cut_crt(Cut { least: 1 << 12, count: 4 })
-    .with_cut_last(Cut { least: 1 << 15, count: 8 });
+    .with_cut_last(Cut { least: 1 << 15, count: 8 })
+    .with_chunk_ratio(5)
+    .with_chunk_max(1 << 19)
+    .with_chunk_max64(1 << 18)
+    .with_chunk_min_short(256);
 pub(crate) const ON_POOL: Tuning = SERIAL.with_pool_from(Some(0)).with_pool_from64(Some(0)).with_split_from(Some(0));
 
 // What a buffer the crate must fill, or must not read, holds before a call.
@@ -3228,6 +3232,34 @@ fn test_plans_are_within_their_linear_bounds() {
         }
     }
     assert!(fives > 1000 && sixes > 1000 && apart > 100 && on_the_line > 0, "{fives} plans of five primes, {sixes} of six, {apart} apart, {on_the_line} on the line");
+    // Unbalanced chunked products (both 30-bit and 60-bit, serial and pooled, tight and default
+    // `chunk_max`) also stay strictly within `TABLE_SLOPE` and `SCRATCH_SLOPE`.
+    let mut chunked_seen = 0usize;
+    let chunk_tunings = [
+        SERIAL.with_chunk_from(Some(0)).with_chunk_min_short(1),
+        ON_POOL.with_chunk_from(Some(0)).with_chunk_min_short(1),
+        SERIAL.with_chunk_from(Some(0)).with_chunk_min_short(1).with_wide(Some(0)),
+        ON_POOL.with_chunk_from(Some(0)).with_chunk_min_short(1).with_wide(Some(0)),
+        ON_POOL.with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_max(64).with_chunk_max64(64),
+    ];
+    for s in [1usize, 7, 64, 256, 1024, 4096, 16384] {
+        for ratio in [2usize, 5, 8, 16, 64] {
+            let l = s * ratio;
+            let total = l + s;
+            for t in &chunk_tunings {
+                if let Ok(product) = Product::new(l, s, t) {
+                    if matches!(product.mode(), Some(ProductMode::Chunked { .. })) {
+                        chunked_seen += 1;
+                    }
+                    let (tables, scratch) = Product::lens(l, s, t).unwrap();
+                    assert_eq!((tables, scratch), (Product::table_len(l, s, t).unwrap(), Product::scratch_len_for(l, s, t).unwrap()));
+                    assert_eq!(scratch, product.scratch_len());
+                    assert!(within(tables, product_tables, total) && within(scratch, product_scratch, total), "chunked product {l} by {s}, {t:?}");
+                }
+            }
+        }
+    }
+    assert!(chunked_seen > 50, "expected >50 chunked plans checked against linear bounds, saw {chunked_seen}");
     // The 60-bit tier's lines hold to their reach and not past it.
     #[cfg(target_pointer_width = "64")]
     {
@@ -3275,7 +3307,7 @@ fn works(t: &Tuning, seed: u64) -> Vec<Vec<u64>> {
         ntt_sqr_convolution64::<Q2>(&a, &mut res, &tw, t);
         out.push(read64::<Q2>(&res));
     }
-    for (la, lb) in [(1usize, 1usize), (40, 9), (513, 512), (700, 300)] {
+    for (la, lb) in [(1usize, 1usize), (40, 9), (513, 512), (700, 300), (1500, 256)] {
         let (a, b): (Vec<u64>, Vec<u64>) = ((0..la).map(|_| rng.gen()).collect(), (0..lb).map(|_| rng.gen()).collect());
         for other in [Some(&b[..]), None] {
             out.push(product_limbs(&a, other, None, t));
@@ -3375,6 +3407,11 @@ fn test_any_tuning_gives_the_same_results() {
         ("pool_from64", &[0, 100, 5000, M]),
         ("split_from", &[0, 100, 1000, M]),
         ("wide", &[0, 1, 600, 1500, M]),
+        ("chunk_from", &[0, 64, 1 << 14, M]),
+        ("chunk_ratio", &[0, 2, 5, 64, M]),
+        ("chunk_max", &[0, 64, 256, 1 << 19, M]),
+        ("chunk_max64", &[0, 64, 256, 1 << 18, M]),
+        ("chunk_min_short", &[0, 1, 64, 256, M]),
         ("trip", &[0, 16, 256, 4096, M]),
         ("trip_layers", &[0, 4, 6, 8, M]),
         ("trip9", &[0, 9, 81, 4096, M]),
@@ -3455,7 +3492,10 @@ fn test_any_tuning_gives_the_same_results() {
                 if name.ends_with("64") {
                     t = t.with_device_wide(Some(0));
                 }
-                if ["turn64", "leaf_roots64"].contains(name) {
+                if name.starts_with("chunk_") && *name != "chunk_from" {
+                    t = t.with_chunk_from(Some(0));
+                }
+                if ["turn64", "leaf_roots64", "chunk_max64"].contains(name) {
                     t = t.with_wide(Some(0));
                 }
                 if paired {
@@ -3587,16 +3627,16 @@ fn test_presets_names_and_ranges() {
             assert!(one.named(&part).is_some() == public && one.with_named(&part, had).is_some() == public, "{part} by name");
         }
     }
-    assert!(Tuning::NAMES.len() == 15 && Tuning::ALL_NAMES.len() == 40 && Tuning::NAMES.iter().all(|name| Tuning::ALL_NAMES.contains(name)));
+    assert!(Tuning::NAMES.len() == 16 && Tuning::ALL_NAMES.len() == 45 && Tuning::NAMES.iter().all(|name| Tuning::ALL_NAMES.contains(name)));
     assert!(one.with_named("leaf", Some(1)).is_none() && one.with_named("pool_from.least", Some(1)).is_none() && one.named("cut_light").is_none());
     assert!(one.with_named("leaf64", Some(1)).is_none() && one.with_any_named("leaf64", Some(1)).is_some());
     // A field that can be off takes `None` by name, and gives it; a plain number refuses it.
     let takes_none = |names: &[&str]| -> Vec<String> { names.iter().flat_map(|name| field_parts(name)).filter(|part| one.with_any_named(part, None).is_some()).collect() };
     assert_eq!(
         takes_none(Tuning::NAMES),
-        ["pool_from", "pool_from64", "split_from", "wide", "trip", "turn64", "load_top_from", "leaf_roots64", "device_from", "device_wide", "device_memory64"]
+        ["pool_from", "pool_from64", "split_from", "wide", "chunk_from", "trip", "turn64", "load_top_from", "leaf_roots64", "device_from", "device_wide", "device_memory64"]
     );
-    assert_eq!(takes_none(Tuning::ALL_NAMES)[11..], ["trip9", "prefetch_from", "tile_ask_from", "top8_min", "device_chunk64", "device_batch64"]);
+    assert_eq!(takes_none(Tuning::ALL_NAMES)[12..], ["trip9", "prefetch_from", "tile_ask_from", "top8_min", "device_chunk64", "device_batch64"]);
     for part in takes_none(Tuning::ALL_NAMES) {
         let never = one.with_any_named(&part, None).unwrap();
         assert!(never.any_named(&part) == Some(None) && never.with_any_named(&part, Some(usize::MAX)).unwrap() != never, "{part} at never");
@@ -3614,6 +3654,9 @@ fn test_presets_names_and_ranges() {
     assert_eq!([one.with_device_group(0).device_group(), one.with_device_group(u32::MAX).device_group()], [Tuning::DEVICE_GROUP_RANGE.0, Tuning::DEVICE_GROUP_RANGE.1]);
     assert_eq!(one.with_cut_core(Cut { least: 0, count: 0 }).cut_core(), Cut { least: Tuning::CUT_MIN, count: Tuning::CUT_MIN });
     assert_eq!(one.with_cut_light(Cut { least: 0, count: 0 }).cut_light(), Cut { least: Tuning::CUT_MIN, count: Tuning::CUT_MIN });
+    assert_eq!([one.with_chunk_ratio(0).chunk_ratio(), one.with_chunk_ratio(1000).chunk_ratio()], [2, 64]);
+    assert_eq!([one.with_chunk_max(0).chunk_max(), one.with_chunk_max64(0).chunk_max64(), one.with_chunk_min_short(0).chunk_min_short()], [64, 64, 1]);
+    assert_eq!([one.with_chunk_from(None).chunk_from(), one.with_chunk_from(Some(0)).chunk_from()], [None, Some(0)]);
 
     // A tuning prints as the preset whose row it comes from and the public calls that change it; the
     // crate's own tunings, from no row, list the crate's numbers that differ.
@@ -4999,6 +5042,528 @@ mod device {
             assert!(gpu::check_terms_indices(0, 0, u32::MAX as usize + 1).is_err());
         }
     }
+
+    // OPT-01 GPU: host overlap-add landing (`land_chunk`) works on CPU even without an adapter,
+    // and live GPU 30-bit / 60-bit chunked products match CPU Direct while incrementing `PRODUCTS`.
+    #[test]
+    fn test_device_chunked_products_match_cpu() {
+        // 1. Deterministic CPU verification of `gpu::land_chunk` across group sizes and carry chains.
+        let pack_chunk = |raw: &[u64], tails: &[(u64, u64)]| -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(8 * (raw.len() + 2 * tails.len()));
+            for &v in raw {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            for &(t0, t1) in tails {
+                bytes.extend_from_slice(&t0.to_le_bytes());
+                bytes.extend_from_slice(&t1.to_le_bytes());
+            }
+            bytes
+        };
+        let add_big = |dst: &mut [u64], offset: usize, add: &[u64]| {
+            let mut carry = 0u64;
+            for (i, &v) in add.iter().enumerate() {
+                let (s0, c0) = dst[offset + i].overflowing_add(v);
+                let (s1, c1) = s0.overflowing_add(carry);
+                dst[offset + i] = s1;
+                carry = (c0 | c1) as u64;
+            }
+            let mut idx = offset + add.len();
+            while carry != 0 {
+                let (s, c) = dst[idx].overflowing_add(carry);
+                dst[idx] = s;
+                carry = c as u64;
+                idx += 1;
+            }
+        };
+        let mut rng = StdRng::seed_from_u64(0x01c4_0069);
+        for group in [1usize, 4, 16, 256] {
+            for (c, s, k) in [(4usize, 1usize, 5usize), (5, 3, 4), (5, 9, 4), (16, 7, 3), (17, 17, 3), (257, 5, 2)] {
+                let l = (k - 1) * c + (c / 2).max(1);
+                let least = l + s - 1;
+                let mut out = vec![DIRTY; least];
+                let mut want = vec![0u64; least + 2];
+                let mut pending_top = 0u64;
+                for i in 0..k {
+                    let base = i * c;
+                    let ci = (l - base).min(c);
+                    let mi = ci + s - 1;
+                    let groups = mi.div_ceil(group);
+                    let all_ones = (i + group) % 2 == 0;
+                    let raw: Vec<u64> = (0..mi).map(|_| if all_ones { u64::MAX } else { rng.gen() }).collect();
+                    let mut tails = Vec::with_capacity(groups);
+                    for g in 0..groups {
+                        let last_g = g + 1 == groups;
+                        // Keep total chunk value < 2^(64*(mi + 1)) so top never overflows u64.
+                        let t0 = if last_g { (s as u64).saturating_sub(1) } else if all_ones { u64::MAX } else { rng.gen() };
+                        let t1 = if last_g { 0 } else if all_ones { 1 } else { rng.gen_range(0..4) };
+                        tails.push((t0, t1));
+                    }
+                    let bytes = pack_chunk(&raw, &tails);
+                    gpu::land_chunk(&bytes, &mut out[base..base + mi], if i == 0 { 0 } else { s }, &mut pending_top, group);
+                    // Accumulate exact reference into `want`.
+                    add_big(&mut want, base, &raw);
+                    for (g, &(t0, t1)) in tails.iter().enumerate() {
+                        let pos = base + ((g + 1) * group).min(mi);
+                        add_big(&mut want, pos, &[t0, t1]);
+                    }
+                }
+                assert_eq!(&out[..least], &want[..least], "land_chunk limbs mismatch (group={group}, c={c}, s={s}, k={k})");
+                assert_eq!(pending_top, want[least], "land_chunk top mismatch (group={group}, c={c}, s={s}, k={k})");
+                assert_eq!(want[least + 1], 0, "synthetic land_chunk test overflowed top limb");
+            }
+        }
+
+        // 2. Deterministic CPU verification of `gpu::plan_chunk_batches` (alignment, coverage,
+        //    staging/VRAM buffer caps, `device_memory64` I/O budget, and `max_chunks`).
+        for align in [8u64, 32, 256] {
+            for group in [1u32, 16, 256] {
+                for (l, s, chunk_len, per_buf_cap, max_io, max_chunks) in [
+                    (100usize, 100usize, 128usize, 64 << 20, u64::MAX, 64usize),       // single chunk (`l <= chunk_len`)
+                    (8191, 129, 128, 64 << 20, u64::MAX, 64),                          // `chunk_len < s`, exact 64 chunks
+                    (8193, 129, 128, 64 << 20, u64::MAX, 64),                          // > 64 chunks -> 2 batches
+                    (8191, 1, 128, 64 << 20, u64::MAX, 7),                             // `s == 1`, multi-batch
+                    (16_384, 512, 1024, 32 * 1024, u64::MAX, 64),                      // tight per-buffer cap
+                    (16_384, 512, 1024, 64 << 20, 48 * 1024, 64),                      // tight total I/O budget
+                    (4097, 256, 769, 1, 1, 64),                                        // cap below 1 chunk still makes progress (1 chunk/batch)
+                ] {
+                    let batches = gpu::plan_chunk_batches(l, s, chunk_len, group, align, per_buf_cap, max_io, max_chunks);
+                    assert!(!batches.is_empty());
+                    let mut expected_base = 0usize;
+                    for batch in &batches {
+                        assert!(!batch.slots.is_empty() && batch.slots.len() <= max_chunks);
+                        assert!(batch.in_bytes > 0 && batch.out_bytes > 0);
+                        assert_eq!(batch.in_bytes % 8, 0);
+                        assert_eq!(batch.out_bytes % 8, 0);
+                        if batch.slots.len() > 1 {
+                            let in_alloc = batch.in_bytes.next_multiple_of(256);
+                            let out_alloc = batch.out_bytes.next_multiple_of(256);
+                            assert!(in_alloc <= per_buf_cap, "batch in_alloc {in_alloc} > cap {per_buf_cap}");
+                            assert!(out_alloc <= per_buf_cap, "batch out_alloc {out_alloc} > cap {per_buf_cap}");
+                            assert!(in_alloc + out_alloc <= max_io, "batch io {} > max_io {max_io}", in_alloc + out_alloc);
+                        }
+                        let (mut prev_in_end, mut prev_out_end) = (0u64, 0u64);
+                        for slot in &batch.slots {
+                            assert_eq!(slot.base, expected_base);
+                            assert_eq!(slot.ci, (l - expected_base).min(chunk_len));
+                            assert_eq!(slot.mi, slot.ci + s - 1);
+                            assert_eq!(slot.in_offset % align, 0);
+                            assert_eq!(slot.out_offset % align, 0);
+                            assert!(slot.in_offset >= prev_in_end);
+                            assert!(slot.out_offset >= prev_out_end);
+                            let in_end = slot.in_offset + 8 * slot.ci as u64;
+                            let out_end = slot.out_offset + slot.out_bytes;
+                            assert!(in_end <= batch.in_bytes);
+                            assert!(out_end <= batch.out_bytes);
+                            prev_in_end = in_end;
+                            prev_out_end = out_end;
+                            expected_base += slot.ci;
+                        }
+                        assert_eq!(prev_in_end, batch.in_bytes);
+                        assert_eq!(prev_out_end, batch.out_bytes);
+                    }
+                    assert_eq!(expected_base, l);
+                }
+            }
+        }
+
+        // 3. Host-side mode-selection & Gate #4A checks (run unconditionally, even without a GPU adapter,
+        //    so mode mismatches can never hide behind the sandbox adapter skip).
+        let cases = [(4096usize, 256usize), (4097, 256), (4095, 256), (3000, 128), (128, 3000), (16_384, 512)];
+        let tunings = [
+            DEVICE.with_chunk_from(Some(0)).with_chunk_min_short(64).with_chunk_max(1024),
+            // Unfused 30-bit (`Pointwise`, `group = 1` maximizing `carried_bytes == 24 * mi`).
+            DEVICE.with_device_layers(1).with_device_group(1).with_chunk_from(Some(0)).with_chunk_min_short(64).with_chunk_max(1024),
+            DEVICE64.with_chunk_from(Some(0)).with_chunk_min_short(64).with_chunk_max(1024).with_chunk_max64(2048),
+            DEVICE64.with_wide(Some(0)).with_chunk_from(Some(0)).with_chunk_min_short(64).with_chunk_max64(2048),
+            // u32-pair 60-bit WGSL path (non-SHADER_INT64 GPUs) with minimum carry group.
+            DEVICE64.with_wide(Some(0)).with_device_native64(0).with_device_group64(1).with_chunk_from(Some(0)).with_chunk_min_short(64).with_chunk_max64(2048),
+        ];
+        // Also cover smaller `chunk_max64 = 1024` on shapes where `2 * s < 1024`.
+        let small_chunk64_t = DEVICE64.with_wide(Some(0)).with_chunk_from(Some(0)).with_chunk_min_short(64).with_chunk_max64(1024);
+        let (edge_l, edge_s) = (8191usize, 129usize);
+        let lt_s_tunings = [
+            DEVICE.with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_max(64),
+            DEVICE64.with_wide(Some(0)).with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_max64(64),
+        ];
+        let t_tight = DEVICE64.with_wide(Some(0)).with_device_memory64(Some(1)).with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_max64(512);
+        let direct_fast_tunings = [
+            DEVICE.with_chunk_from(Some(0)).with_chunk_min_short(64).with_chunk_max(16_384),
+            DEVICE64.with_wide(Some(0)).with_chunk_from(Some(0)).with_chunk_min_short(64).with_chunk_max64(16_384),
+        ];
+
+        for &(la, lb) in &cases {
+            let least = la + lb - 1;
+            for t in &tunings {
+                let product = Product::new(la, lb, t).unwrap();
+                assert!(matches!(product.mode(), Some(ProductMode::Chunked { .. })), "expected Chunked for ({la}, {lb}), {t:?}");
+                // Every test case here must exceed the tier's `chunk_max` so live GPU runs exercise
+                // `product_chunked32` / `product_chunked64` rather than the direct fast-path.
+                let tier_cap = if matches!(product.mode(), Some(ProductMode::Chunked { inner: Plan::Wide(_), .. })) || t.device_wide() == Some(0) {
+                    t.chunk_max64()
+                } else {
+                    t.chunk_max()
+                };
+                assert!(least > tier_cap, "expected least={least} > tier_cap={tier_cap} for ({la}, {lb}), {t:?}");
+                // Gate #4A: `scratch_len()` must be independent of `device_from`.
+                let cpu_product = Product::new(la, lb, &t.with_device_from(None)).unwrap();
+                assert_eq!(product.scratch_len(), cpu_product.scratch_len(), "scratch_len depended on device_from for ({la}, {lb})");
+            }
+        }
+        assert!(matches!(Product::new(4096, 256, &small_chunk64_t).unwrap().mode(), Some(ProductMode::Chunked { .. })));
+        for t in &lt_s_tunings {
+            let prod = Product::new(edge_l, edge_s, t).unwrap();
+            assert!(
+                matches!(prod.mode(), Some(ProductMode::Chunked { chunk_len, .. }) if chunk_len < edge_s),
+                "expected Chunked with chunk_len < {edge_s}, got {:?} for {t:?}",
+                prod.mode()
+            );
+        }
+        assert!(matches!(Product::new(edge_l, edge_s, &t_tight).unwrap().mode(), Some(ProductMode::Chunked { .. })));
+        for t in &direct_fast_tunings {
+            let prod = Product::new(4096, 256, t).unwrap();
+            assert!(matches!(prod.mode(), Some(ProductMode::Chunked { .. })), "expected Chunked for direct fast-path test, {t:?}");
+            let cpu_prod = Product::new(4096, 256, &t.with_device_from(None)).unwrap();
+            assert_eq!(prod.scratch_len(), cpu_prod.scratch_len());
+        }
+        let mid_budget64 = match Product::new(4096, 256, &direct_fast_tunings[1]).unwrap().mode() {
+            Some(ProductMode::Chunked { inner: Plan::Wide(inner_n), chunk_len, .. }) => {
+                let (l, s) = (4096usize, 256usize);
+                let direct_n = ntt_size64(l + s - 1, s).unwrap();
+                let chunked_bytes = 8 * (6 * inner_n + chunk_len.min(l) + s + 3 * (chunk_len.min(l) + s - 1) + 3 * (2 * inner_n + 2 * 135));
+                let direct_bytes = 8 * (4 * direct_n + l + s + 3 * (l + s - 1) + 3 * (2 * direct_n + 2 * 135));
+                assert!(chunked_bytes < direct_bytes, "expected chunked64 ({chunked_bytes}) < direct64 ({direct_bytes})");
+                (chunked_bytes + direct_bytes) / 2
+            }
+            other => panic!("expected 60-bit Chunked mode for mid_budget64, got {other:?}"),
+        };
+        let t_mid = direct_fast_tunings[1].with_device_memory64(Some(mid_budget64));
+        assert!(matches!(Product::new(4096, 256, &t_mid).unwrap().mode(), Some(ProductMode::Chunked { .. })));
+
+        // `device_chunk64` boundary where `2*direct_n + 270 <= most` and `3*len <= most` but
+        // `3*direct_n > most` (`limbs_out(direct_n)` exceeds `device_chunk64`), so `product64_whole`
+        // must decline `too_large` and fall through to `product_chunked64`.
+        let chunk64_cap = {
+            let (l, s) = (4096usize, 256usize);
+            let direct_n = ntt_size64(l + s - 1, s).unwrap();
+            let len = l + s - 1;
+            let cap = 3 * len + (3 * direct_n - 3 * len) / 2;
+            assert!(2 * direct_n + 2 * 135 <= cap && 3 * len <= cap && 3 * direct_n > cap);
+            cap
+        };
+        let t_chunk64_cap = direct_fast_tunings[1].with_device_chunk64(Some(chunk64_cap));
+        assert!(matches!(Product::new(4096, 256, &t_chunk64_cap).unwrap().mode(), Some(ProductMode::Chunked { .. })));
+
+        // Deterministic CPU verification of GPU chunk re-planning (`gpu_chunk_plan32` / `gpu_chunk_plan64`):
+        // tiny CPU chunks for small `s` are lifted into the GPU occupancy sweet spot while honoring
+        // `chunk_max`, `chunk_max64`, and `device_wide`, and avoiding multi-trip 60-bit odd parts.
+        {
+            let default_gpu32 = Tuning::preset(1).with_device_from(Some(0));
+            for (l, s) in [(524_288usize, 256usize), (1_048_576, 1), (1_048_576, 16), (1_048_576, 256)] {
+                let prod = Product::new(l, s, &default_gpu32).unwrap();
+                let Some(ProductMode::Chunked { inner: Plan::Pool(base_sizes), chunk_len: base_c, .. }) = prod.mode() else {
+                    panic!("expected 30-bit Chunked for ({l}, {s})");
+                };
+                let base_min = base_sizes.sizes().iter().copied().min().unwrap();
+                let (gpu_sizes, gpu_c) = crate::convolution::gpu_chunk_plan32(l, s, base_sizes, base_c, &default_gpu32);
+                let gpu_min = gpu_sizes.sizes().iter().copied().min().unwrap();
+                assert!(gpu_min > base_min, "expected gpu_chunk_plan32 to lift ({l}, {s}) above {base_min}, got {gpu_min}");
+                assert!(gpu_min >= 1 << 17 && gpu_min < l + s - 1, "unexpected gpu_min={gpu_min} for ({l}, {s})");
+                assert!(gpu_c >= base_c && gpu_c + s - 1 <= gpu_min && gpu_c + s - 1 <= default_gpu32.chunk_max());
+                // Respects `device_wide` ceiling.
+                let wide_cap_t = default_gpu32.with_device_wide(Some(100_000));
+                let (w_sizes, w_c) = crate::convolution::gpu_chunk_plan32(l, s, base_sizes, base_c, &wide_cap_t);
+                assert!(w_c + s - 1 < 100_000, "gpu_chunk_plan32 crossed device_wide: {}", w_c + s - 1);
+                assert!(w_sizes.sizes().iter().all(|&n| w_c + s - 1 <= n));
+            }
+            let default_gpu64 = Tuning::preset(1).with_device_from(Some(0)).with_device_wide(Some(0));
+            for (l, s) in [(524_288usize, 16usize), (524_288, 256), (1_048_576, 1), (1_048_576, 256)] {
+                let prod = Product::new(l, s, &default_gpu64).unwrap();
+                let Some(ProductMode::Chunked { inner, chunk_len: base_c, .. }) = prod.mode() else {
+                    panic!("expected Chunked for ({l}, {s})");
+                };
+                let base_n = match inner {
+                    Plan::Wide(n) => n,
+                    Plan::Pool(_) => ntt_size64(base_c + s - 1, s.min(base_c)).unwrap(),
+                };
+                let (gpu_n, gpu_c) = crate::convolution::gpu_chunk_plan64(l, s, base_n, base_c, &default_gpu64);
+                assert!(gpu_n > base_n, "expected gpu_chunk_plan64 to lift ({l}, {s}) above {base_n}, got {gpu_n}");
+                assert!(gpu_n >= 1 << 16 && gpu_n < l + s - 1, "unexpected gpu_n={gpu_n} for ({l}, {s})");
+                assert!(gpu_c >= base_c && gpu_c + s - 1 <= gpu_n && gpu_c + s - 1 <= default_gpu64.chunk_max64());
+                let odd = gpu_n >> gpu_n.trailing_zeros();
+                assert!(odd <= 9, "expected single-trip low odd part <= 9 for ({l}, {s}), got gpu_n={gpu_n} (odd={odd})");
+            }
+        }
+        // Small-`s` live GPU re-planning cases (`(16_384, 1)` and `(16_384, 16)` with `chunk_max=8192`).
+        let small_s_tunings = [
+            DEVICE.with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_max(8192),
+            DEVICE64.with_wide(Some(0)).with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_max64(8192),
+        ];
+        for (l, s) in [(16_384usize, 1usize), (16_384, 16)] {
+            for t in &small_s_tunings {
+                let prod = Product::new(l, s, t).unwrap();
+                assert!(matches!(prod.mode(), Some(ProductMode::Chunked { .. })), "expected Chunked for small-s ({l}, {s})");
+                let Some(ProductMode::Chunked { inner, chunk_len: base_c, .. }) = prod.mode() else {
+                    unreachable!();
+                };
+                match inner {
+                    Plan::Pool(sizes) => {
+                        let (_, gpu_c) = crate::convolution::gpu_chunk_plan32(l, s, sizes, base_c, t);
+                        assert!(gpu_c > base_c, "expected gpu_chunk_plan32 lift for ({l}, {s})");
+                    }
+                    Plan::Wide(n) => {
+                        let (_, gpu_c) = crate::convolution::gpu_chunk_plan64(l, s, n, base_c, t);
+                        assert!(gpu_c > base_c, "expected gpu_chunk_plan64 lift for ({l}, {s})");
+                    }
+                }
+            }
+        }
+
+        // 4. Live GPU 30-bit and 60-bit chunked products.
+        if !here("test_device_chunked_products_match_cpu") {
+            return;
+        }
+        struct ResetBatchCap;
+        impl Drop for ResetBatchCap {
+            fn drop(&mut self) {
+                gpu::CHUNK_BATCH_CAP.set(usize::MAX);
+                gpu::DECLINE.set(false);
+            }
+        }
+        let _reset_guard = ResetBatchCap;
+
+        for (la, lb) in cases {
+            let (a_rand, b_rand): (Vec<u64>, Vec<u64>) = ((0..la).map(|_| edge_limb(&mut rng)).collect(), (0..lb).map(|_| edge_limb(&mut rng)).collect());
+            let (a_ones, b_ones) = (vec![u64::MAX; la], vec![u64::MAX; lb]);
+            for (a, b, label) in [(&a_rand, &b_rand, "rand"), (&a_ones, &b_ones, "ones")] {
+                let direct_t = SERIAL.with_chunk_from(None);
+                let direct = Product::new(la, lb, &direct_t).unwrap();
+                let mut want = vec![0u64; la + lb];
+                direct.mul(a, b, &mut want, &mut vec![0u64; direct.scratch_len()]);
+                for t in &tunings {
+                    let product = Product::new(la, lb, t).unwrap();
+                    let mut scratch = vec![DIRTY; product.scratch_len()];
+                    // Exact `least` length returning `top`.
+                    let mut out_least = vec![DIRTY; product.out_len()];
+                    let before = gpu::PRODUCTS.get();
+                    let before_chunked = gpu::CHUNKED_PRODUCTS.get();
+                    let top = product.mul(a, b, &mut out_least, &mut scratch);
+                    assert_eq!(gpu::PRODUCTS.get(), before + 1, "GPU chunked did not execute on device ({la}x{lb} {label}, {t:?})");
+                    assert_eq!(gpu::CHUNKED_PRODUCTS.get(), before_chunked + 1, "expected product_chunked32/64 ({la}x{lb} {label}, {t:?})");
+                    assert_eq!(&out_least[..], &want[..la + lb - 1], "GPU chunked limbs mismatch ({la}x{lb} {label}, {t:?})");
+                    assert_eq!(top, want[la + lb - 1], "GPU chunked top mismatch ({la}x{lb} {label}, {t:?})");
+                    // `least + 5` length with trailing zeros.
+                    let mut out_wide = vec![DIRTY; la + lb + 4];
+                    let before = gpu::PRODUCTS.get();
+                    let before_chunked = gpu::CHUNKED_PRODUCTS.get();
+                    let ret = product.mul(a, b, &mut out_wide, &mut scratch);
+                    assert_eq!(gpu::PRODUCTS.get(), before + 1);
+                    assert_eq!(gpu::CHUNKED_PRODUCTS.get(), before_chunked + 1);
+                    assert_eq!(ret, 0);
+                    assert_eq!(&out_wide[..la + lb], &want[..]);
+                    assert!(out_wide[la + lb..].iter().all(|&v| v == 0));
+                    // Device decline falls back to CPU chunked without incrementing `PRODUCTS`.
+                    gpu::DECLINE.set(true);
+                    let mut out_fb = vec![DIRTY; la + lb];
+                    let before = gpu::PRODUCTS.get();
+                    let before_chunked = gpu::CHUNKED_PRODUCTS.get();
+                    let ret = product.mul(a, b, &mut out_fb, &mut scratch);
+                    gpu::DECLINE.set(false);
+                    assert_eq!(gpu::PRODUCTS.get(), before, "declined GPU chunked incremented PRODUCTS");
+                    assert_eq!(gpu::CHUNKED_PRODUCTS.get(), before_chunked, "declined GPU chunked incremented CHUNKED_PRODUCTS");
+                    assert_eq!(ret, 0);
+                    assert_eq!(out_fb, want, "declined GPU chunked fallback mismatch ({la}x{lb} {label}, {t:?})");
+                }
+            }
+        }
+
+        // Small `chunk_max64 = 1024` plus multi-batch execution (`CHUNK_BATCH_CAP` in {1, 2}) across
+        // all 5 tunings with all-ones and random inputs (exercises carry chains across batch boundaries).
+        for (la, lb) in [(4096usize, 256usize), (16_384, 512)] {
+            let a_ones = vec![u64::MAX; la];
+            let b_ones = vec![u64::MAX; lb];
+            let a_rand: Vec<u64> = (0..la).map(|_| edge_limb(&mut rng)).collect();
+            let b_rand: Vec<u64> = (0..lb).map(|_| edge_limb(&mut rng)).collect();
+            let direct = Product::new(la, lb, &SERIAL.with_chunk_from(None)).unwrap();
+            let (mut want_ones, mut want_rand) = (vec![0u64; la + lb], vec![0u64; la + lb]);
+            let mut dscratch = vec![0u64; direct.scratch_len()];
+            direct.mul(&a_ones, &b_ones, &mut want_ones, &mut dscratch);
+            direct.mul(&a_rand, &b_rand, &mut want_rand, &mut dscratch);
+
+            let extra: Vec<Tuning> = if la == 4096 {
+                tunings.iter().copied().chain([small_chunk64_t]).collect()
+            } else {
+                tunings.to_vec()
+            };
+            for cap in [2usize, 1] {
+                gpu::CHUNK_BATCH_CAP.set(cap);
+                for t in &extra {
+                    let product = Product::new(la, lb, t).unwrap();
+                    let mut scratch = vec![DIRTY; product.scratch_len()];
+                    for (a, b, want, label) in [(&a_ones, &b_ones, &want_ones, "ones"), (&a_rand, &b_rand, &want_rand, "rand")] {
+                        let mut out = vec![DIRTY; la + lb];
+                        let before = gpu::PRODUCTS.get();
+                        let before_chunked = gpu::CHUNKED_PRODUCTS.get();
+                        assert_eq!(product.mul(a, b, &mut out, &mut scratch), 0);
+                        assert_eq!(gpu::PRODUCTS.get(), before + 1);
+                        assert_eq!(gpu::CHUNKED_PRODUCTS.get(), before_chunked + 1);
+                        assert_eq!(&out, want, "multi-batch (cap={cap}) mismatch ({la}x{lb} {label}, {t:?})");
+                    }
+                }
+            }
+            gpu::CHUNK_BATCH_CAP.set(usize::MAX);
+        }
+
+        // Budget decline (`device_memory64 = Some(1)`), `s == 1`, `long <= chunk_len`, and `chunk_len < s` on GPU.
+        {
+            let (l, s) = (edge_l, edge_s);
+            let a: Vec<u64> = (0..l).map(|_| edge_limb(&mut rng)).collect();
+            let b: Vec<u64> = (0..s).map(|_| edge_limb(&mut rng)).collect();
+            let direct_t = SERIAL.with_chunk_from(None);
+            let direct = Product::new(l, s, &direct_t).unwrap();
+            let mut want = vec![0u64; l + s];
+            direct.mul(&a, &b, &mut want, &mut vec![0u64; direct.scratch_len()]);
+
+            // `chunk_len < s` (`chunk_len = 128 < s = 129`) on both GPU 30-bit and GPU 60-bit.
+            for t in &lt_s_tunings {
+                let prod = Product::new(l, s, t).unwrap();
+                let mut out = vec![DIRTY; l + s];
+                let mut scratch = vec![DIRTY; prod.scratch_len()];
+                let before = gpu::PRODUCTS.get();
+                let before_chunked = gpu::CHUNKED_PRODUCTS.get();
+                assert_eq!(prod.mul(&a, &b, &mut out, &mut scratch), 0);
+                assert_eq!(gpu::PRODUCTS.get(), before + 1);
+                assert_eq!(gpu::CHUNKED_PRODUCTS.get(), before_chunked + 1);
+                assert_eq!(out, want, "GPU chunked chunk_len < s mismatch, {t:?}");
+                // `s == 1` and `long <= chunk_len` reuse on GPU.
+                let mut out1 = vec![DIRTY; l + 1];
+                let before = gpu::PRODUCTS.get();
+                let before_chunked = gpu::CHUNKED_PRODUCTS.get();
+                prod.mul(&a, &[b[0]], &mut out1, &mut scratch);
+                assert_eq!(gpu::PRODUCTS.get(), before + 1);
+                assert_eq!(gpu::CHUNKED_PRODUCTS.get(), before_chunked + 1);
+                assert_eq!(out1, schoolbook(&a, &[b[0]])[..l + 1]);
+                let mut out_short = vec![DIRTY; 200];
+                let before = gpu::PRODUCTS.get();
+                let before_chunked = gpu::CHUNKED_PRODUCTS.get();
+                prod.mul(&a[..100], &b[..100], &mut out_short, &mut scratch);
+                assert_eq!(gpu::PRODUCTS.get(), before + 1);
+                assert_eq!(gpu::CHUNKED_PRODUCTS.get(), before_chunked + 1);
+                assert_eq!(out_short, schoolbook(&a[..100], &b[..100])[..200]);
+            }
+
+            // Tight `device_memory64` declines `product_chunked64` cleanly back to CPU.
+            let prod = Product::new(l, s, &t_tight).unwrap();
+            let mut out = vec![DIRTY; l + s];
+            let before = gpu::PRODUCTS.get();
+            let before_chunked = gpu::CHUNKED_PRODUCTS.get();
+            assert_eq!(prod.mul(&a, &b, &mut out, &mut vec![DIRTY; prod.scratch_len()]), 0);
+            assert_eq!(gpu::PRODUCTS.get(), before, "budget-declined GPU64 chunked must fall back to CPU");
+            assert_eq!(gpu::CHUNKED_PRODUCTS.get(), before_chunked);
+            assert_eq!(out, want, "budget-declined GPU64 chunked CPU fallback mismatch");
+        }
+
+        // Direct GPU fast-path when `least <= tier_chunk_max` (zero host scratch), plus budget
+        // fallthrough from direct 60-bit to `product_chunked64`.
+        {
+            let (l, s) = (4096usize, 256usize);
+            let a_ones = vec![u64::MAX; l];
+            let b_ones = vec![u64::MAX; s];
+            let a_rand: Vec<u64> = (0..l).map(|_| edge_limb(&mut rng)).collect();
+            let b_rand: Vec<u64> = (0..s).map(|_| edge_limb(&mut rng)).collect();
+            let direct = Product::new(l, s, &SERIAL.with_chunk_from(None)).unwrap();
+            let (mut want_ones, mut want_rand) = (vec![0u64; l + s], vec![0u64; l + s]);
+            let mut dscratch = vec![0u64; direct.scratch_len()];
+            direct.mul(&a_ones, &b_ones, &mut want_ones, &mut dscratch);
+            direct.mul(&a_rand, &b_rand, &mut want_rand, &mut dscratch);
+
+            for t in &direct_fast_tunings {
+                let prod = Product::new(l, s, t).unwrap();
+                let mut scratch = vec![DIRTY; prod.scratch_len()];
+                for (a, b, want, label) in [(&a_ones, &b_ones, &want_ones, "ones"), (&a_rand, &b_rand, &want_rand, "rand")] {
+                    let mut out = vec![DIRTY; l + s];
+                    let before = gpu::PRODUCTS.get();
+                    let before_chunked = gpu::CHUNKED_PRODUCTS.get();
+                    assert_eq!(prod.mul(a, b, &mut out, &mut scratch), 0);
+                    assert_eq!(gpu::PRODUCTS.get(), before + 1);
+                    assert_eq!(gpu::CHUNKED_PRODUCTS.get(), before_chunked, "expected direct GPU fast-path ({label}, {t:?})");
+                    assert_eq!(&out, want, "direct GPU fast-path mismatch ({label}, {t:?})");
+                    let mut out_least = vec![DIRTY; prod.out_len()];
+                    let before = gpu::PRODUCTS.get();
+                    let top = prod.mul(a, b, &mut out_least, &mut scratch);
+                    assert_eq!(gpu::PRODUCTS.get(), before + 1);
+                    assert_eq!(&out_least[..], &want[..l + s - 1]);
+                    assert_eq!(top, want[l + s - 1]);
+                }
+                gpu::DECLINE.set(true);
+                let mut out_fb = vec![DIRTY; l + s];
+                let before = gpu::PRODUCTS.get();
+                let before_chunked = gpu::CHUNKED_PRODUCTS.get();
+                assert_eq!(prod.mul(&a_rand, &b_rand, &mut out_fb, &mut scratch), 0);
+                gpu::DECLINE.set(false);
+                assert_eq!(gpu::PRODUCTS.get(), before);
+                assert_eq!(gpu::CHUNKED_PRODUCTS.get(), before_chunked);
+                assert_eq!(out_fb, want_rand);
+            }
+
+            // Budget between chunked and direct 60-bit: `product64_whole` declines `too_large` and
+            // `on_device_chunked` falls through to `product_chunked64`.
+            let prod_mid = Product::new(l, s, &t_mid).unwrap();
+            let mut out = vec![DIRTY; l + s];
+            let before = gpu::PRODUCTS.get();
+            let before_chunked = gpu::CHUNKED_PRODUCTS.get();
+            assert_eq!(prod_mid.mul(&a_rand, &b_rand, &mut out, &mut vec![DIRTY; prod_mid.scratch_len()]), 0);
+            assert_eq!(gpu::PRODUCTS.get(), before + 1);
+            assert_eq!(gpu::CHUNKED_PRODUCTS.get(), before_chunked + 1, "expected fallback from direct 60-bit to product_chunked64");
+            assert_eq!(out, want_rand);
+
+            // `device_chunk64` boundary (`3 * len <= cap < 3 * direct_n`): `product64_whole` must
+            // decline `too_large` and fall through to `product_chunked64`.
+            let prod_cap = Product::new(l, s, &t_chunk64_cap).unwrap();
+            let mut out = vec![DIRTY; l + s];
+            let before = gpu::PRODUCTS.get();
+            let before_chunked = gpu::CHUNKED_PRODUCTS.get();
+            assert_eq!(prod_cap.mul(&a_rand, &b_rand, &mut out, &mut vec![DIRTY; prod_cap.scratch_len()]), 0);
+            assert_eq!(gpu::PRODUCTS.get(), before + 1);
+            assert_eq!(gpu::CHUNKED_PRODUCTS.get(), before_chunked + 1, "expected device_chunk64 fallthrough to product_chunked64");
+            assert_eq!(out, want_rand);
+
+            // Single-limb reuse `(1, 1)` on direct fast-path plans (both 30-bit and 60-bit).
+            for t in &direct_fast_tunings {
+                let prod = Product::new(l, s, t).unwrap();
+                let mut out1 = vec![DIRTY; 2];
+                let before = gpu::PRODUCTS.get();
+                assert_eq!(prod.mul(&[u64::MAX], &[u64::MAX], &mut out1, &mut vec![DIRTY; prod.scratch_len()]), 0);
+                assert_eq!(gpu::PRODUCTS.get(), before + 1);
+                assert_eq!(out1, [1, u64::MAX - 1]);
+            }
+        }
+
+        // Small-`s` lifted GPU chunked products on 30-bit and 60-bit (`gpu_chunk_plan32` / `gpu_chunk_plan64`).
+        for (l, s) in [(16_384usize, 1usize), (16_384, 16)] {
+            let a_ones = vec![u64::MAX; l];
+            let b_ones = vec![u64::MAX; s];
+            let a_rand: Vec<u64> = (0..l).map(|_| edge_limb(&mut rng)).collect();
+            let b_rand: Vec<u64> = (0..s).map(|_| edge_limb(&mut rng)).collect();
+            let direct = Product::new(l, s, &SERIAL.with_chunk_from(None)).unwrap();
+            let (mut want_ones, mut want_rand) = (vec![0u64; l + s], vec![0u64; l + s]);
+            let mut dscratch = vec![0u64; direct.scratch_len()];
+            direct.mul(&a_ones, &b_ones, &mut want_ones, &mut dscratch);
+            direct.mul(&a_rand, &b_rand, &mut want_rand, &mut dscratch);
+            for t in &small_s_tunings {
+                let prod = Product::new(l, s, t).unwrap();
+                let mut scratch = vec![DIRTY; prod.scratch_len()];
+                for (a, b, want, label) in [(&a_ones, &b_ones, &want_ones, "ones"), (&a_rand, &b_rand, &want_rand, "rand")] {
+                    let mut out = vec![DIRTY; l + s];
+                    let before = gpu::PRODUCTS.get();
+                    let before_chunked = gpu::CHUNKED_PRODUCTS.get();
+                    assert_eq!(prod.mul(a, b, &mut out, &mut scratch), 0);
+                    assert_eq!(gpu::PRODUCTS.get(), before + 1);
+                    assert_eq!(gpu::CHUNKED_PRODUCTS.get(), before_chunked + 1);
+                    assert_eq!(&out, want, "lifted small-s GPU chunked mismatch ({l}x{s} {label}, {t:?})");
+                }
+            }
+        }
+    }
 }
 
 // The calls on files against the same calls in memory, and what they refuse.
@@ -5157,6 +5722,29 @@ mod files {
         for entry in std::fs::read_dir(&dir.0).unwrap() {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();
             assert!(!name.starts_with(".bigbits-ntt-tmp-"), "leftover staging temp file: {name}");
+        }
+    }
+
+    // OPT-01: `Product::mul_files` automatically inherits `ProductMode::Chunked` with smaller scratch.
+    #[test]
+    fn test_files_chunked_product() {
+        let dir = Dir::new("files-chunked");
+        let mut rng = StdRng::seed_from_u64(0xf11e_c400);
+        let (la, lb) = (18_000usize, 512usize);
+        let a: Vec<u64> = (0..la).map(|_| edge_limb(&mut rng)).collect();
+        let b: Vec<u64> = (0..lb).map(|_| edge_limb(&mut rng)).collect();
+        put(&dir.at("a"), &a);
+        put(&dir.at("b"), &b);
+        let direct_t = Tuning::preset(1).with_chunk_from(None);
+        let direct = Product::new(la, lb, &direct_t).unwrap();
+        let mut want = vec![0u64; la + lb];
+        direct.mul(&a, &b, &mut want, &mut vec![0u64; direct.scratch_len()]);
+        for t in [Tuning::preset(1), Tuning::preset(1).with_wide(Some(0)), ON_POOL.with_chunk_from(Some(1 << 14))] {
+            let plan = Product::new(la, lb, &t).unwrap();
+            assert!(matches!(plan.mode(), Some(ProductMode::Chunked { .. })), "expected Chunked for mul_files, {t:?}");
+            Product::mul_files(&dir.at("a"), &dir.at("b"), &dir.at("ab"), &dir.at("scratch"), &t).unwrap();
+            assert!(!dir.at("scratch").exists(), "chunked scratch file outlived mul_files");
+            assert_eq!(get(&dir.at("ab")), want, "chunked mul_files mismatch, {t:?}");
         }
     }
 }
@@ -6108,4 +6696,378 @@ fn test_phase2_spectrum_error_and_static_sizing() {
     acc2.mul_add_terms(&[(&good, &good, 0, Sign::Plus), (&bad, &good, 64, Sign::Minus)]);
     assert!(matches!(acc2.error(), Some(NttError::Device(why)) if why == "simulated device fault"));
     assert!(matches!(plan.invert(acc2, &mut lo, &mut mid, &mut hi), Err(NttError::Device(why)) if why == "simulated device fault"));
+}
+
+// Phase 3 (OPT-01, OPT-17): exhaustive 1D overlap-add chunking verification matrix.
+#[test]
+fn test_chunked_products_match_direct_and_schoolbook() {
+    let mut rng = StdRng::seed_from_u64(0xc400_0001);
+
+    let check_product = |la: usize, lb: usize, a: &[u64], b: &[u64], t: &Tuning, label: &str| {
+        let direct_t = t.with_chunk_from(None);
+        let direct = Product::new(la, lb, &direct_t).unwrap();
+        assert!(matches!(direct.mode(), Some(ProductMode::Direct(_))));
+        let mut want = vec![0u64; la + lb];
+        direct.mul(a, b, &mut want, &mut vec![0u64; direct.scratch_len()]);
+
+        let product = Product::new(la, lb, t).unwrap();
+        let (tbl_len, scr_len) = Product::lens(la, lb, t).unwrap();
+        assert_eq!((tbl_len, scr_len), (Product::table_len(la, lb, t).unwrap(), Product::scratch_len_for(la, lb, t).unwrap()));
+        assert_eq!(scr_len, product.scratch_len());
+        let mut tables = vec![DIRTY; tbl_len];
+        let lent = Product::new_in(la, lb, &mut tables, t).unwrap();
+        assert_eq!(lent.mode(), product.mode());
+
+        for (plan, kind) in [(&product, "cached"), (&lent, "lent")] {
+            let mut scratch = vec![DIRTY; scr_len];
+            // 1. Exact `least` (`la + lb - 1`): verify returned `top`.
+            let mut out_least = vec![DIRTY; la + lb - 1];
+            let top = plan.mul(a, b, &mut out_least, &mut scratch);
+            assert_eq!(&out_least[..], &want[..la + lb - 1], "{label} ({kind}, least limbs)");
+            assert_eq!(top, want[la + lb - 1], "{label} ({kind}, least top)");
+
+            // 2. `least + 1` (`la + lb`): verify `out[least] == top` and return `0`.
+            let mut out_exact = vec![DIRTY; la + lb];
+            scratch.fill(DIRTY);
+            assert_eq!(plan.mul(a, b, &mut out_exact, &mut scratch), 0, "{label} ({kind}, exact ret)");
+            assert_eq!(out_exact, want, "{label} ({kind}, exact)");
+
+            // 3. `least + 5`: verify trailing zeros.
+            let mut out_extra = vec![DIRTY; la + lb + 4];
+            scratch.fill(DIRTY);
+            assert_eq!(plan.mul(a, b, &mut out_extra, &mut scratch), 0, "{label} ({kind}, extra ret)");
+            assert_eq!(&out_extra[..la + lb], &want[..], "{label} ({kind}, extra limbs)");
+            assert!(out_extra[la + lb..].iter().all(|&v| v == 0), "{label} ({kind}, trailing zeros)");
+        }
+    };
+
+    // 1. Exact geometry coverage: k in {2, 3, 7, 17}, l % c in {0, 1, c - 1}, swapped (la, lb),
+    //    30-bit & 60-bit, ones_product, alternating 0/u64::MAX, boundary spikes, and random.
+    let base32 = SERIAL.with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_ratio(2).with_chunk_max(1024);
+    let base64 = base32.with_wide(Some(0)).with_chunk_max64(1024);
+    let mut seen_k = [false; 4]; // tracks k == 2, 3, 7, 17
+    for (tier_name, base_t) in [("30-bit", base32), ("60-bit", base64)] {
+        let s = 64usize;
+        let probe = Product::new(8192, s, &base_t).unwrap();
+        let Some(ProductMode::Chunked { chunk_len: c_ref, .. }) = probe.mode() else {
+            panic!("expected Chunked mode on {tier_name}");
+        };
+        for (ki, target_k) in [2usize, 3, 7, 17].into_iter().enumerate() {
+            let p_base = Product::new(target_k * c_ref, s, &base_t).unwrap();
+            let Some(ProductMode::Chunked { chunk_len: c, .. }) = p_base.mode() else {
+                panic!("expected Chunked at ({}, {s}) on {tier_name}", target_k * c_ref);
+            };
+            if (target_k * c_ref).div_ceil(c) == target_k {
+                seen_k[ki] = true;
+            }
+            let mut scratch = vec![DIRTY; p_base.scratch_len()];
+            for rem_kind in 0..3 {
+                let l = match rem_kind {
+                    0 => target_k * c,
+                    1 => (target_k - 1) * c + 1,
+                    _ => target_k * c - 1,
+                };
+                assert!(p_base.takes(l, s), "plan must take rem_kind={rem_kind} l={l} s={s}");
+                // All-ones (maximizes carry chains across every chunk boundary) vs closed form `ones_product`.
+                let ones_a = vec![u64::MAX; l];
+                let ones_b = vec![u64::MAX; s];
+                let mut got_ones = vec![DIRTY; l + s + 1];
+                p_base.mul(&ones_a, &ones_b, &mut got_ones, &mut scratch);
+                assert_eq!(got_ones, ones_product(l, s), "ones_product ({tier_name} l={l} s={s} c={c})");
+
+                // Alternating 0 / u64::MAX.
+                let alt_a: Vec<u64> = (0..l).map(|i| if i % 2 == 0 { u64::MAX } else { 0 }).collect();
+                let alt_b: Vec<u64> = (0..s).map(|i| if i % 2 == 0 { 0 } else { u64::MAX }).collect();
+                let mut got_alt = vec![DIRTY; l + s];
+                p_base.mul(&alt_a, &alt_b, &mut got_alt, &mut scratch);
+                check_product(l, s, &alt_a, &alt_b, &base_t, &format!("{tier_name} alt l={l} s={s}"));
+                let direct_t = base_t.with_chunk_from(None);
+                let direct = Product::new(l, s, &direct_t).unwrap();
+                let mut want_alt = vec![0u64; l + s];
+                direct.mul(&alt_a, &alt_b, &mut want_alt, &mut vec![0u64; direct.scratch_len()]);
+                assert_eq!(got_alt, want_alt, "{tier_name} alt on p_base l={l} s={s} c={c}");
+
+                // Boundary spikes at i*c - 1, i*c, i*c + s - 1, i*c + s.
+                let mut spike_a = vec![0u64; l];
+                let mut i = 1usize;
+                while i * c <= l {
+                    for idx in [i * c - 1, i * c, (i * c).saturating_add(s - 1), (i * c).saturating_add(s)] {
+                        if idx < l {
+                            spike_a[idx] = u64::MAX;
+                        }
+                    }
+                    i += 1;
+                }
+                spike_a[0] = u64::MAX;
+                spike_a[l - 1] = u64::MAX;
+                let mut spike_b = vec![0u64; s];
+                spike_b[0] = u64::MAX;
+                spike_b[s - 1] = u64::MAX;
+                let mut got_spike = vec![DIRTY; l + s];
+                p_base.mul(&spike_a, &spike_b, &mut got_spike, &mut scratch);
+                let mut want_spike = vec![0u64; l + s];
+                direct.mul(&spike_a, &spike_b, &mut want_spike, &mut vec![0u64; direct.scratch_len()]);
+                assert_eq!(got_spike, want_spike, "{tier_name} spikes on p_base l={l} s={s} c={c}");
+
+                // Dense random limbs, both (l, s) and swapped (s, l).
+                let rand_a: Vec<u64> = (0..l).map(|_| edge_limb(&mut rng)).collect();
+                let rand_b: Vec<u64> = (0..s).map(|_| edge_limb(&mut rng)).collect();
+                check_product(l, s, &rand_a, &rand_b, &base_t, &format!("{tier_name} rand l={l} s={s}"));
+                if rem_kind == 1 {
+                    check_product(s, l, &rand_b, &rand_a, &base_t, &format!("{tier_name} swapped s={s} l={l}"));
+                }
+            }
+        }
+        // Small shape checked directly against schoolbook.
+        let (sl, ss) = (1000usize, 48usize);
+        let sa: Vec<u64> = (0..sl).map(|_| edge_limb(&mut rng)).collect();
+        let sb: Vec<u64> = (0..ss).map(|_| edge_limb(&mut rng)).collect();
+        let small_t = base_t.with_chunk_max(256).with_chunk_max64(256);
+        let sp = Product::new(sl, ss, &small_t).unwrap();
+        assert!(matches!(sp.mode(), Some(ProductMode::Chunked { .. })));
+        let mut out = vec![DIRTY; sl + ss + 1];
+        sp.mul(&sa, &sb, &mut out, &mut vec![DIRTY; sp.scratch_len()]);
+        assert_eq!(out, schoolbook(&sa, &sb), "{tier_name} small chunked vs schoolbook");
+    }
+    assert!(seen_k.iter().all(|&seen| seen), "not all target chunk counts {{2, 3, 7, 17}} reached: {seen_k:?}");
+
+    // 2. Worker lanes in {1, 2, 4, 8} + cross-pool plan/sizing invariance (skipped on wasm32).
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (l, s) = (8192usize, 64usize);
+        let a_rand: Vec<u64> = (0..l).map(|_| edge_limb(&mut rng)).collect();
+        let b_rand: Vec<u64> = (0..s).map(|_| edge_limb(&mut rng)).collect();
+        let a_ones = vec![u64::MAX; l];
+        let b_ones = vec![u64::MAX; s];
+        let tier_tunings = [
+            ("30-bit", ON_POOL.with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_max(512)),
+            ("60-bit", ON_POOL.with_wide(Some(0)).with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_max64(512)),
+        ];
+        // Build plans outside any custom pool: every pool width must get identical mode, lens, and takes().
+        let outer: Vec<_> = tier_tunings
+            .iter()
+            .map(|(name, t)| {
+                let prod = Product::new(l, s, t).unwrap();
+                let lens = Product::lens(l, s, t).unwrap();
+                assert_eq!(lens.1, prod.scratch_len(), "outer scratch_len_for != scratch_len ({name})");
+                (prod, lens)
+            })
+            .collect();
+        let hw_threads = super::plan_threads();
+        for width in [1usize, 2, 4, 8] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(width).build().unwrap();
+            pool.install(|| {
+                for (ti, (tier_name, t)) in tier_tunings.iter().enumerate() {
+                    let prod = Product::new(l, s, t).unwrap();
+                    let (outer_prod, outer_lens) = &outer[ti];
+                    assert_eq!(prod.mode(), outer_prod.mode(), "mode must be pool-independent ({tier_name}, width={width})");
+                    assert_eq!(Product::lens(l, s, t).unwrap(), *outer_lens, "lens must be pool-independent ({tier_name}, width={width})");
+                    let Some(ProductMode::Chunked { lanes, chunk_len, short_cap, .. }) = prod.mode() else {
+                        panic!("expected Chunked at width={width} ({tier_name})");
+                    };
+                    let k = l.div_ceil(chunk_len);
+                    assert!(k >= 8, "expected >= 8 chunks at width={width}");
+                    assert_eq!(lanes, hw_threads.min(k), "expected lanes == hw_threads.min(k) ({tier_name})");
+                    assert_eq!(
+                        prod.takes(l, short_cap + 1),
+                        outer_prod.takes(l, short_cap + 1),
+                        "takes() must be pool-independent ({tier_name}, width={width})"
+                    );
+                    let active_call_lanes = super::convolution::chunked_call_lanes(lanes, width > 1, width, k, s, chunk_len);
+                    assert_eq!(active_call_lanes, width.min(lanes), "call_lanes mismatch ({tier_name}, width={width})");
+
+                    // Random & all-ones (forces carry ripple through parallel tail stitch!).
+                    check_product(l, s, &a_rand, &b_rand, t, &format!("{tier_name} lanes={width} rand"));
+                    check_product(l, s, &a_ones, &b_ones, t, &format!("{tier_name} lanes={width} ones"));
+                    // Execute the plan constructed OUTSIDE this pool with scratch sized OUTSIDE this pool.
+                    let mut out_cross = vec![DIRTY; l + s + 1];
+                    let mut scr_cross = vec![DIRTY; outer_lens.1];
+                    outer_prod.mul(&a_ones, &b_ones, &mut out_cross, &mut scr_cross);
+                    assert_eq!(out_cross, ones_product(l, s), "{tier_name} cross-pool reuse width={width}");
+                    // Remainder = 1 limb on final chunk (tests last group with 1-limb remainder).
+                    let l_rem1 = (l / chunk_len) * chunk_len + 1;
+                    check_product(l_rem1, s, &a_ones[..l_rem1], &b_ones, t, &format!("{tier_name} lanes={width} rem1 ones"));
+                    // Reused plan with smaller `long` dropping `call_lanes` to 1.
+                    let mut scratch = vec![DIRTY; prod.scratch_len()];
+                    let short_l = chunk_len / 2;
+                    let mut out_short = vec![DIRTY; short_l + s + 1];
+                    prod.mul(&a_rand[..short_l], &b_rand, &mut out_short, &mut scratch);
+                    assert_eq!(out_short, schoolbook(&a_rand[..short_l], &b_rand), "{tier_name} lanes={width} short reuse");
+                    // `s == 1` reuse on parallel plan (tests `spill == 0` in parallel tail stitch!).
+                    let mut out_s1 = vec![DIRTY; l + 2];
+                    prod.mul(&a_ones, &[u64::MAX], &mut out_s1, &mut scratch);
+                    assert_eq!(out_s1, ones_product(l, 1), "{tier_name} lanes={width} s=1 reuse");
+                }
+            });
+        }
+    }
+}
+
+// Phase 3 (Hazards #4A, #4B & `takes()` reuse): `2 * s > chunk_max`, `chunk_len < s`, reuse for
+// shorter/longer/swapped/empty inputs, and `sqr` on a `Chunked` plan.
+#[test]
+fn test_chunked_edge_cases_and_takes() {
+    let mut rng = StdRng::seed_from_u64(0xc400_0002);
+
+    // Hazard #4A & #4B: `2 * s > chunk_max` must NOT panic in `clamp`, and when `chunk_len < s`
+    // (explicitly reached at `(8191, 129)` where `min_n = 256, chunk_len = 128 < s = 129`),
+    // `lanes` MUST drop to 1 and BOTH `mul` and `sqr(&b)` (which exceeds `inner.min_size()` and
+    // takes `Product::sqr`'s chunked fallback!) must be exact.
+    let mut saw_chunk_lt_s = [false; 4];
+    for (ti, (tier_name, t)) in [
+        ("30-bit", SERIAL.with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_ratio(2).with_chunk_max(64)),
+        ("60-bit", SERIAL.with_wide(Some(0)).with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_ratio(2).with_chunk_max64(64)),
+        ("30-bit pool", ON_POOL.with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_ratio(2).with_chunk_max(64)),
+        ("60-bit pool", ON_POOL.with_wide(Some(0)).with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_ratio(2).with_chunk_max64(64)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (l, s) in [(500usize, 200usize), (600, 100), (1500, 256), (8191, 129)] {
+            let prod = Product::new(l, s, &t).unwrap();
+            assert!(prod.takes(l, s), "plan made for ({l}, {s}) must take ({l}, {s}) ({tier_name})");
+            assert!(prod.takes(s, l), "takes must be symmetric ({l}, {s}) ({tier_name})");
+            if let Some(ProductMode::Chunked { inner, chunk_len, short_cap, lanes }) = prod.mode() {
+                if lanes > 1 {
+                    assert!(short_cap <= chunk_len, "Hazard #4B violated: short_cap={short_cap} > chunk_len={chunk_len} with lanes={lanes}");
+                }
+                if chunk_len < s {
+                    assert_eq!(lanes, 1, "Hazard #4B violated: chunk_len={chunk_len} < s={s} must force lanes=1");
+                    assert!(2 * s - 1 > inner.min_size(), "expected sqr({s}) to exercise chunked sqr fallback");
+                    saw_chunk_lt_s[ti] = true;
+                }
+            }
+            let a: Vec<u64> = (0..l).map(|_| edge_limb(&mut rng)).collect();
+            let b: Vec<u64> = (0..s).map(|_| edge_limb(&mut rng)).collect();
+            let mut out = vec![DIRTY; l + s + 1];
+            let mut scratch = vec![DIRTY; prod.scratch_len()];
+            prod.mul(&a, &b, &mut out, &mut scratch);
+            assert_eq!(out, schoolbook(&a, &b), "Hazard #4A/4B ({l}x{s} {tier_name})");
+
+            // `sqr` on the shorter operand (exercises `Product::sqr`'s chunked fallback when `chunk_len < s`!).
+            assert!(prod.takes(s, s), "plan for ({l}, {s}) should take sqr({s}) ({tier_name})");
+            let mut sq = vec![DIRTY; 2 * s + 1];
+            prod.sqr(&b, &mut sq, &mut scratch[..prod.sqr_scratch_len()]);
+            assert_eq!(sq, schoolbook(&b, &b), "sqr({s}) on chunked plan ({l}x{s} {tier_name})");
+        }
+    }
+    assert!(saw_chunk_lt_s.iter().all(|&seen| seen), "chunk_len < s + chunked sqr fallback not reached on all 4 configs: {saw_chunk_lt_s:?}");
+
+    // Voluntary `wide` crossover (`ntt_sizes32(l + s - 1, s).is_ok()`) must NOT force low-ratio
+    // `tier_preserve` chunking into slower 6-prime serial 30-bit chunks, while high-ratio shapes
+    // still chunk in 30-bit and true 30-bit ceiling spills still preserve 30-bit.
+    let p4 = Tuning::preset(4);
+    if p4.wide().is_some_and(|w| w <= 8_500_000) {
+        let low_ratio = Product::new(6_000_000, 2_500_000, &p4).unwrap();
+        assert!(matches!(low_ratio.mode(), Some(ProductMode::Direct(Plan::Wide(_)))), "6M x 2.5M at wide=8.4M must stay Direct 60-bit, got {:?}", low_ratio.mode());
+        let high_ratio = Product::new(12_000_000, 250_000, &p4).unwrap();
+        assert!(matches!(high_ratio.mode(), Some(ProductMode::Chunked { inner: Plan::Pool(_), .. })), "12M x 250K at wide=8.4M should chunk in 30-bit, got {:?}", high_ratio.mode());
+    }
+
+    // `takes()` reuse: shorter (`long <= chunk_len` -> 1 chunk), swapped, `long > long_max` with
+    // `short <= short_cap`, empty `(0, s)` / `(l, 0)`, and `sqr` on a chunked plan.
+    let t = SERIAL.with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_max(512);
+    let (l, s) = (2000usize, 64usize);
+    let prod = Product::new(l, s, &t).unwrap();
+    let Some(ProductMode::Chunked { chunk_len, short_cap, .. }) = prod.mode() else {
+        panic!("expected Chunked");
+    };
+    assert!(short_cap >= s);
+    let mut scratch = vec![DIRTY; prod.scratch_len()];
+
+    // Shorter inputs (`long <= chunk_len` -> 1 chunk).
+    let (sa, sb): (Vec<u64>, Vec<u64>) = ((0..chunk_len.min(100)).map(|_| edge_limb(&mut rng)).collect(), (0..32).map(|_| edge_limb(&mut rng)).collect());
+    assert!(prod.takes(sa.len(), sb.len()) && prod.takes(sb.len(), sa.len()));
+    let mut out = vec![DIRTY; sa.len() + sb.len() + 1];
+    prod.mul(&sa, &sb, &mut out, &mut scratch);
+    assert_eq!(out, schoolbook(&sa, &sb));
+    prod.mul(&sb, &sa, &mut out, &mut scratch);
+    assert_eq!(out, schoolbook(&sb, &sa));
+
+    // Longer `long > long_max` with `short <= short_cap`.
+    let big_l = 3 * l + 17;
+    assert!(prod.takes(big_l, short_cap) && prod.takes(short_cap, big_l));
+    let big_a = vec![u64::MAX; big_l];
+    let cap_b = vec![u64::MAX; short_cap];
+    let mut out_big = vec![DIRTY; big_l + short_cap + 1];
+    prod.mul(&big_a, &cap_b, &mut out_big, &mut scratch);
+    assert_eq!(out_big, ones_product(big_l, short_cap));
+
+    // Empty operands on a chunked plan.
+    assert!(prod.takes(0, s) && prod.takes(l, 0) && prod.takes(0, 0));
+    let mut empty_out = vec![DIRTY; 4];
+    assert_eq!(prod.mul(&[], &cap_b, &mut empty_out, &mut scratch), 0);
+    assert_eq!(empty_out, [0; 4]);
+    empty_out.fill(DIRTY);
+    assert_eq!(prod.mul(&big_a, &[], &mut empty_out, &mut scratch), 0);
+    assert_eq!(empty_out, [0; 4]);
+
+    // `sqr` on a chunked plan (`x.len() <= short_cap.min(chunk_len)`).
+    let sq_len = short_cap.min(chunk_len).min(50);
+    let sq_a: Vec<u64> = (0..sq_len).map(|_| edge_limb(&mut rng)).collect();
+    assert!(prod.takes(sq_len, sq_len));
+    let mut sq_out = vec![DIRTY; 2 * sq_len + 1];
+    prod.sqr(&sq_a, &mut sq_out, &mut scratch[..prod.sqr_scratch_len()]);
+    assert_eq!(sq_out, schoolbook(&sq_a, &sq_a));
+}
+
+// Phase 3 (Hazard #4B): a parallel `Chunked` plan (`lanes > 1`) refuses `short > short_cap` and panics.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[should_panic(expected = "does not take operands")]
+fn test_chunked_parallel_refuses_short_past_short_cap() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    pool.install(|| {
+        let t = ON_POOL.with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_max(512);
+        let prod = Product::new(4096, 64, &t).unwrap();
+        let Some(ProductMode::Chunked { short_cap, lanes, .. }) = prod.mode() else {
+            panic!("wrong mode");
+        };
+        assert!(lanes > 1, "expected parallel chunked plan");
+        assert!(!prod.takes(4096, short_cap + 1), "must reject short > short_cap when lanes > 1");
+        let a = vec![1u64; 4096];
+        let b = vec![1u64; short_cap + 1];
+        let mut out = vec![0u64; a.len() + b.len()];
+        let mut scratch = vec![0u64; prod.scratch_len()];
+        prod.mul(&a, &b, &mut out, &mut scratch);
+    });
+}
+
+// Phase 3 (OPT-01): 30-bit tier preservation past `MAX_LEN32_FIVE` (`31_457_280`) in `--release`.
+#[cfg(target_pointer_width = "64")]
+#[test]
+#[cfg_attr(debug_assertions, ignore)]
+fn test_chunked_preserves_30_bit_tier_past_ceiling() {
+    let (l, s) = (35_000_000usize, 1_000usize);
+    for t in [Tuning::preset(1), Tuning::preset(1).with_wide(None)] {
+        let direct_t = t.with_chunk_from(None);
+        let direct = Product::new(l, s, &direct_t).unwrap();
+        assert!(matches!(direct.mode(), Some(ProductMode::Direct(Plan::Wide(_)))), "direct must spill to 60-bit past 31.4M");
+        let chunked = Product::new(l, s, &t).unwrap();
+        match chunked.mode() {
+            Some(ProductMode::Chunked { inner: Plan::Pool(sizes), .. }) => {
+                assert_eq!(sizes.primes().len(), 5, "35M x 1K should stay in 5-prime 30-bit tier");
+            }
+            other => panic!("expected 30-bit Chunked plan for 35M x 1K, got {other:?}"),
+        }
+        assert!(
+            chunked.scratch_len() * 4 < direct.scratch_len(),
+            "expected >=4x less scratch: chunked={}, direct={}",
+            chunked.scratch_len(),
+            direct.scratch_len()
+        );
+    }
+    // Verify exact `ones_product(35_000_000, 1_000)` in one pass without duplicating 280 MB `want`.
+    let t = Tuning::preset(1);
+    let chunked = Product::new(l, s, &t).unwrap();
+    let a = vec![u64::MAX; l];
+    let b = vec![u64::MAX; s];
+    let mut out = vec![0u64; l + s];
+    let mut scratch = vec![0u64; chunked.scratch_len()];
+    assert_eq!(chunked.mul(&a, &b, &mut out, &mut scratch), 0);
+    assert_eq!(out[0], 1);
+    assert!(out[1..s].iter().all(|&v| v == 0), "ones_product[1..s] must be 0");
+    assert!(out[s..l].iter().all(|&v| v == u64::MAX), "ones_product[s..l] must be u64::MAX");
+    assert_eq!(out[l], u64::MAX - 1);
+    assert!(out[l + 1..].iter().all(|&v| v == u64::MAX), "ones_product[l+1..] must be u64::MAX");
 }

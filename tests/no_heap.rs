@@ -137,6 +137,69 @@ fn products_on_lent_tables_take_no_heap() {
     }
 }
 
+#[test]
+fn chunked_products_on_lent_tables_take_no_heap() {
+    for (la, lb, force) in [(3_072usize, 256usize, true), (18_000, 512, false)] {
+        let (a, b) = (limbs(la, 29), limbs(lb, 31));
+        for base in tiers() {
+            let tuning = if force { base.with_chunk_from(Some(0)) } else { base };
+            let direct_tuning = base.with_chunk_from(None);
+            let direct = Product::new(la, lb, &direct_tuning).unwrap();
+            let (mut want, mut want_sq) = (vec![DIRTY; la + lb], vec![DIRTY; 2 * lb]);
+            let mut direct_scratch = vec![DIRTY; direct.scratch_len().max(Product::new(lb, lb, &direct_tuning).unwrap().scratch_len())];
+            direct.mul(&a, &b, &mut want, &mut direct_scratch);
+            Product::new(lb, lb, &direct_tuning).unwrap().sqr(&b, &mut want_sq, &mut direct_scratch);
+            let want_top = *want.last().unwrap();
+
+            let (sa, sb) = (la - la / 3, lb - lb / 4);
+            let (mut want_short, mut want_short_sq) = (vec![DIRTY; sa + sb], vec![DIRTY; 2 * sb]);
+            Product::new(sa, sb, &direct_tuning).unwrap().mul(&a[..sa], &b[..sb], &mut want_short, &mut direct_scratch);
+            Product::new(sb, sb, &direct_tuning).unwrap().sqr(&b[..sb], &mut want_short_sq, &mut direct_scratch);
+
+            let (tbl, scr) = Product::lens(la, lb, &tuning).unwrap();
+            // Confirm chunking actually engaged and stayed strictly inside linear bounds.
+            assert!(scr < direct.scratch_len(), "expected chunked scratch < direct for ({la}, {lb}) under {tuning:?}");
+            assert!(tbl <= Product::TABLE_SLOPE * (la + lb) / 2 + Product::TABLE_EXTRA);
+            assert!(scr <= Product::SCRATCH_SLOPE * (la + lb) / 2 + Product::SCRATCH_EXTRA);
+
+            let mut tables = vec![DIRTY; tbl];
+            let mut scratch = vec![DIRTY; scr];
+            let (mut got, mut got_least, mut got_top) = (vec![DIRTY; la + lb], vec![DIRTY; la + lb - 1], DIRTY);
+            let (mut got_short, mut got_swap, mut got_sq, mut got_short_sq, mut took) =
+                (vec![DIRTY; sa + sb], vec![DIRTY; sa + sb], vec![DIRTY; 2 * lb], vec![DIRTY; 2 * sb], false);
+            let made = allocations(|| {
+                let (t2, s2) = Product::lens(la, lb, &tuning).unwrap();
+                assert_eq!((t2, s2), (tbl, scr));
+                let product = Product::new_in(la, lb, &mut tables, &tuning).unwrap();
+                assert_eq!(product.scratch_len(), scr);
+                assert_eq!(product.mul(&a, &b, &mut got, &mut scratch), 0);
+                got_top = product.mul(&a, &b, &mut got_least, &mut scratch);
+                took = product.takes(sa, sb) && product.takes(sb, sa) && product.takes(lb, lb) && product.takes(sb, sb);
+                product.mul(&a[..sa], &b[..sb], &mut got_short, &mut scratch);
+                product.mul(&b[..sb], &a[..sa], &mut got_swap, &mut scratch);
+                product.sqr(&b, &mut got_sq, &mut scratch[..product.sqr_scratch_len()]);
+                product.sqr(&b[..sb], &mut got_short_sq, &mut scratch[..product.sqr_scratch_len()]);
+            });
+            assert_eq!(made, 0, "chunked product ({la}, {lb}) on lent tables allocated, {tuning:?}");
+            assert!(got == want && got_least == want[..la + lb - 1] && got_top == want_top, "chunked ({la}, {lb}), {tuning:?}");
+            assert!(took && got_short == want_short && got_swap == want_short && got_sq == want_sq && got_short_sq == want_short_sq, "chunked reuse ({la}, {lb}), {tuning:?}");
+        }
+    }
+    // Pure sizing queries (`table_len`, `scratch_len_for`, `lens`) must NEVER touch or initialize
+    // rayon's global thread pool (nor allocate on the heap), even for multi-thread pooled presets!
+    for pooled in [Tuning::preset(2), Tuning::preset(4), Tuning::preset(8), Tuning::preset(4).with_wide(Some(0))] {
+        let made = allocations(|| {
+            let (t1, s1) = Product::lens(65_536, 4_096, &pooled).unwrap();
+            let t2 = Product::table_len(65_536, 4_096, &pooled).unwrap();
+            let s2 = Product::scratch_len_for(65_536, 4_096, &pooled).unwrap();
+            assert_eq!((t1, s1), (t2, s2));
+            assert!(t1 <= Product::TABLE_SLOPE * (65_536 + 4_096) / 2 + Product::TABLE_EXTRA);
+            assert!(s1 <= Product::SCRATCH_SLOPE * (65_536 + 4_096) / 2 + Product::SCRATCH_EXTRA);
+        });
+        assert_eq!(made, 0, "Product::lens/table_len/scratch_len_for allocated or touched rayon under {pooled:?}");
+    }
+}
+
 // A convolution and a square on `conv`, into `out` (six runs of its length).
 fn convolve(conv: &Convolution, x: &[u64], y: &[u64], out: &mut [u64], scratch: &mut [u64]) {
     let mut runs = out.chunks_exact_mut(conv.len());

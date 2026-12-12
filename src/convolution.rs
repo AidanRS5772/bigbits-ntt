@@ -1,17 +1,17 @@
 //! One prime's cyclic convolution (forward transforms, a pointwise product, one backward), and a
 //! whole product, which chooses its tier.
-use super::crt::{Carry, ScaledCrt32, ScaledCrt64, CRT32, CRT64};
+use super::crt::{AddCarry, Carry, ScaledCrt32, ScaledCrt64, CRT32, CRT64};
 use super::field::{
     as_points, by_arch, limb_residue, load_residue, on_lanes64, with_ntt_prime, Flag, Kernel64, Lanes, Lanes64, Modulus,
-    NTTPrime32, NTTPrime64, NTTPrimeFn, Off, Red, Reduce, Q1, Q2, Q3,
+    NTTPrime32, NTTPrime64, NTTPrimeFn, Off, On, Red, Reduce, Q1, Q2, Q3,
 };
 use super::size::{
-    cyclic32, cyclic64, least_cyclic32, least_cyclic64, ntt_size64, ntt_sizes32, size64_holding, sizes32_holding, Bound, NttError,
-    NttSizes, NttTooLarge, MODULUS64, NTT_MAX_PRIMES, POINTS32, TABLE_POINTS64, TURN_POINTS64,
+    cyclic32, cyclic64, least_cyclic32, least_cyclic64, ntt_cost, ntt_size64, ntt_sizes32, size64_holding, sizes32_holding, Bound, NttError,
+    NttSizes, NttTooLarge, MAX_LEN32_FIVE, MAX_LEN32_SIX, MAX_LEN64, MODULUS64, NTT_MAX_PRIMES, POINTS32, TABLE_POINTS64, TURN_POINTS64,
 };
 use super::transform::{core_halves, each_stretch, fills64, loaded_under, pool_grain, stretches, transform32_on, transform64, transform64_of, under, Shared};
 use super::twiddles::{lend32, lend64, validate_ntt32, validate_ntt64, with_tables32, with_tables64, Lent, LentTables32, LentTables64, NTTBackward, NTTForward, NTTTwidles32, NTTTwidles64};
-use super::{gpu_here, join, join_if, placed, reaches, Device, Tuning};
+use super::{gpu_here, join, join_if, placed, plan_threads, pool_threads, reaches, Device, Tuning};
 
 // Residues of limbs [from, to), limb j at slot `last - j`.
 #[inline(always)]
@@ -450,6 +450,28 @@ impl Plan {
         }
     }
 
+    pub(crate) fn min_size(&self) -> usize {
+        match self {
+            Plan::Pool(sizes) => sizes.sizes().iter().copied().min().unwrap_or(0),
+            Plan::Wide(n) => *n,
+        }
+    }
+
+    // Pure-integer relative transform cost for comparing discrete chunk counts (`no_std`-safe).
+    fn chunk_cost(&self) -> u128 {
+        match self {
+            Plan::Pool(sizes) => sizes.sizes().iter().map(|&n| ntt_cost(n) as u128).sum(),
+            Plan::Wide(n) => {
+                let n = (*n).max(2);
+                let k = n.ilog2();
+                // Piecewise-linear `16 * log2(n)` in Q4 fixed point, strictly monotone in `n`.
+                let frac = ((n as u128) << 4) >> k;
+                let log_q4 = (k as u128) * 16 + (frac - 16);
+                (n as u128).saturating_mul(log_q4.max(16))
+            }
+        }
+    }
+
     // Its tables, built in `tables`: placed as a call is, by what the build counts for against its
     // tier's floor.
     pub(crate) fn lend<'t>(&self, tables: &'t mut [u64], tuning: &Tuning) -> Lent<'t> {
@@ -519,6 +541,171 @@ pub fn ntt_product(
     Ok(())
 }
 
+// Either one full-length NTT or 1D overlap-add chunking over the longer operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProductMode {
+    Direct(Plan),
+    Chunked {
+        inner: Plan,
+        chunk_len: usize,
+        short_cap: usize,
+        lanes: usize,
+    },
+}
+
+impl ProductMode {
+    fn plan(&self) -> Plan {
+        match *self {
+            ProductMode::Direct(plan) | ProductMode::Chunked { inner: plan, .. } => plan,
+        }
+    }
+
+    fn scratch_len(&self, tuning: &Tuning) -> usize {
+        match *self {
+            ProductMode::Direct(plan) => plan.scratch_len(tuning),
+            ProductMode::Chunked { inner, short_cap, lanes, .. } => {
+                let spec_words = inner.spectrum_len();
+                if lanes <= 1 {
+                    2 * spec_words
+                } else {
+                    (1 + lanes) * spec_words + (lanes - 1) * short_cap
+                }
+            }
+        }
+    }
+}
+
+fn chunked_work(inner: &Plan, num_chunks: usize, tuning: &Tuning) -> (usize, Option<usize>) {
+    let (points, floor) = match inner {
+        Plan::Pool(sizes) => (sizes.points(), tuning.pool_from),
+        Plan::Wide(n) => (n.saturating_mul(3), tuning.pool_from64),
+    };
+    // 1 forward transform of the short operand + 2 transforms (forward + backward) per chunk.
+    let transforms = num_chunks.saturating_mul(2).saturating_add(1);
+    (points.saturating_mul(transforms), floor)
+}
+
+fn plan_chunked(len_a: usize, len_b: usize, direct: Plan, tuning: &Tuning) -> Option<ProductMode> {
+    tuning.chunk_from?;
+    let (l, s) = (len_a.max(len_b), len_a.min(len_b));
+    if l < 2usize.saturating_mul(s) {
+        return None;
+    }
+    let direct_len = l + s - 1;
+
+    // Prefer 30-bit `inner` whenever `2 * s` fits inside the 30-bit pool's reach and below `wide`.
+    let tier32_reach = if ntt_sizes32(MAX_LEN32_FIVE, s).is_ok() {
+        Some(MAX_LEN32_FIVE)
+    } else if ntt_sizes32(MAX_LEN32_SIX, s).is_ok() {
+        Some(MAX_LEN32_SIX)
+    } else {
+        None
+    };
+    let wide_cap = tuning.wide.map_or(usize::MAX, |w| w.saturating_sub(1));
+    let tier32_max = tier32_reach.map_or(0, |r| r.min(wide_cap));
+    let use_pool = tier32_max >= 2 * s && ntt_sizes32(2 * s, s).is_ok();
+    let (tier_max, tier_chunk_max) = if use_pool { (tier32_max, tuning.chunk_max) } else { (MAX_LEN64, tuning.chunk_max64) };
+    // Never panic when `2 * s > tier_chunk_max`; fall back to `Direct` if `2 * s > tier_max`.
+    if 2 * s > tier_max {
+        return None;
+    }
+    let upper = tier_max.min(tier_chunk_max).max(2 * s);
+
+    // Triggers: mandatory 30-bit tier preservation (only when 30-bit truly cannot hold `direct_len`,
+    // not when `tuning.wide` voluntarily picked 60-bit as faster), or same-tier performance crossover.
+    let direct_pool = if use_pool {
+        match direct {
+            Plan::Pool(sizes) => Some(sizes),
+            Plan::Wide(_) => ntt_sizes32(direct_len, s).ok(),
+        }
+    } else {
+        None
+    };
+    let tier_preserve = use_pool && direct_pool.is_none();
+    let same_tier = reaches(tuning.chunk_from, direct_len)
+        && l >= tuning.chunk_ratio.saturating_mul(s)
+        && (s >= tuning.chunk_min_short || direct_len > tier_chunk_max);
+    if !tier_preserve && !same_tier {
+        return None;
+    }
+
+    // Score discrete candidate chunk counts `k >= k_min >= 2` to avoid last-chunk padding waste.
+    let c_max = (upper - s + 1).max(1);
+    let k_min = l.div_ceil(c_max).max(2);
+    let prod = (l as u128).saturating_mul(s as u128).saturating_mul(245) / 100;
+    let c_star = (prod.isqrt() as usize).clamp(s, c_max);
+    let candidates = [(l / c_star).max(k_min), l.div_ceil(c_star).max(k_min), k_min];
+
+    let mut best: Option<(u128, Plan)> = None;
+    for (idx, &k) in candidates.iter().enumerate() {
+        if candidates[..idx].contains(&k) {
+            continue;
+        }
+        let c_k = l.div_ceil(k);
+        let need_len = c_k + s - 1;
+        let inner = if use_pool {
+            ntt_sizes32(need_len, s).ok().map(Plan::Pool)
+        } else {
+            ntt_size64(need_len, s).ok().map(Plan::Wide)
+        };
+        if let Some(inner) = inner {
+            let score = 100u128.saturating_add(245u128.saturating_mul(k as u128)).saturating_mul(inner.chunk_cost());
+            if best.is_none_or(|(least, _)| score < least) {
+                best = Some((score, inner));
+            }
+        }
+    }
+    let (best_score, inner) = best?;
+    let min_n = inner.min_size();
+    if !tier_preserve {
+        // Keep both sides in the same cost units (`Plan::Pool` vs `Plan::Pool`, `Plan::Wide` vs `Plan::Wide`).
+        let direct_ref = direct_pool.map_or(direct, Plan::Pool);
+        let direct_score = 345u128.saturating_mul(direct_ref.chunk_cost());
+        if min_n >= direct_len || best_score.saturating_mul(100) > direct_score.saturating_mul(92) {
+            return None;
+        }
+    }
+    let chunk_len = (min_n - s + 1).min(l.div_ceil(2)).max(1);
+
+    // Hard compile-time `TABLE_SLOPE` / `SCRATCH_SLOPE` budget gate.
+    let direct_table_budget = (Product::TABLE_SLOPE / 2)
+        .saturating_mul(len_a.saturating_add(len_b))
+        .saturating_add(Product::TABLE_EXTRA);
+    let direct_scratch_budget = (Product::SCRATCH_SLOPE / 2)
+        .saturating_mul(len_a.saturating_add(len_b))
+        .saturating_add(Product::SCRATCH_EXTRA);
+    let spec_words = inner.spectrum_len();
+    let serial_scratch = 2usize.saturating_mul(spec_words);
+    if inner.table_len() > direct_table_budget || serial_scratch > direct_scratch_budget {
+        return None;
+    }
+
+    // Parallel chunk-group lane cap (`OPT-17`): cap `short_cap <= chunk_len` whenever `lanes > 1`
+    // so every chunk before a group's final chunk stays inside `out_g`, and the final chunk's
+    // overlap `0..s` fits inside `out_g[out_g.len() - chunk_len..]`. Uses `plan_threads()` rather
+    // than `rayon::current_num_threads()` so planning/sizing queries never initialize the global
+    // rayon pool and stay identical across every pool width; `product_chunked` clamps `call_lanes`
+    // to the active pool at call time.
+    let num_chunks = l.div_ceil(chunk_len);
+    let raw_short_cap = min_n - chunk_len + 1;
+    let parallel_short_cap = raw_short_cap.min(chunk_len);
+    let (total_work, floor) = chunked_work(&inner, num_chunks, tuning);
+    let lanes = if parallel_short_cap >= s && num_chunks >= 2 && reaches(floor, total_work) {
+        let threads = plan_threads();
+        if threads <= 1 {
+            1
+        } else {
+            let per_extra = spec_words.saturating_add(parallel_short_cap);
+            let max_by_scratch = 1 + direct_scratch_budget.saturating_sub(serial_scratch) / per_extra.max(1);
+            threads.min(num_chunks).min(max_by_scratch).max(1)
+        }
+    } else {
+        1
+    };
+    let short_cap = if lanes > 1 { parallel_short_cap } else { raw_short_cap };
+    Some(ProductMode::Chunked { inner, chunk_len, short_cap, lanes })
+}
+
 /// A product of two big integers, a times b, on number-theoretic transforms: the tier, its primes
 /// and their sizes chosen for the operands' lengths, every prime's convolution, the CRT, and the
 /// carries, into the product's own limbs.
@@ -567,7 +754,7 @@ pub fn ntt_product(
 /// ```
 #[derive(Clone, Copy, Debug)]
 pub struct Product<'t> {
-    plan: Option<Plan>,
+    mode: Option<ProductMode>,
     lens: (usize, usize),
     lent: Option<Lent<'t>>,
     tuning: Tuning,
@@ -584,8 +771,13 @@ impl Product<'static> {
 
     // The plan for the lengths, with no tables yet: the process's, or those `new_in` lends it.
     fn made(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<Self, NttError> {
-        let plan = if len_a == 0 || len_b == 0 { None } else { Some(plan(len_a, len_b, tuning)?) };
-        Ok(Product { plan, lens: (len_a, len_b), lent: None, tuning: *tuning })
+        let mode = if len_a == 0 || len_b == 0 {
+            None
+        } else {
+            let direct = plan(len_a, len_b, tuning)?;
+            Some(plan_chunked(len_a, len_b, direct, tuning).unwrap_or(ProductMode::Direct(direct)))
+        };
+        Ok(Product { mode, lens: (len_a, len_b), lent: None, tuning: *tuning })
     }
 
     /// The `u64` words of tables [`new_in`](Product::new_in) takes for these lengths under
@@ -605,7 +797,7 @@ impl Product<'static> {
     /// pass.
     pub fn lens(len_a: usize, len_b: usize, tuning: &Tuning) -> Result<(usize, usize), NttError> {
         let product = Product::made(len_a, len_b, tuning)?;
-        Ok((product.plan.map_or(0, |plan| plan.table_len()), product.scratch_len()))
+        Ok((product.mode.map_or(0, |mode| mode.plan().table_len()), product.scratch_len()))
     }
 
     /// With [`TABLE_EXTRA`](Self::TABLE_EXTRA), the line every product's tables are under:
@@ -671,8 +863,13 @@ impl<'t> Product<'t> {
     /// preset) runs there as [`new`](Product::new)'s does, on the device's own tables.
     pub fn new_in(len_a: usize, len_b: usize, tables: &'t mut [u64], tuning: &Tuning) -> Result<Self, NttError> {
         let mut product: Product<'t> = Product::made(len_a, len_b, tuning)?;
-        product.lent = product.plan.map(|plan| plan.lend(tables, tuning));
+        product.lent = product.mode.map(|mode| mode.plan().lend(tables, tuning));
         Ok(product)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mode(&self) -> Option<ProductMode> {
+        self.mode
     }
 
     /// Whether the plan multiplies operands of `len_a` and `len_b` limbs: whether its transforms
@@ -694,10 +891,18 @@ impl<'t> Product<'t> {
         if len_a == 0 || len_b == 0 {
             return true;
         }
-        let Some(len) = len_a.checked_add(len_b - 1) else {
+        let Some(mode) = self.mode else {
             return false;
         };
-        self.plan.is_some_and(|plan| plan.holds(len, len_a.min(len_b)))
+        match mode {
+            ProductMode::Direct(plan) => len_a.checked_add(len_b - 1).is_some_and(|len| plan.holds(len, len_a.min(len_b))),
+            ProductMode::Chunked { inner, chunk_len, short_cap, lanes } => {
+                let (long, short) = (len_a.max(len_b), len_a.min(len_b));
+                long.checked_add(short - 1).is_some()
+                    && (lanes == 1 || short <= short_cap)
+                    && chunk_len.checked_add(short - 1).is_some_and(|need| inner.holds(need, chunk_len.min(short)))
+            }
+        }
     }
 
     /// The least limbs `out` may be in a call on the lengths the plan was made for: `len_a +
@@ -715,7 +920,7 @@ impl<'t> Product<'t> {
     /// most `SCRATCH_SLOPE * N + SCRATCH_EXTRA` for operands of at most N limbs each
     /// ([`SCRATCH_SLOPE`](Product::SCRATCH_SLOPE)).
     pub fn scratch_len(&self) -> usize {
-        self.plan.map_or(0, |plan| plan.scratch_len(&self.tuning))
+        self.mode.map_or(0, |mode| mode.scratch_len(&self.tuning))
     }
 
     /// The limbs of scratch [`sqr`](Self::sqr) takes: at most [`scratch_len`](Self::scratch_len).
@@ -763,8 +968,22 @@ impl<'t> Product<'t> {
         assert!(scratch.len() >= need, "a product takes {need} limbs of scratch and was given {}", scratch.len());
         let (limbs, past) = out.split_at_mut(least);
         let mut top = 0;
-        if let (Some(plan), true) = (&self.plan, least > 0) {
-            product_any(plan, self.lent.as_ref(), a, b, Out::Carried(limbs, &mut top), scratch, &self.tuning);
+        if let (Some(mode), true) = (self.mode, least > 0) {
+            match mode {
+                ProductMode::Direct(plan) => {
+                    product_any(&plan, self.lent.as_ref(), a, b, Out::Carried(limbs, &mut top), scratch, &self.tuning);
+                }
+                ProductMode::Chunked { inner, chunk_len, short_cap, lanes } => match b {
+                    None if inner.holds(least, a.len()) => {
+                        product_any(&inner, self.lent.as_ref(), a, None, Out::Carried(limbs, &mut top), scratch, &self.tuning);
+                    }
+                    _ => {
+                        let b = b.unwrap_or(a);
+                        let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+                        product_chunked(inner, chunk_len, short_cap, lanes, self.lent.as_ref(), long, short, limbs, &mut top, scratch, &self.tuning);
+                    }
+                },
+            }
         }
         // The top limb goes after the others where `out` has the room, and zeros after it.
         match past.split_first_mut() {
@@ -1349,4 +1568,699 @@ fn primes32(primes: &[usize], sizes: &[usize], lent: Option<&[LentTables32<'_>]>
 
 fn prime64<Q: NTTPrime64>(a: &[u64], b: Option<&[u64]>, res: &mut [u64], second: &mut [u64], lent: Option<LentTables64<'_>>, tuning: &Tuning) {
     with_tables64!(Q, lent, res.len(), tuning, |tw| convolution64::<Q>(a, b, res, tw, second, tuning))
+}
+
+// GPU chunked re-planning thresholds: CPU `plan_chunked` sizes chunks for L1/L2 cache (`~isqrt(l*s)`),
+// which can drop to 1.6K–32K points when `s` is small and starve GPU occupancy across hundreds of
+// tiny dispatches. Because GPU chunking uses zero host scratch, `on_device_chunked` can lift tiny
+// chunks into the GPU occupancy sweet spot while staying within `chunk_max` / `chunk_max64` and
+// `device_wide`, falling back to the base plan if a larger chunk exceeds VRAM budgets.
+#[cfg(feature = "wgpu")]
+const GPU_MIN_CHUNK32: usize = 1 << 17;
+#[cfg(feature = "wgpu")]
+const GPU_TARGET_CHUNK32: usize = 1 << 18;
+#[cfg(feature = "wgpu")]
+const GPU_MIN_CHUNK64: usize = 1 << 16;
+#[cfg(feature = "wgpu")]
+const GPU_TARGET_CHUNK64: usize = 1 << 17;
+
+#[cfg(feature = "wgpu")]
+pub(crate) fn gpu_chunk_plan32(l: usize, s: usize, base_sizes: NttSizes, base_chunk_len: usize, tuning: &Tuning) -> (NttSizes, usize) {
+    let base_min_n = base_sizes.sizes().iter().copied().min().unwrap_or(0);
+    let least = l + s - 1;
+    let wide_cap = tuning.device_wide.map_or(usize::MAX, |w| w.saturating_sub(1));
+    let upper = tuning.chunk_max.min(wide_cap).min(least);
+    if base_min_n >= GPU_MIN_CHUNK32.min(upper) || l <= base_chunk_len || upper < 2usize.saturating_mul(s) {
+        return (base_sizes, base_chunk_len);
+    }
+    let target_n = GPU_TARGET_CHUNK32.min(upper);
+    let c_max = upper.saturating_sub(s).saturating_add(1).max(base_chunk_len);
+    let k_min = l.div_ceil(c_max).max(2);
+    let c_target = target_n.saturating_sub(s).saturating_add(1).clamp(base_chunk_len, c_max);
+    let candidates = [(l / c_target).max(k_min), l.div_ceil(c_target).max(k_min), k_min];
+    let mut best: Option<(u128, NttSizes)> = None;
+    for (idx, &k) in candidates.iter().enumerate() {
+        if candidates[..idx].contains(&k) {
+            continue;
+        }
+        let c_k = l.div_ceil(k);
+        let need = c_k + s - 1;
+        if need > upper {
+            continue;
+        }
+        if let Ok(sizes) = ntt_sizes32(need, s) {
+            let min_n = sizes.sizes().iter().copied().min().unwrap_or(0);
+            if min_n >= least || min_n <= base_min_n {
+                continue;
+            }
+            let score = 100u128.saturating_add(245u128.saturating_mul(k as u128)).saturating_mul(Plan::Pool(sizes).chunk_cost());
+            if best.is_none_or(|(least_s, _)| score < least_s) {
+                best = Some((score, sizes));
+            }
+        }
+    }
+    if let Some((_, sizes)) = best {
+        let min_n = sizes.sizes().iter().copied().min().unwrap_or(0);
+        let chunk_len = (min_n - s + 1).min(c_max).min(l.div_ceil(2)).max(1);
+        (sizes, chunk_len)
+    } else {
+        (base_sizes, base_chunk_len)
+    }
+}
+
+// Prefer low-odd-part 60-bit sizes (`odd in {1, 3, 5, 9}`) on GPU so chunk transforms run in a
+// single outer trip without register-heavy 27/45/135 multi-trip stages; fall back to `ntt_size64`
+// if no low-odd-part size fits under `cap`.
+#[cfg(feature = "wgpu")]
+fn gpu_size64(need: usize, terms: usize, cap: usize) -> Result<usize, NttTooLarge> {
+    let plain = ntt_size64(need, terms)?;
+    let mut best: Option<usize> = None;
+    for odd in [1usize, 3, 5, 9] {
+        let q = need.div_ceil(odd);
+        let Some(two) = q.checked_next_power_of_two() else {
+            continue;
+        };
+        let Some(size) = odd.checked_mul(two) else {
+            continue;
+        };
+        if size < cap && ntt_size64(size, terms) == Ok(size) && best.is_none_or(|b| size < b) {
+            best = Some(size);
+        }
+    }
+    Ok(best.unwrap_or(plain))
+}
+
+#[cfg(feature = "wgpu")]
+pub(crate) fn gpu_chunk_plan64(l: usize, s: usize, base_n: usize, base_chunk_len: usize, tuning: &Tuning) -> (usize, usize) {
+    let least = l + s - 1;
+    let upper = tuning.chunk_max64.min(least);
+    if base_n >= GPU_MIN_CHUNK64.min(upper) || l <= base_chunk_len || upper < 2usize.saturating_mul(s) {
+        return (base_n, base_chunk_len);
+    }
+    let target_n = GPU_TARGET_CHUNK64.min(upper);
+    let c_max = upper.saturating_sub(s).saturating_add(1).max(base_chunk_len);
+    let k_min = l.div_ceil(c_max).max(2);
+    let c_target = target_n.saturating_sub(s).saturating_add(1).clamp(base_chunk_len, c_max);
+    let candidates = [(l / c_target).max(k_min), l.div_ceil(c_target).max(k_min), k_min];
+    let mut best: Option<(u128, usize)> = None;
+    for (idx, &k) in candidates.iter().enumerate() {
+        if candidates[..idx].contains(&k) {
+            continue;
+        }
+        let c_k = l.div_ceil(k);
+        let need = c_k + s - 1;
+        if need > upper {
+            continue;
+        }
+        if let Ok(n) = gpu_size64(need, s, least) {
+            if n >= least || n <= base_n {
+                continue;
+            }
+            let score = 100u128.saturating_add(245u128.saturating_mul(k as u128)).saturating_mul(Plan::Wide(n).chunk_cost());
+            if best.is_none_or(|(least_s, _)| score < least_s) {
+                best = Some((score, n));
+            }
+        }
+    }
+    if let Some((_, n)) = best {
+        let chunk_len = (n - s + 1).min(c_max).min(l.div_ceil(2)).max(1);
+        (n, chunk_len)
+    } else {
+        (base_n, base_chunk_len)
+    }
+}
+
+#[cfg(feature = "wgpu")]
+fn on_device_chunked(inner: Plan, chunk_len: usize, long: &[u64], short: &[u64], out: &mut [u64], top: &mut u64, tuning: &Tuning) -> bool {
+    let least = long.len() + short.len() - 1;
+    if !reaches(tuning.device_from, least) {
+        return false;
+    }
+    let chunk_need = chunk_len.min(long.len()) + short.len() - 1;
+    let terms = short.len().min(chunk_len);
+    if !reaches(tuning.device_wide, chunk_need) {
+        // When the whole product already fits inside the 30-bit cache/VRAM target (`chunk_max`)
+        // without crossing `device_wide`, a single direct GPU convolution avoids per-chunk
+        // dispatch overhead and low small-grid occupancy while requiring zero host scratch.
+        if least <= tuning.chunk_max && !reaches(tuning.device_wide, least) {
+            if let Ok(direct_sizes) = ntt_sizes32(least, short.len()) {
+                match super::gpu::product(&direct_sizes, long, Some(short), Out::Carried(&mut *out, &mut *top), tuning) {
+                    Ok(()) => return true,
+                    Err(e) if !e.too_large => return false,
+                    Err(_) => super::gpu::release_buffers(),
+                }
+            }
+        }
+        let sizes = match inner {
+            Plan::Pool(sizes) => Ok(sizes),
+            Plan::Wide(_) => ntt_sizes32(chunk_need, terms),
+        };
+        if let Ok(sizes) = sizes {
+            let (gpu_sizes, gpu_chunk_len) = gpu_chunk_plan32(long.len(), short.len(), sizes, chunk_len, tuning);
+            return match super::gpu::product_chunked32(&gpu_sizes, gpu_chunk_len, long, short, out, top, tuning) {
+                Ok(()) => true,
+                Err(e) if e.too_large && (gpu_sizes != sizes || gpu_chunk_len != chunk_len) => {
+                    super::gpu::product_chunked32(&sizes, chunk_len, long, short, out, top, tuning).is_ok()
+                }
+                Err(_) => false,
+            };
+        }
+    }
+    if least <= tuning.chunk_max64 {
+        if let Ok(direct_n) = ntt_size64(least, short.len()) {
+            match super::gpu::product64_whole(direct_n, long, Some(short), Out::Carried(&mut *out, &mut *top), tuning) {
+                Ok(()) => return true,
+                Err(e) if !e.too_large => return false,
+                Err(_) => {}
+            }
+        }
+    }
+    let n = match inner {
+        Plan::Wide(n) => Ok(n),
+        Plan::Pool(_) => ntt_size64(chunk_need, terms),
+    };
+    let Ok(n) = n else {
+        return false;
+    };
+    let (gpu_n, gpu_chunk_len) = gpu_chunk_plan64(long.len(), short.len(), n, chunk_len, tuning);
+    match super::gpu::product_chunked64(gpu_n, gpu_chunk_len, long, short, out, top, tuning) {
+        Ok(()) => true,
+        Err(e) if e.too_large && (gpu_n != n || gpu_chunk_len != chunk_len) => {
+            super::gpu::product_chunked64(n, chunk_len, long, short, out, top, tuning).is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
+pub(crate) fn chunked_call_lanes(lanes: usize, on_pool: bool, active_threads: usize, k: usize, s: usize, chunk_len: usize) -> usize {
+    if lanes > 1 && on_pool && active_threads > 1 {
+        let min_chunks_per_group = s.div_ceil(chunk_len).max(1);
+        lanes.min(active_threads).min(k / min_chunks_per_group).max(1)
+    } else {
+        1
+    }
+}
+
+// 1D overlap-add chunked multiplication over `long` (`l >= s >= 1`): transforms `short` once into
+// `b_spec`, then streams chunks of `long` (on GPU if accepted, else serially or across parallel
+// chunk groups on the CPU).
+#[allow(clippy::too_many_arguments)]
+fn product_chunked(
+    inner: Plan,
+    chunk_len: usize,
+    short_cap: usize,
+    lanes: usize,
+    lent: Option<&Lent<'_>>,
+    long: &[u64],
+    short: &[u64],
+    out: &mut [u64],
+    top: &mut u64,
+    scratch: &mut [u64],
+    tuning: &Tuning,
+) {
+    let (l, s) = (long.len(), short.len());
+    debug_assert!(l >= s && s >= 1 && chunk_len >= 1 && out.len() == l + s - 1);
+    #[cfg(feature = "wgpu")]
+    if on_device_chunked(inner, chunk_len, long, short, out, top, tuning) {
+        #[cfg(test)]
+        super::gpu::PRODUCTS.set(super::gpu::PRODUCTS.get() + 1);
+        return;
+    }
+    let k = l.div_ceil(chunk_len);
+    let (total_work, floor) = chunked_work(&inner, k, tuning);
+    placed(floor, total_work, tuning, |t| {
+        let spec_words = inner.spectrum_len();
+        let active_threads = if t.on_pool { pool_threads() } else { 1 };
+        let call_lanes = chunked_call_lanes(lanes, t.on_pool, active_threads, k, s, chunk_len);
+        let (b_spec, rest) = scratch.split_at_mut(spec_words);
+        let (work_all, rest) = rest.split_at_mut(call_lanes * spec_words);
+        let tails = if call_lanes > 1 { &mut rest[..(call_lanes - 1) * short_cap] } else { &mut [] };
+
+        // Step 1: transform `short` once into `b_spec`.
+        forward_spec(&inner, lent, short, b_spec, t);
+
+        // Build CRT constants once and share by reference across all chunks and lanes.
+        let mut run = |crt: ChunkCrt<'_>| {
+            if call_lanes == 1 {
+                // Step 2: serial chunk loop (parallelizing inside each chunk if `t.on_pool`).
+                *top = run_chunk_range(&crt, lent, long, short, b_spec, work_all, out, None, 0, k, chunk_len, t);
+                return;
+            }
+
+            // Step 3: parallel chunk groups writing to strictly disjoint slices of `out` + private
+            // `short_cap`-limb tail buffers, followed by one linear serial tail stitch.
+            // Keep `lane_t` pooled when `k` splits unevenly across lanes (e.g., 3 chunks on 2 threads)
+            // so early-finishing threads can steal inner prime work from heavier lanes.
+            let balanced = k.is_multiple_of(call_lanes) || k >= 3 * call_lanes;
+            let lane_t = if call_lanes >= active_threads && balanced { t.unpooled() } else { *t };
+            let mut final_top = run_chunk_groups(
+                &crt,
+                lent,
+                long,
+                short,
+                b_spec,
+                work_all,
+                tails,
+                out,
+                0,
+                call_lanes,
+                call_lanes,
+                k,
+                chunk_len,
+                short_cap,
+                &lane_t,
+            );
+            for g in 0..call_lanes - 1 {
+                let c1 = (g + 1) * k / call_lanes;
+                let start = c1 * chunk_len;
+                let tail = &tails[g * short_cap..g * short_cap + s];
+                add_tail(&mut out[start..], &mut final_top, tail);
+            }
+            *top = final_top;
+        };
+        match inner {
+            Plan::Pool(sizes) => {
+                let scaled = CRT32.scaled(&sizes);
+                run(ChunkCrt::Pool(sizes, &scaled));
+            }
+            Plan::Wide(n) => {
+                let scaled = CRT64.scaled(n);
+                run(ChunkCrt::Wide(n, &scaled));
+            }
+        }
+    });
+}
+
+enum ChunkCrt<'a> {
+    Pool(NttSizes, &'a ScaledCrt32),
+    Wide(usize, &'a ScaledCrt64),
+}
+
+// Forward-transform `src` across all primes of `plan` into a packed spectrum slice `dst`.
+fn forward_spec(plan: &Plan, lent: Option<&Lent<'_>>, src: &[u64], dst: &mut [u64], tuning: &Tuning) {
+    match plan {
+        Plan::Pool(sizes) => {
+            let pts = &mut as_points(dst)[..sizes.points()];
+            forward_primes32(sizes.primes(), sizes.sizes(), lent.map(Lent::pool), src, pts, tuning);
+        }
+        Plan::Wide(n) => {
+            let n = *n;
+            let (b1, rest) = dst[..3 * n].split_at_mut(n);
+            let (b2, b3) = rest.split_at_mut(n);
+            let tw = |j: usize| lent.map(|lent| lent.wide(j));
+            if tuning.on_pool {
+                join(
+                    || forward_prime64::<Q1>(src, b1, tw(0), tuning),
+                    || join(|| forward_prime64::<Q2>(src, b2, tw(1), tuning), || forward_prime64::<Q3>(src, b3, tw(2), tuning)),
+                );
+            } else {
+                forward_prime64::<Q1>(src, b1, tw(0), tuning);
+                forward_prime64::<Q2>(src, b2, tw(1), tuning);
+                forward_prime64::<Q3>(src, b3, tw(2), tuning);
+            }
+        }
+    }
+}
+
+struct ForwardPrime32<'a> {
+    src: &'a [u64],
+    dst: &'a mut [u32],
+    lent: Option<LentTables32<'a>>,
+    tuning: &'a Tuning,
+}
+
+impl NTTPrimeFn for ForwardPrime32<'_> {
+    type Out = ();
+    fn call<P: NTTPrime32>(self) {
+        with_tables32!(P, self.lent, self.dst.len(), |tw| forward32::<P>(self.src, self.dst, tw, self.tuning))
+    }
+}
+
+fn forward_primes32(primes: &[usize], sizes: &[usize], lent: Option<&[LentTables32<'_>]>, src: &[u64], mut pts: &mut [u32], tuning: &Tuning) {
+    let lent_at = |j: usize| lent.map(|lent| lent[j]);
+    if !tuning.on_pool {
+        for (j, (&prime, &n)) in primes.iter().zip(sizes).enumerate() {
+            let (buf, rest) = pts.split_at_mut(n);
+            with_ntt_prime(prime, ForwardPrime32 { src, dst: buf, lent: lent_at(j), tuning });
+            pts = rest;
+        }
+        return;
+    }
+    if let [prime] = primes {
+        return with_ntt_prime(*prime, ForwardPrime32 { src, dst: &mut pts[..sizes[0]], lent: lent_at(0), tuning });
+    }
+    let half = primes.len() / 2;
+    let (first, last) = pts.split_at_mut(sizes[..half].iter().sum());
+    let (lent_first, lent_last) = (lent.map(|lent| &lent[..half]), lent.map(|lent| &lent[half..]));
+    join(
+        || forward_primes32(&primes[..half], &sizes[..half], lent_first, src, first, tuning),
+        || forward_primes32(&primes[half..], &sizes[half..], lent_last, src, last, tuning),
+    );
+}
+
+fn forward_prime64<Q: NTTPrime64>(src: &[u64], dst: &mut [u64], lent: Option<LentTables64<'_>>, tuning: &Tuning) {
+    with_tables64!(Q, lent, dst.len(), tuning, |tw| forward64::<Q>(src, dst, tw, tuning))
+}
+
+struct ChunkPrime32<'a> {
+    chunk: &'a [u64],
+    b_spec: &'a [u32],
+    work: &'a mut [u32],
+    lent: Option<LentTables32<'a>>,
+    tuning: &'a Tuning,
+}
+
+impl NTTPrimeFn for ChunkPrime32<'_> {
+    type Out = ();
+    fn call<P: NTTPrime32>(self) {
+        let n = self.work.len();
+        with_tables32!(P, self.lent, n, |tw| {
+            forward32::<P>(self.chunk, self.work, tw, self.tuning);
+            pointwise32::<P, Off>(self.work, Some(self.b_spec), pool_grain(n, self.tuning));
+            transform32_on::<P, NTTBackward>(self.work, tw, self.tuning);
+        })
+    }
+}
+
+fn chunk_primes32(
+    primes: &[usize],
+    sizes: &[usize],
+    lent: Option<&[LentTables32<'_>]>,
+    chunk: &[u64],
+    mut b_pts: &[u32],
+    mut work_pts: &mut [u32],
+    tuning: &Tuning,
+) {
+    let lent_at = |j: usize| lent.map(|lent| lent[j]);
+    if !tuning.on_pool {
+        for (j, (&prime, &n)) in primes.iter().zip(sizes).enumerate() {
+            let (b_j, b_rest) = b_pts.split_at(n);
+            let (w_j, w_rest) = work_pts.split_at_mut(n);
+            with_ntt_prime(prime, ChunkPrime32 { chunk, b_spec: b_j, work: w_j, lent: lent_at(j), tuning });
+            (b_pts, work_pts) = (b_rest, w_rest);
+        }
+        return;
+    }
+    if let [prime] = primes {
+        let n = sizes[0];
+        return with_ntt_prime(*prime, ChunkPrime32 { chunk, b_spec: &b_pts[..n], work: &mut work_pts[..n], lent: lent_at(0), tuning });
+    }
+    let half = primes.len() / 2;
+    let split = sizes[..half].iter().sum();
+    let (b_first, b_last) = b_pts.split_at(split);
+    let (w_first, w_last) = work_pts.split_at_mut(split);
+    let (lent_first, lent_last) = (lent.map(|lent| &lent[..half]), lent.map(|lent| &lent[half..]));
+    join(
+        || chunk_primes32(&primes[..half], &sizes[..half], lent_first, chunk, b_first, w_first, tuning),
+        || chunk_primes32(&primes[half..], &sizes[half..], lent_last, chunk, b_last, w_last, tuning),
+    );
+}
+
+fn chunk_prime64<Q: NTTPrime64>(chunk: &[u64], b_spec: &[u64], work: &mut [u64], lent: Option<LentTables64<'_>>, tuning: &Tuning) {
+    let n = work.len();
+    with_tables64!(Q, lent, n, tuning, |tw| {
+        forward64::<Q>(chunk, work, tw, tuning);
+        pointwise64::<Q>(work, Some(b_spec), pool_grain(n, tuning));
+        transform64::<Q, NTTBackward>(work, tw, tuning, 16);
+    })
+}
+
+fn crt32_add<O: Flag>(crt: &ScaledCrt32, res: &[&[u32]], from: usize, dst: &mut [u64], carry: &mut AddCarry<O>, tuning: &Tuning) {
+    if dst.is_empty() {
+        return;
+    }
+    let mut part = [&[][..]; NTT_MAX_PRIMES];
+    for (part, res) in part.iter_mut().zip(res) {
+        *part = &res[from..from + dst.len()];
+    }
+    crt.crt_into(&part[..res.len()], dst.len(), [dst, &mut [], &mut []], carry, tuning);
+}
+
+fn crt64_add<O: Flag>(crt: &ScaledCrt64, res: [&[u64]; 3], from: usize, dst: &mut [u64], carry: &mut AddCarry<O>) {
+    if dst.is_empty() {
+        return;
+    }
+    let part = res.map(|r| &r[from..from + dst.len()]);
+    crt.crt_into(part, dst.len(), [dst, &mut [], &mut []], carry);
+}
+
+// Run chunks `[c0..c1)` sequentially into `out_g` (starting at global limb `c0 * chunk_len`).
+// When `tail_g` is `Some(tail)`, group `g < call_lanes - 1`'s final chunk spills its upper `s`
+// limbs into `tail[..s]` and returns 0; when `None`, writes all limbs through `least` and returns
+// the product's top limb.
+#[allow(clippy::too_many_arguments)]
+fn run_chunk_range(
+    crt: &ChunkCrt<'_>,
+    lent: Option<&Lent<'_>>,
+    long: &[u64],
+    short: &[u64],
+    b_spec: &[u64],
+    work: &mut [u64],
+    out_g: &mut [u64],
+    mut tail_g: Option<&mut [u64]>,
+    c0: usize,
+    c1: usize,
+    chunk_len: usize,
+    tuning: &Tuning,
+) -> u64 {
+    let (l, s) = (long.len(), short.len());
+    let mut pending_top = 0u64;
+    for i in c0..c1 {
+        let base = i * chunk_len;
+        let ci = (l - base).min(chunk_len);
+        let mi = ci + s - 1;
+        let chunk = &long[base..base + ci];
+        let local = (i - c0) * chunk_len;
+        let overlap = if i > c0 { s } else { 0 };
+        let is_spill = i + 1 == c1 && tail_g.is_some();
+
+        match crt {
+            ChunkCrt::Pool(sizes, scaled) => {
+                let b_pts = &as_points_ref(b_spec)[..sizes.points()];
+                let work_pts = &mut as_points(work)[..sizes.points()];
+                chunk_primes32(sizes.primes(), sizes.sizes(), lent.map(Lent::pool), chunk, b_pts, work_pts, tuning);
+                let mut res: [&[u32]; NTT_MAX_PRIMES] = [&[]; NTT_MAX_PRIMES];
+                let mut rest = &work_pts[..];
+                for (slot, &n) in res.iter_mut().zip(sizes.sizes()) {
+                    (*slot, rest) = rest.split_at(n);
+                }
+                let res = &res[..sizes.cnt];
+                if is_spill {
+                    let tail = &mut tail_g.as_deref_mut().unwrap()[..s];
+                    let dst = &mut out_g[local..local + chunk_len];
+                    let mut carry = if overlap > 0 {
+                        dst[overlap - 1] = pending_top;
+                        let mut c_on = AddCarry::<On>::default();
+                        crt32_add(scaled, res, 0, &mut dst[..overlap], &mut c_on, tuning);
+                        c_on.into_overlap::<Off>()
+                    } else {
+                        AddCarry::<Off>::default()
+                    };
+                    crt32_add(scaled, res, overlap, &mut dst[overlap..], &mut carry, tuning);
+                    let spill = s - 1;
+                    if spill > 0 {
+                        crt32_add(scaled, res, chunk_len, &mut tail[..spill], &mut carry, tuning);
+                    }
+                    tail[spill] = carry.top();
+                } else {
+                    let dst = &mut out_g[local..local + mi];
+                    let grain = if tail_g.is_none() { tuning.cut_crt.grain(mi, tuning.on_pool) } else { usize::MAX };
+                    if overlap > 0 {
+                        dst[overlap - 1] = pending_top;
+                        if grain < usize::MAX {
+                            let (ov, rest) = dst.split_at_mut(overlap);
+                            let owed0 = carry_stretches(ov, 0, grain, &|at, limbs| {
+                                let mut carry = AddCarry::<On>::default();
+                                crt32_add(scaled, res, at, limbs, &mut carry, tuning);
+                                carry.tail()
+                            });
+                            let tail = if rest.is_empty() {
+                                owed0
+                            } else {
+                                let mut tail = carry_stretches(rest, overlap, grain, &|at, limbs| {
+                                    let mut carry = AddCarry::<Off>::default();
+                                    crt32_add(scaled, res, at, limbs, &mut carry, tuning);
+                                    carry.tail()
+                                });
+                                add_owed(rest, &mut tail, owed0);
+                                tail
+                            };
+                            debug_assert!(tail[1] == 0 && tail[2] == 0, "a chunked product carried past its limbs: {tail:x?}");
+                            pending_top = tail[0];
+                        } else {
+                            let mut carry = AddCarry::<On>::default();
+                            crt32_add(scaled, res, 0, &mut dst[..overlap], &mut carry, tuning);
+                            let mut carry = carry.into_overlap::<Off>();
+                            crt32_add(scaled, res, overlap, &mut dst[overlap..], &mut carry, tuning);
+                            pending_top = carry.top();
+                        }
+                    } else if grain < usize::MAX {
+                        carried(dst, &mut pending_top, grain, &|at, limbs| {
+                            let mut carry = AddCarry::<Off>::default();
+                            crt32_add(scaled, res, at, limbs, &mut carry, tuning);
+                            carry.tail()
+                        });
+                    } else {
+                        let mut carry = AddCarry::<Off>::default();
+                        crt32_add(scaled, res, 0, dst, &mut carry, tuning);
+                        pending_top = carry.top();
+                    }
+                }
+            }
+            ChunkCrt::Wide(n, scaled) => {
+                let n = *n;
+                let (b1, b_rest) = b_spec[..3 * n].split_at(n);
+                let (b2, b3) = b_rest.split_at(n);
+                let (w1, w_rest) = work[..3 * n].split_at_mut(n);
+                let (w2, w3) = w_rest.split_at_mut(n);
+                let tw = |j: usize| lent.map(|lent| lent.wide(j));
+                if tuning.on_pool {
+                    join(
+                        || chunk_prime64::<Q1>(chunk, b1, w1, tw(0), tuning),
+                        || join(|| chunk_prime64::<Q2>(chunk, b2, w2, tw(1), tuning), || chunk_prime64::<Q3>(chunk, b3, w3, tw(2), tuning)),
+                    );
+                } else {
+                    chunk_prime64::<Q1>(chunk, b1, w1, tw(0), tuning);
+                    chunk_prime64::<Q2>(chunk, b2, w2, tw(1), tuning);
+                    chunk_prime64::<Q3>(chunk, b3, w3, tw(2), tuning);
+                }
+                let res = [&*w1, &*w2, &*w3];
+                if is_spill {
+                    let tail = &mut tail_g.as_deref_mut().unwrap()[..s];
+                    let dst = &mut out_g[local..local + chunk_len];
+                    let mut carry = if overlap > 0 {
+                        dst[overlap - 1] = pending_top;
+                        let mut c_on = AddCarry::<On>::default();
+                        crt64_add(scaled, res, 0, &mut dst[..overlap], &mut c_on);
+                        c_on.into_overlap::<Off>()
+                    } else {
+                        AddCarry::<Off>::default()
+                    };
+                    crt64_add(scaled, res, overlap, &mut dst[overlap..], &mut carry);
+                    let spill = s - 1;
+                    if spill > 0 {
+                        crt64_add(scaled, res, chunk_len, &mut tail[..spill], &mut carry);
+                    }
+                    tail[spill] = carry.top();
+                } else {
+                    let dst = &mut out_g[local..local + mi];
+                    let grain = if tail_g.is_none() { tuning.cut_crt.grain(mi, tuning.on_pool) } else { usize::MAX };
+                    if overlap > 0 {
+                        dst[overlap - 1] = pending_top;
+                        if grain < usize::MAX {
+                            let (ov, rest) = dst.split_at_mut(overlap);
+                            let owed0 = carry_stretches(ov, 0, grain, &|at, limbs| {
+                                let mut carry = AddCarry::<On>::default();
+                                crt64_add(scaled, res, at, limbs, &mut carry);
+                                carry.tail()
+                            });
+                            let tail = if rest.is_empty() {
+                                owed0
+                            } else {
+                                let mut tail = carry_stretches(rest, overlap, grain, &|at, limbs| {
+                                    let mut carry = AddCarry::<Off>::default();
+                                    crt64_add(scaled, res, at, limbs, &mut carry);
+                                    carry.tail()
+                                });
+                                add_owed(rest, &mut tail, owed0);
+                                tail
+                            };
+                            debug_assert!(tail[1] == 0 && tail[2] == 0, "a chunked product carried past its limbs: {tail:x?}");
+                            pending_top = tail[0];
+                        } else {
+                            let mut carry = AddCarry::<On>::default();
+                            crt64_add(scaled, res, 0, &mut dst[..overlap], &mut carry);
+                            let mut carry = carry.into_overlap::<Off>();
+                            crt64_add(scaled, res, overlap, &mut dst[overlap..], &mut carry);
+                            pending_top = carry.top();
+                        }
+                    } else if grain < usize::MAX {
+                        carried(dst, &mut pending_top, grain, &|at, limbs| {
+                            let mut carry = AddCarry::<Off>::default();
+                            crt64_add(scaled, res, at, limbs, &mut carry);
+                            carry.tail()
+                        });
+                    } else {
+                        let mut carry = AddCarry::<Off>::default();
+                        crt64_add(scaled, res, 0, dst, &mut carry);
+                        pending_top = carry.top();
+                    }
+                }
+            }
+        }
+    }
+    pending_top
+}
+
+// Reinterpret read-only `u64` words as twice as many `u32` points (packed 30-bit spectrum).
+fn as_points_ref(words: &[u64]) -> &[u32] {
+    // SAFETY: `u32` has stricter-or-equal alignment and no invalid bit patterns.
+    unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u32, 2 * words.len()) }
+}
+
+// Execute parallel chunk groups `[g0..g1)` recursively via `join`, with zero heap allocations.
+#[allow(clippy::too_many_arguments)]
+fn run_chunk_groups(
+    crt: &ChunkCrt<'_>,
+    lent: Option<&Lent<'_>>,
+    long: &[u64],
+    short: &[u64],
+    b_spec: &[u64],
+    work: &mut [u64],
+    tails: &mut [u64],
+    out: &mut [u64],
+    g0: usize,
+    g1: usize,
+    call_lanes: usize,
+    k: usize,
+    chunk_len: usize,
+    short_cap: usize,
+    tuning: &Tuning,
+) -> u64 {
+    if g1 - g0 == 1 {
+        let c0 = g0 * k / call_lanes;
+        let c1 = (g0 + 1) * k / call_lanes;
+        let tail = if g0 + 1 < call_lanes { Some(tails) } else { None };
+        return run_chunk_range(crt, lent, long, short, b_spec, work, out, tail, c0, c1, chunk_len, tuning);
+    }
+    let mid = (g0 + g1) / 2;
+    let c_g0 = g0 * k / call_lanes;
+    let c_mid = mid * k / call_lanes;
+    let spec_words = match crt {
+        ChunkCrt::Pool(sizes, _) => sizes.points().div_ceil(2),
+        ChunkCrt::Wide(n, _) => 3 * n,
+    };
+    let (out_l, out_r) = out.split_at_mut((c_mid - c_g0) * chunk_len);
+    let (work_l, work_r) = work.split_at_mut((mid - g0) * spec_words);
+    let (tails_l, tails_r) = tails.split_at_mut((mid - g0) * short_cap);
+    let (_, top) = join(
+        || run_chunk_groups(crt, lent, long, short, b_spec, work_l, tails_l, out_l, g0, mid, call_lanes, k, chunk_len, short_cap, tuning),
+        || run_chunk_groups(crt, lent, long, short, b_spec, work_r, tails_r, out_r, mid, g1, call_lanes, k, chunk_len, short_cap, tuning),
+    );
+    top
+}
+
+// Add group `g`'s `s`-limb overlap tail into `dst` (starting at `c1_g * chunk_len`), propagating
+// any carry through `dst` and into `top`.
+fn add_tail(dst: &mut [u64], top: &mut u64, tail: &[u64]) {
+    debug_assert!(dst.len() >= tail.len());
+    let mut carry = 0u64;
+    for (slot, &add) in dst.iter_mut().zip(tail) {
+        let (s0, c0) = slot.overflowing_add(add);
+        let (s1, c1) = s0.overflowing_add(carry);
+        *slot = s1;
+        carry = (c0 | c1) as u64;
+    }
+    if carry != 0 {
+        for slot in &mut dst[tail.len()..] {
+            let (s, c) = slot.overflowing_add(1);
+            *slot = s;
+            if !c {
+                return;
+            }
+        }
+        let (s, c) = (*top).overflowing_add(1);
+        *top = s;
+        debug_assert!(!c, "parallel chunk tail stitch carried past the product");
+    }
 }

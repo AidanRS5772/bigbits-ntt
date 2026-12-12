@@ -157,6 +157,67 @@ impl Carry {
     }
 }
 
+// Carried into `out[t]` for 1D overlap-add chunking: when `O::ON`, adds the existing limb at
+// `out[t]` into the carry before storing; when `O::OFF`, overwrites `out[t]` directly without
+// reading it. Kept separate from `Carry` so `Direct` keeps zero overhead and zero runtime flags.
+pub(crate) struct AddCarry<O: Flag> {
+    next: u64,
+    after: u64,
+    _overlap: PhantomData<O>,
+}
+
+impl<O: Flag> Default for AddCarry<O> {
+    #[inline(always)]
+    fn default() -> Self {
+        AddCarry { next: 0, after: 0, _overlap: PhantomData }
+    }
+}
+
+impl<O: Flag> AddCarry<O> {
+    #[inline(always)]
+    pub(crate) fn into_overlap<O2: Flag>(self) -> AddCarry<O2> {
+        AddCarry { next: self.next, after: self.after, _overlap: PhantomData }
+    }
+
+    #[inline(always)]
+    pub(crate) fn top(&self) -> u64 {
+        debug_assert!(self.after == 0, "a chunked product carried past its limbs");
+        self.next
+    }
+
+    #[inline(always)]
+    pub(crate) fn tail(&self) -> [u64; 3] {
+        [self.next, self.after, 0]
+    }
+
+    #[inline(always)]
+    fn step(&mut self, existing: u64, [l0, l1, l2]: [u64; 3]) -> u64 {
+        if O::ON {
+            let (sum0, c0) = self.next.overflowing_add(l0);
+            let (limb, c1) = sum0.overflowing_add(existing);
+            let owed = self.after as u128 + l1 as u128 + c0 as u128 + c1 as u128;
+            debug_assert!(l2 < u64::MAX);
+            (self.next, self.after) = (owed as u64, l2 + (owed >> 64) as u64);
+            limb
+        } else {
+            let (limb, carry) = self.next.overflowing_add(l0);
+            let owed = self.after as u128 + l1 as u128 + carry as u128;
+            debug_assert!(l2 < u64::MAX);
+            (self.next, self.after) = (owed as u64, l2 + (owed >> 64) as u64);
+            limb
+        }
+    }
+}
+
+impl<O: Flag> Sink for AddCarry<O> {
+    #[inline(always)]
+    unsafe fn put(&mut self, t: usize, limbs: [u64; 3], [out, _, _]: [*mut u64; 3]) {
+        let slot = out.add(t);
+        let existing = if O::ON { *slot } else { 0 };
+        *slot = self.step(existing, limbs);
+    }
+}
+
 // p0 p1 and p0 p1 p2 p3 as (low, high).
 #[cfg(any(target_pointer_width = "64", test))]
 fn wide_products(p: &[u32; NTT_MAX_PRIMES]) -> (u64, (u64, u64)) {

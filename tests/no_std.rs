@@ -14,8 +14,8 @@ const DIRTY: u64 = 0x5ca7_c4ed_5ca7_c4ed;
 
 // The digest of every word the calls below write, the same in every build and on every target; and
 // of the products from 2^14 limbs, which a release build runs.
-const WORDS: u64 = 0xca4b_c8d4_1f91_475b;
-const LARGE: u64 = 0x4b1a_eb71_8e28_03e2;
+const WORDS: u64 = 0xfcf9_9d83_4c14_4408;
+const LARGE: u64 = 0xf69b_b8fd_9fbf_4bf9;
 
 // Dense limbs, every one its own.
 fn limbs(len: usize, seed: u64) -> Vec<u64> {
@@ -126,6 +126,65 @@ fn products(shapes: &[(usize, usize)], words: &mut u64) {
             if la <= 5003 {
                 assert!(short == schoolbook(&a[..sa], &b[..sb]), "{sa} by {sb} limbs on a plan made for {la} by {lb}, {tuning:?}");
                 assert!(square == schoolbook(&a[..s], &a[..s]), "{s} limbs squared on a plan made for {la} by {lb}, {tuning:?}");
+            }
+        }
+    }
+}
+
+// Unbalanced products taking the 1D overlap-add chunked path, checked against schoolbook or direct
+// (`chunk_from = None`), all-ones, shorter/swapped operands, and squaring the short operand.
+fn chunked_products(words: &mut u64) {
+    for (la, lb, force) in [(3_072usize, 256usize, true), (18_000, 512, false)] {
+        let (a, b) = (limbs(la, 29), limbs(lb, 31));
+        for base in tunings() {
+            let tuning = if force { base.with_chunk_from(Some(0)) } else { base };
+            let direct_tuning = base.with_chunk_from(None);
+            let (tbl, scr) = Product::lens(la, lb, &tuning).unwrap();
+            assert_eq!((tbl, scr), (Product::table_len(la, lb, &tuning).unwrap(), Product::scratch_len_for(la, lb, &tuning).unwrap()));
+            let direct_scr = Product::scratch_len_for(la, lb, &direct_tuning).unwrap();
+            if tuning.chunk_from().is_some_and(|from| la + lb > from) {
+                assert!(scr < direct_scr, "expected chunked scratch < direct for ({la}, {lb}), {tuning:?}");
+            }
+
+            let mut tables = vec![DIRTY; tbl];
+            let product = Product::new_in(la, lb, &mut tables, &tuning).unwrap();
+            assert_eq!(product.scratch_len(), scr);
+            let mut scratch = vec![DIRTY; scr];
+            assert!(product.out_len() == la + lb - 1 && product.takes(la, lb) && product.takes(lb, la));
+
+            let (mut whole, mut least) = (vec![DIRTY; la + lb], vec![DIRTY; la + lb - 1]);
+            assert_eq!(product.mul(&a, &b, &mut whole, &mut scratch), 0);
+            let top = product.mul(&a, &b, &mut least, &mut scratch);
+            assert!(whole[..la + lb - 1] == least[..] && whole[la + lb - 1] == top, "chunked {la} by {lb}, {tuning:?}");
+            digest(words, &whole);
+            if la <= 5003 {
+                assert!(whole == schoolbook(&a, &b), "chunked {la} by {lb}, {tuning:?}");
+            } else {
+                let (dtbl, dscr) = Product::lens(la, lb, &direct_tuning).unwrap();
+                let mut dtables = vec![DIRTY; dtbl];
+                let direct = Product::new_in(la, lb, &mut dtables, &direct_tuning).unwrap();
+                let mut want = vec![DIRTY; la + lb];
+                direct.mul(&a, &b, &mut want, &mut vec![DIRTY; dscr]);
+                assert!(whole == want, "chunked {la} by {lb} vs direct, {tuning:?}");
+            }
+
+            // All ones across every chunk boundary.
+            product.mul(&vec![u64::MAX; la], &vec![u64::MAX; lb], &mut whole, &mut scratch);
+            assert!(whole == ones_product(la, lb), "chunked {la} by {lb} ones, {tuning:?}");
+
+            // Shorter, swapped, and squared short operand on the same lent plan.
+            let (sa, sb) = (la - la / 3, lb - lb / 4);
+            assert!(product.takes(sa, sb) && product.takes(sb, sa) && product.takes(sb, sb) && !product.takes(3 * la, 3 * lb));
+            let (mut short, mut swapped, mut square) = (vec![DIRTY; sa + sb], vec![DIRTY; sa + sb], vec![DIRTY; 2 * sb]);
+            product.mul(&a[..sa], &b[..sb], &mut short, &mut scratch);
+            product.mul(&b[..sb], &a[..sa], &mut swapped, &mut scratch);
+            assert_eq!(short, swapped);
+            product.sqr(&b[..sb], &mut square, &mut scratch[..product.sqr_scratch_len()]);
+            digest(words, &short);
+            digest(words, &square);
+            if la <= 5003 {
+                assert!(short == schoolbook(&a[..sa], &b[..sb]), "chunked short {sa} by {sb}, {tuning:?}");
+                assert!(square == schoolbook(&b[..sb], &b[..sb]), "chunked sqr {sb}, {tuning:?}");
             }
         }
     }
@@ -257,6 +316,7 @@ fn a_build_without_std_gives_the_same_words() {
     let build = if cfg!(feature = "std") { "with" } else { "without" };
     let mut words = 0xcbf2_9ce4_8422_2325;
     products(&[(1, 1), (9, 40), (300, 700), (2000, 2100), (5003, 5000)], &mut words);
+    chunked_products(&mut words);
     convolutions(&mut words);
     spectra(&mut words);
     println!("the crate {build} `std`: {words:#018x}");
@@ -264,7 +324,7 @@ fn a_build_without_std_gives_the_same_words() {
     // Where the crate is made for, in a build that is optimized.
     if !cfg!(debug_assertions) {
         let mut large = 0xcbf2_9ce4_8422_2325;
-        products(&[(1 << 14, 1 << 14), (40_000, 17_000), (1 << 17, 3 << 15)], &mut large);
+        products(&[(1 << 14, 1 << 14), (40_000, 17_000), (65_536, 1_024), (1 << 17, 3 << 15)], &mut large);
         println!("the crate {build} `std`, from 2^14 limbs: {large:#018x}");
         assert_eq!(large, LARGE, "this build's words are not the other's");
     }
@@ -282,6 +342,8 @@ fn errors_are_said_without_a_heap() {
     assert_eq!(Tuning::preset(0), Tuning::preset(1));
     assert_eq!(format!("{:?}", Tuning::preset(1)), "Tuning::preset(1)");
     assert_eq!(format!("{:?}", Tuning::preset(1).with_wide(Some(0))), "Tuning::preset(1).with_wide(Some(0))");
+    assert_eq!(format!("{:?}", Tuning::preset(1).with_chunk_from(None)), "Tuning::preset(1).with_chunk_from(None)");
+    assert_eq!(Tuning::preset(1).with_chunk_from(None).chunk_from(), None);
     assert!(Tuning::min_preset_pool_from().is_none_or(|v| v > 0));
     assert!(Tuning::min_preset_pool_from64().is_none_or(|v| v > 0));
     assert_eq!(Tuning::preset(1).with_trip(Some(0)).trip(), Some(Tuning::TRIP_MIN));

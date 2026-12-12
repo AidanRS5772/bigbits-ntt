@@ -264,5 +264,37 @@ fn transforms(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, products, transforms);
+// Unbalanced carried `Product`s (`l >> s`): 1D overlap-add chunking against a single direct NTT.
+fn unbalanced_products(c: &mut Criterion) {
+    let mut group = c.benchmark_group("unbalanced product");
+    let direct_t = SERIAL.with_chunk_from(None);
+    let shapes = [
+        (1usize << 14, 1usize << 10),
+        (1 << 16, 1 << 12),
+        (1 << 18, 1 << 14),
+        (1 << 20, 1 << 14),
+        (1 << 20, 1 << 16),
+    ];
+    for (l, s) in shapes {
+        let (a, b) = (limbs(l, 1), limbs(s, 2));
+        tune(&mut group, l + s);
+        group.throughput(Throughput::Elements((l + s) as u64));
+        let label = format!("{l}x{s}");
+
+        let direct = new::Product::new(l, s, &direct_t).unwrap();
+        let (mut out, mut scratch) = (vec![0u64; l + s], vec![0u64; direct.scratch_len()]);
+        group.bench_with_input(BenchmarkId::new("direct", &label), &(l, s), |bench, _| {
+            bench.iter(|| direct.mul(black_box(&a), black_box(&b), &mut out, &mut scratch))
+        });
+
+        let chunked = new::Product::new(l, s, &SERIAL).unwrap();
+        let mut scratch = vec![0u64; chunked.scratch_len()];
+        group.bench_with_input(BenchmarkId::new("chunked", &label), &(l, s), |bench, _| {
+            bench.iter(|| chunked.mul(black_box(&a), black_box(&b), &mut out, &mut scratch))
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, products, unbalanced_products, transforms);
 criterion_main!(benches);
