@@ -764,13 +764,46 @@ const _: () = {
     assert!(one.with_device_group(u32::MAX).device_group() == Tuning::DEVICE_GROUP_RANGE.1);
 };
 
+#[cfg(all(feature = "std", target_os = "linux"))]
+fn linux_parallelism() -> Option<usize> {
+    // Query the calling thread's CPU affinity mask on the stack so planning/sizing queries
+    // never allocate on the heap (Rust's `std::thread::available_parallelism` on Linux reads
+    // `/proc` and `/sys/fs/cgroup` through heap-allocated buffers).
+    extern "C" {
+        fn sched_getaffinity(pid: core::ffi::c_int, cpusetsize: usize, mask: *mut usize) -> core::ffi::c_int;
+    }
+    let mut mask = [0usize; 128];
+    // SAFETY: `mask` is a valid, aligned, writable buffer of `size_of_val(&mask)` bytes.
+    let rc = unsafe { sched_getaffinity(0, core::mem::size_of_val(&mask), mask.as_mut_ptr()) };
+    if rc == 0 {
+        let count: usize = mask.iter().map(|w| w.count_ones() as usize).sum();
+        if count > 0 {
+            return Some(count);
+        }
+    }
+    None
+}
+
 // Hardware parallelism for sizing parallel chunk lanes during planning without touching rayon's
-// global thread pool (`1` without `std` or on single-threaded targets such as WebAssembly).
+// global thread pool or allocating on the heap (`1` without `std` or on single-threaded targets
+// such as WebAssembly).
 #[inline]
 pub(crate) fn plan_threads() -> usize {
     #[cfg(feature = "std")]
     {
-        std::thread::available_parallelism().map(core::num::NonZeroUsize::get).unwrap_or(1)
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static CACHED: AtomicUsize = AtomicUsize::new(0);
+        let cached = CACHED.load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        #[cfg(target_os = "linux")]
+        let detected = linux_parallelism().unwrap_or(1);
+        #[cfg(not(target_os = "linux"))]
+        let detected = std::thread::available_parallelism().map(core::num::NonZeroUsize::get).unwrap_or(1);
+        let n = detected.max(1);
+        CACHED.store(n, Ordering::Relaxed);
+        n
     }
     #[cfg(not(feature = "std"))]
     {

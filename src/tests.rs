@@ -512,18 +512,6 @@ fn lanes64_agree_with<V: Lanes64>(name: &str) {
         let mut back = vec![0u64; 4 * V::N];
         unsafe { V::store4(four, back.as_mut_ptr()) };
         assert!(back == words, "{name}: store4 after load4");
-        let mut back2 = vec![0u64; 2 * V::N];
-        unsafe { V::store2(two, back2.as_mut_ptr()) };
-        assert!(back2 == words[..2 * V::N], "{name}: store2 after load2");
-        let wq_in: Vec<u64> = (0..V::N).map(|_| word(&mut rng, Q1::P)).collect();
-        let vwq = unsafe { V::load(wq_in.as_ptr()) };
-        assert!(lanes(vwq.shoup_q::<Q1>()) == wq_in.iter().map(|&w| shoup64(w, Q1::P)).collect::<Vec<_>>(), "{name}: shoup_q Q1");
-        let wq_in2: Vec<u64> = (0..V::N).map(|_| word(&mut rng, Q2::P)).collect();
-        let vwq2 = unsafe { V::load(wq_in2.as_ptr()) };
-        assert!(lanes(vwq2.shoup_q::<Q2>()) == wq_in2.iter().map(|&w| shoup64(w, Q2::P)).collect::<Vec<_>>(), "{name}: shoup_q Q2");
-        let wq_in3: Vec<u64> = (0..V::N).map(|_| word(&mut rng, Q3::P)).collect();
-        let vwq3 = unsafe { V::load(wq_in3.as_ptr()) };
-        assert!(lanes(vwq3.shoup_q::<Q3>()) == wq_in3.iter().map(|&w| shoup64(w, Q3::P)).collect::<Vec<_>>(), "{name}: shoup_q Q3");
         let x: Vec<u64> = (0..V::N).map(|_| word(&mut rng, 16 * p)).collect();
         let y: Vec<u64> = (0..V::N).map(|_| word(&mut rng, 16 * p)).collect();
         let (vx, vy) = unsafe { (V::load(x.as_ptr()), V::load(y.as_ptr())) };

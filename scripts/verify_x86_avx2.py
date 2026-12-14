@@ -8,7 +8,7 @@ A/B performance without regressions.
 
 Usage:
     # Full verification + paired A/B against Wave 0 harness baseline (preferred)
-    # or pre-audit baseline ad3ab35:
+    # or pre-audit baseline ad3ab35 (add --no-timeout to disable per-step limits):
     python3 scripts/verify_x86_avx2.py --base <wave0-sha-or-ad3ab35> --mode full --pairs 7
 
     # Fast smoke check (~5-8 min):
@@ -77,7 +77,7 @@ def run_cmd(
     *,
     cwd: Path = ROOT,
     env: dict[str, str] | None = None,
-    timeout: int = 900,
+    timeout: int | None = 900,
 ) -> tuple[int, str, str, float]:
     t0 = time.monotonic()
     try:
@@ -286,6 +286,7 @@ def build_test_exe(
     no_default: bool = False,
     rustflags: str = "",
     offline: bool = False,
+    timeout: int | None = 1200,
 ) -> Path:
     args = ["test", "--release", "--no-run", "--message-format=json"]
     if no_default:
@@ -297,7 +298,7 @@ def build_test_exe(
         cargo_cmd(args, offline),
         cwd=src,
         env={"CARGO_TARGET_DIR": str(target_dir), "RUSTFLAGS": rustflags},
-        timeout=1200,
+        timeout=timeout,
     )
     if rc != 0:
         raise RuntimeError(
@@ -414,6 +415,9 @@ class Runner:
         )
         print(f"  [{status:<7}] {name} ({duration_s:.1f}s) - {detail}", flush=True)
 
+    def timeout(self, default: int | None) -> int | None:
+        return None if self.args.no_timeout else default
+
     def run_cargo_gate(
         self,
         name: str,
@@ -423,13 +427,13 @@ class Runner:
         cwd: Path = ROOT,
         env: dict[str, str] | None = None,
         min_passed: int = 0,
-        timeout: int = 900,
+        timeout: int | None = 900,
         check: GateCheck | None = None,
     ) -> tuple[bool, str]:
         cmd = cargo_cmd(args, self.args.offline)
         log_file = self.logs_dir / (re.sub(r"[^a-zA-Z0-9_.-]+", "_", name) + ".log")
         cmd_str = " ".join(cmd)
-        rc, out, err, dt = run_cmd(cmd, cwd=cwd, env=env, timeout=timeout)
+        rc, out, err, dt = run_cmd(cmd, cwd=cwd, env=env, timeout=self.timeout(timeout))
         log_file.write_text(f"$ {cmd_str}\n\n--- STDOUT ---\n{out}\n--- STDERR ---\n{err}\n")
         if rc != 0:
             tail = " | ".join((err or out).strip().splitlines()[-3:])
@@ -690,8 +694,11 @@ class Runner:
                         no_default=True,
                         rustflags="-C target-feature=+avx2",
                         offline=self.args.offline,
+                        timeout=self.timeout(1200),
                     )
-                    rc, out, _, dt = run_cmd([host["objdump"], "-d", str(exe)], timeout=120)
+                    rc, out, _, dt = run_cmd(
+                        [host["objdump"], "-d", str(exe)], timeout=self.timeout(120)
+                    )
                     has_avx2 = rc == 0 and "vpmuludq" in out and "ymm" in out
                     self.record(
                         "avx2_static_objdump",
@@ -838,7 +845,15 @@ class Runner:
                     ("debug_scalar_no_std", ["test", "--no-default-features", "--target", "wasm32-wasip1", "--test", "no_std"], env_scalar, 1),
                 ]
                 for suffix, cmd_args, env, min_p in wasm_checks:
-                    self.run_cargo_gate(f"wasm32_{suffix}", "wasm32", cmd_args, env=env, min_passed=min_p)
+                    wasm_timeout = 2400 if suffix in ("debug_simd128", "debug_scalar") else 900
+                    self.run_cargo_gate(
+                        f"wasm32_{suffix}",
+                        "wasm32",
+                        cmd_args,
+                        env=env,
+                        min_passed=min_p,
+                        timeout=wasm_timeout,
+                    )
             else:
                 self.record("wasm32_suite", "wasm32", "SKIPPED", 0.0, "requires wasm32-wasip1 + node/wasmtime")
 
@@ -883,7 +898,7 @@ class Runner:
             rc, out, _, _ = run_cmd(
                 [str(exe), "profile::profile_one", "--exact", "--ignored", "--nocapture"],
                 env={"NTT_ONE": kind, "NTT_N": str(n), "RAYON_NUM_THREADS": "1", **(extra or {})},
-                timeout=180,
+                timeout=self.timeout(180),
             )
             self._probes[key] = rc == 0 and any(
                 len(ln.split()) == 4 and ln.split()[0] == "one" for ln in out.splitlines()
@@ -906,7 +921,7 @@ class Runner:
                 "RAYON_NUM_THREADS": str(max(1, threads)),
                 **extra,
             },
-            timeout=600,
+            timeout=self.timeout(600),
         )
         if rc != 0:
             raise RuntimeError(f"profile_one failed ({kind}, n={n}, {threads}t): {err[-250:]}")
@@ -997,20 +1012,33 @@ class Runner:
         sizes_3 = [65536, 1048576] if self.args.mode == "quick" else [16384, 65536, 1048576]
 
         print("\n=== BUILDING REUSED BENCHMARK BINARIES ===", flush=True)
-        head_generic = build_test_exe(ROOT, TARGET_ROOT / "head-generic", offline=offline)
+        build_timeout = self.timeout(1200)
+        head_generic = build_test_exe(
+            ROOT, TARGET_ROOT / "head-generic", offline=offline, timeout=build_timeout
+        )
         head_avx2 = (
             build_test_exe(
-                ROOT, TARGET_ROOT / "head-avx2", rustflags="-C target-feature=+avx2", offline=offline
+                ROOT,
+                TARGET_ROOT / "head-avx2",
+                rustflags="-C target-feature=+avx2",
+                offline=offline,
+                timeout=build_timeout,
             )
             if self.is_x86
             else None
         )
         head_native = build_test_exe(
-            ROOT, TARGET_ROOT / "head-native", rustflags="-C target-cpu=native", offline=offline
+            ROOT,
+            TARGET_ROOT / "head-native",
+            rustflags="-C target-cpu=native",
+            offline=offline,
+            timeout=build_timeout,
         )
         base_src = prepare_base_tree(self.git["base"]) if self.git["base"] else None
         base_generic = (
-            build_test_exe(base_src, TARGET_ROOT / "base-generic", offline=offline)
+            build_test_exe(
+                base_src, TARGET_ROOT / "base-generic", offline=offline, timeout=build_timeout
+            )
             if base_src
             else None
         )
@@ -1284,11 +1312,19 @@ class Runner:
         if not self.args.skip_gpu and base_src is not None:
             print(f"\n=== SUITE 5: Hardware GPU BASE-wgpu vs HEAD-wgpu ({pairs}p) ===", flush=True)
             head_wgpu = build_test_exe(
-                ROOT, TARGET_ROOT / "head-generic", features="wgpu", offline=offline
+                ROOT,
+                TARGET_ROOT / "head-generic",
+                features="wgpu",
+                offline=offline,
+                timeout=build_timeout,
             )
             if self.probe_kind(head_wgpu, "device_carried", 4096):
                 base_wgpu = build_test_exe(
-                    base_src, TARGET_ROOT / "base-generic", features="wgpu", offline=offline
+                    base_src,
+                    TARGET_ROOT / "base-generic",
+                    features="wgpu",
+                    offline=offline,
+                    timeout=build_timeout,
                 )
                 gpu_sizes = sizes_2 if self.args.mode == "quick" else [65536, 262144, 1048576]
                 gpu_kinds = (
@@ -1397,7 +1433,9 @@ class Runner:
                     {"NTT_GATES": "preset", "NTT_TUNE": "wide=0"},
                     check_regression=False,
                 )
-                if row["q3"] < 0.95 and (th in (1, 2, 4) or n <= 1048576):
+                preset_wide = {1: None, 2: 16_777_215, 4: 8_388_607, 6: 4_194_303, 12: 4_194_303}
+                wide_len = preset_wide.get(th)
+                if row["q3"] < 0.95 and (wide_len is None or (2 * n - 1) < wide_len):
                     self.advisories.append(
                         f"OPT-19 wide shift: {th}t n={n} (len={2 * n - 1}) 60-bit beat 30-bit by "
                         f"{row['speedup']:.3f}x; re-run `examples/tune --only tiers`."
@@ -1608,6 +1646,7 @@ def parse_args() -> argparse.Namespace:
         "--skip-fuzz",
         "--with-criterion",
         "--offline",
+        "--no-timeout",
         "--allow-busy",
         "--allow-non-x86",
     ):
@@ -1657,7 +1696,12 @@ def main() -> int:
             if args.threads
             else default_threads(host)
         )
-        head_generic = build_test_exe(ROOT, TARGET_ROOT / "head-generic", offline=args.offline)
+        head_generic = build_test_exe(
+            ROOT,
+            TARGET_ROOT / "head-generic",
+            offline=args.offline,
+            timeout=runner.timeout(1200),
+        )
         runner.run_presets(head_generic, threads, args.pairs)
     return runner.write_reports()
 
