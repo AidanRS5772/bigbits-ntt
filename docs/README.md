@@ -25,6 +25,7 @@ code, and points here for the detail.
 - `bigbits.md`: moving BigBits, the crate's one user, onto this crate.
 - `cubecl.md`: the GPU kernels moved to CubeCL, which would also give CUDA.
 - `cuda.md`: a CUDA backend written by hand, never built; `cubecl.md` would replace it.
+- `x86-threading-handoff.md`: temporary x86-64 validation and preset re-check handoff for the graduated threading pass (delete once completed).
 
 `.prof-opt/` at the root (git-ignored, on the development machine only) holds every profiling
 pass's report, raw output and patches by date.
