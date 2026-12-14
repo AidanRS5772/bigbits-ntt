@@ -364,19 +364,19 @@ fn test_points_go_to_their_frequencies() {
         let slots: Vec<u32> = (0..n as u32).collect();
         let mut want = vec![0u32; n];
         (0..n).for_each(|slot| want[order[slot]] = slot as u32);
-        for par in [false, true] {
+        for budget in [1usize, 2, 3, usize::MAX] {
             let mut got = slots.clone();
-            reorder(&mut got, false, par, &SERIAL);
-            assert!(got == want, "{n} points in order, across the pool {par}");
-            reorder(&mut got, true, par, &SERIAL);
-            assert!(got == slots, "{n} points back in a transform's order, across the pool {par}");
+            reorder(&mut got, false, budget, &SERIAL);
+            assert!(got == want, "{n} points in order, budget {budget}");
+            reorder(&mut got, true, budget, &SERIAL);
+            assert!(got == slots, "{n} points back in a transform's order, budget {budget}");
         }
         let read = NttSpectrum::new(&slots);
         assert!((0..n).all(|slot| read.slot(order[slot]) == slot && read[order[slot]] == slot as u32), "{n} points read by frequency");
         let mut got: Vec<u64> = (0..n as u64).collect();
-        reorder(&mut got, false, false, &SERIAL);
+        reorder(&mut got, false, 1, &SERIAL);
         assert!(got.iter().zip(&want).all(|(&g, &w)| g == w as u64), "{n} words in order");
-        reorder(&mut got, true, false, &SERIAL);
+        reorder(&mut got, true, 1, &SERIAL);
         assert!(got.iter().enumerate().all(|(slot, &g)| g == slot as u64), "{n} words back in a transform's order");
     }
 }
@@ -753,7 +753,7 @@ fn stage_stretches_agree<P: NTTPrime32, D: NTTDir>(x: &[u32], radix: usize, w: &
     let n = x.len();
     let (mut got, mut want) = (x.to_vec(), x.to_vec());
     let at = Shared(got.as_mut_ptr());
-    stretches(n / radix, grain, &|from, to| stage_stretch::<P, D>(at, n, radix, w, wp, from, to, Knobs32::of(&SERIAL)));
+    stretches(n / radix, grain, usize::MAX, &|from, to| stage_stretch::<P, D>(at, n, radix, w, wp, from, to, Knobs32::of(&SERIAL)));
     // SAFETY: the stage's tables for this length.
     unsafe { stage_on::<u32, P, D>(&mut want, radix, w, wp, Knobs32::of(&SERIAL)) };
     assert!(got == want, "radix-{radix} stage of {n} points in stretches of {grain} on {}", lanes_in_use());
@@ -785,8 +785,8 @@ fn kernels_agree<P: NTTPrime32>(seed: u64) {
                 typed!(N = narrow => {
                     // SAFETY: n points of `want`, and of `y`.
                     unsafe { pointwise_stretch_on::<u32, P, N>(Shared(want.as_mut_ptr()), b, 0, n) };
-                    pointwise32::<P, N>(&mut whole, b, usize::MAX);
-                    pointwise32::<P, N>(&mut cut, b, grain);
+                    pointwise32::<P, N>(&mut whole, b, usize::MAX, 1);
+                    pointwise32::<P, N>(&mut cut, b, grain, usize::MAX);
                 });
                 assert!(want == whole && want == cut, "pointwise product of {n} points (narrow: {narrow}) on {}", lanes_in_use());
             }
@@ -819,9 +819,9 @@ fn kernels_agree<P: NTTPrime32>(seed: u64) {
 
             let limbs: Vec<u64> = (0..n - case * (n % 13)).map(|_| rng.gen()).collect();
             let (mut got, mut want, mut cut) = (vec![1u32; n], vec![2u32; n], vec![3u32; n]);
-            load32::<P>(&limbs, &mut got, usize::MAX);
+            load32::<P>(&limbs, &mut got, usize::MAX, 1);
             load_one_lane::<P>(&limbs, &mut want);
-            load32::<P>(&limbs, &mut cut, grain);
+            load32::<P>(&limbs, &mut cut, grain, usize::MAX);
             assert!(got == want && cut == want, "load of {} limbs at {n} points on {}", limbs.len(), lanes_in_use());
 
             if n.is_power_of_two() && n >= 4 {
@@ -829,12 +829,12 @@ fn kernels_agree<P: NTTPrime32>(seed: u64) {
                 let len = n / 2 + 1 - case * (n % 13).min(n / 2);
                 let limbs: Vec<u64> = (0..len).map(|_| rng.gen()).collect();
                 let limbs = &limbs[..];
-                load_top::<P>(limbs, &mut got, w, wp, usize::MAX);
+                load_top::<P>(limbs, &mut got, w, wp, usize::MAX, 1);
                 load_top_one_lane::<P>(limbs, &mut want, w, wp);
-                load_top::<P>(limbs, &mut cut, w, wp, grain);
+                load_top::<P>(limbs, &mut cut, w, wp, grain, usize::MAX);
                 assert!(got == want && cut == want, "fused load of {} limbs at {n} points on {}", limbs.len(), lanes_in_use());
                 let mut whole = vec![3u32; n];
-                load32::<P>(limbs, &mut whole, usize::MAX);
+                load32::<P>(limbs, &mut whole, usize::MAX, 1);
                 transform32::<P, NTTForward>(&mut whole, &tw, &SERIAL);
                 let (lower, upper) = got.split_at_mut(n / 2);
                 transform32::<P, NTTForward>(lower, &tw, &SERIAL);
@@ -3293,7 +3293,7 @@ fn test_plans_on_lent_tables_leave_the_caches_alone() {
 fn test_lent_tables_are_built_across_the_pool() {
     // Blocks cut apart from 64 roots: every composite size here has its blocks' tables side by side.
     const BLOCKS: Tuning = SPLIT.with_cut_light(Cut { least: 64, count: 2 });
-    const { assert!(SPLIT.on_pool && BLOCKS.on_pool && !SERIAL.on_pool && !ON_POOL.on_pool) };
+    const { assert!(SPLIT.on_pool() && BLOCKS.on_pool() && !SERIAL.on_pool() && !ON_POOL.on_pool()) };
     // The pool's primes: plans of five and of six, at sizes of every odd part.
     let (mut fives, mut sixes) = (0, 0);
     for n in [1usize, 2, 7, 64, 100, 3 << 6, 5 << 6, 9 << 6, 15 << 6, 27 << 6, 3000, 1 << 13, 15 << 10, 27 << 9] {
@@ -3817,20 +3817,27 @@ fn test_any_tuning_gives_the_same_results() {
 fn test_a_call_is_placed_by_its_work() {
     let t = SERIAL.with_pool_from(Some(100)).with_split_from(Some(7));
     let pooled = t.pooled();
-    assert!(!t.on_pool && !t.splits(usize::MAX - 1) && pooled.on_pool && pooled.splits(7) && !pooled.splits(6));
+    assert!(!t.on_pool() && !t.splits(usize::MAX - 1) && pooled.on_pool() && pooled.splits(7) && !pooled.splits(6));
     assert!(pooled.pooled() == pooled && pooled != t && [pooled.pool_from(), pooled.split_from()] == [Some(100), Some(7)]);
     let whole = SERIAL.with_pool_from(Some(0)).pooled();
-    assert!(!ON_POOL.on_pool && !ON_POOL.splits(usize::MAX - 1) && SPLIT.on_pool && SPLIT.splits(0) && whole.on_pool && !whole.splits(usize::MAX - 1));
+    assert!(!ON_POOL.on_pool() && !ON_POOL.splits(usize::MAX - 1) && SPLIT.on_pool() && SPLIT.splits(0) && whole.on_pool() && !whole.splits(usize::MAX - 1));
     let here = std::thread::current().id();
     let stayed = |got: &Tuning| *got == t && std::thread::current().id() == here;
     assert!(placed(t.pool_from, 99, &t, stayed));
     // A pool of one thread has nothing to take (on WebAssembly this thread is rayon's only worker).
-    if rayon::current_num_threads() > 1 {
-        assert!(placed(t.pool_from, 100, &t, |got| *got == pooled && rayon::current_thread_index().is_some()));
+    let pool = rayon::current_num_threads();
+    if pool > 1 {
+        let want_100 = t.with_budget(super::pool_budget_for(t.pool_from, 100, pool));
+        assert!(placed(t.pool_from, 100, &t, |got| *got == want_100 && got.on_pool() && rayon::current_thread_index().is_some()));
+        // Reaching `pool / 2` times the floor authorizes full-pool work-stealing (`pooled`).
+        assert!(placed(t.pool_from, 100 * pool, &t, |got| *got == pooled && rayon::current_thread_index().is_some()));
+        // `Some(0)` always authorizes the full pool.
+        assert!(placed(Some(0), 1, &t, |got| *got == pooled && rayon::current_thread_index().is_some()));
         rayon::scope(|_| {
             let here = std::thread::current().id();
             assert!(placed(t.pool_from, 99, &t, |got| *got == t));
-            assert!(placed(t.pool_from, 100, &t, |got| *got == pooled && std::thread::current().id() == here));
+            assert!(placed(t.pool_from, 100, &t, |got| *got == want_100 && std::thread::current().id() == here));
+            assert!(placed(t.pool_from, 100 * pool, &t, |got| *got == pooled && std::thread::current().id() == here));
         });
     }
     let mut rng = StdRng::seed_from_u64(0x91ace);
@@ -3846,10 +3853,10 @@ fn test_a_call_is_placed_by_its_work() {
     assert!(run(&under) == want && run(&over) == want && run(&SPLIT) == want && rayon::scope(|_| run(&over)) == want);
 
     let t = SERIAL.with_pool_from(Some(100)).with_pool_from64(Some(50)).with_split_from(Some(7));
-    let pooled = t.pooled();
     assert!(placed(t.pool_from64, 49, &t, |got| *got == t) && placed(t.pool_from, 99, &t, |got| *got == t));
-    if rayon::current_num_threads() > 1 {
-        assert!(placed(t.pool_from64, 50, &t, |got| *got == pooled && rayon::current_thread_index().is_some()));
+    if pool > 1 {
+        let want_50 = t.with_budget(super::pool_budget_for(t.pool_from64, 50, pool));
+        assert!(placed(t.pool_from64, 50, &t, |got| *got == want_50 && got.on_pool() && rayon::current_thread_index().is_some()));
         assert!(placed(t.pool_from, 50, &t, |got| *got == t && rayon::current_thread_index().is_none()));
     }
     let tw = dyn_ntt_table64::<Q1>(1 << 10);
@@ -3893,7 +3900,7 @@ fn test_presets_names_and_ranges() {
     assert_eq!(Tuning::preset_for_pool(), Tuning::preset(rayon::current_num_threads()));
     assert_eq!(Tuning::min_preset_pool_from(), rows[1..].iter().filter_map(|(_, row)| row.pool_from()).min());
     assert_eq!(Tuning::min_preset_pool_from64(), rows[1..].iter().filter_map(|(_, row)| row.pool_from64()).min());
-    assert!(one.pool_from().is_none() && one.pool_from64().is_none() && one.device_from().is_none() && rows.iter().all(|(_, row)| !row.on_pool));
+    assert!(one.pool_from().is_none() && one.pool_from64().is_none() && one.device_from().is_none() && rows.iter().all(|(_, row)| !row.on_pool()));
 
     for name in Tuning::ALL_NAMES {
         for part in field_parts(name) {
@@ -6651,7 +6658,7 @@ fn test_zero_len_spectrum_plan_forward_contract() {
     }
 }
 
-// COR-10: a 1-thread rayon pool stays off the pool (`on_pool == false`) even when a floor is reached.
+// COR-10: a 1-thread rayon pool stays off the pool (`!on_pool()`) even when a floor is reached.
 #[cfg(feature = "std")]
 #[test]
 fn test_one_thread_pool_stays_off_pool() {
@@ -6659,15 +6666,163 @@ fn test_one_thread_pool_stays_off_pool() {
     {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         pool.install(|| {
-            assert!(!placed(Some(0), 1, &SERIAL, |t| t.on_pool), "1-thread pool set on_pool = true");
+            assert!(!placed(Some(0), 1, &SERIAL, |t| t.on_pool()), "1-thread pool set on_pool = true");
         });
     }
     #[cfg(target_arch = "wasm32")]
     {
         assert_eq!(rayon::current_num_threads(), 1);
         rayon::scope(|_| {
-            assert!(!placed(Some(0), 1, &SERIAL, |t| t.on_pool), "1-thread wasm pool set on_pool = true");
+            assert!(!placed(Some(0), 1, &SERIAL, |t| t.on_pool()), "1-thread wasm pool set on_pool = true");
         });
+    }
+}
+
+#[test]
+fn test_graduated_pool_budget_and_bit_identity() {
+    use super::{fast_cores, parse_cpu_list_count, parse_decimal_u32, pool_budget_for, pool_budget_for_topology, split_budget_raw};
+
+    // Linux sysfs parsers (stack-only, zero-heap).
+    assert_eq!(parse_decimal_u32(b"1024\n"), Some(1024));
+    assert_eq!(parse_decimal_u32(b"  512 "), Some(512));
+    assert_eq!(parse_decimal_u32(b""), None);
+    assert_eq!(parse_decimal_u32(b"abc"), None);
+    assert_eq!(parse_cpu_list_count(b"0-15\n"), 16);
+    assert_eq!(parse_cpu_list_count(b"0-7,16-23\n"), 16);
+    assert_eq!(parse_cpu_list_count(b"0,2,4,6"), 4);
+    assert_eq!(parse_cpu_list_count(b""), 0);
+
+    // Host fast-core probe is positive and stable; Apple Silicon uses 128 B lines, others 64 B.
+    let fast = fast_cores();
+    assert!(fast >= 1 && fast == fast_cores());
+    assert_eq!(pool_budget_for(Some(100), 100, 8), pool_budget_for_topology(Some(100), 100, 8, fast));
+    if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        assert_eq!(Tuning::preset(1).line(), 128);
+    } else {
+        assert_eq!(Tuning::preset(1).line(), 64);
+    }
+
+    // Homogeneous topology (`fast_cores = usize::MAX`): strict graduated cap 4..pool_max.
+    assert_eq!(pool_budget_for_topology(None, 1_000_000, 8, usize::MAX), 1);
+    assert_eq!(pool_budget_for_topology(Some(100), 99, 8, usize::MAX), 1);
+    assert_eq!(pool_budget_for_topology(Some(100), 100, 1, usize::MAX), 1);
+    assert_eq!(pool_budget_for_topology(Some(0), 1, 8, usize::MAX), usize::MAX);
+    assert_eq!(pool_budget_for_topology(Some(100), 100, 2, usize::MAX), usize::MAX);
+    assert_eq!(pool_budget_for_topology(Some(100), 100, 4, usize::MAX), usize::MAX);
+    assert_eq!(pool_budget_for_topology(Some(100), 100, 8, usize::MAX), 4);
+    assert_eq!(pool_budget_for_topology(Some(100), 150, 8, usize::MAX), 6);
+    assert_eq!(pool_budget_for_topology(Some(100), 200, 8, usize::MAX), usize::MAX);
+    assert_eq!(pool_budget_for_topology(Some(100), 100, 12, usize::MAX), 4);
+    assert_eq!(pool_budget_for_topology(Some(100), 150, 12, usize::MAX), 6);
+    assert_eq!(pool_budget_for_topology(Some(100), 300, 12, usize::MAX), usize::MAX);
+    assert_eq!(pool_budget_for_topology(Some(100), 100, 64, usize::MAX), 4);
+    assert_eq!(pool_budget_for_topology(Some(100), 200, 64, usize::MAX), 8);
+    assert_eq!(pool_budget_for_topology(Some(100), 400, 64, usize::MAX), 16);
+    assert_eq!(pool_budget_for_topology(Some(100), 1600, 64, usize::MAX), usize::MAX);
+
+    // Heterogeneous topologies (`fast_cores = 4` like M1, `8` like M1 Max, `16` like i9-13900K):
+    // pools within `fast_cores` stay strictly graduated; wider pools over-decompose (`STEAL_OVER = 4`).
+    assert_eq!(pool_budget_for_topology(Some(100), 100, 8, 4), usize::MAX);
+    assert_eq!(pool_budget_for_topology(Some(100), 100, 8, 8), 4);
+    assert_eq!(pool_budget_for_topology(Some(100), 100, 16, 4), 16);
+    assert_eq!(pool_budget_for_topology(Some(100), 200, 16, 4), usize::MAX);
+    assert_eq!(pool_budget_for_topology(Some(100), 100, 24, 16), 16);
+    assert_eq!(pool_budget_for_topology(Some(100), 200, 24, 16), 32);
+    assert_eq!(pool_budget_for_topology(Some(100), 300, 24, 16), usize::MAX);
+    assert_eq!(pool_budget_for_topology(Some(100), 100, 32, 16), 16);
+    assert_eq!(pool_budget_for_topology(Some(100), 200, 32, 16), 32);
+    assert_eq!(pool_budget_for_topology(Some(100), 400, 32, 16), usize::MAX);
+
+    // Budget splitting conserves sub-pool budgets and keeps full-pool (`usize::MAX`) unbounded.
+    assert_eq!(split_budget_raw(1, 2, 3), (1, 1));
+    assert_eq!(split_budget_raw(usize::MAX, 2, 3), (usize::MAX, usize::MAX));
+    for budget in 2..=16usize {
+        for (wl, wr) in [(1usize, 1usize), (1, 2), (2, 3), (3, 5), (4, 1)] {
+            let (l, r) = split_budget_raw(budget, wl, wr);
+            assert!(l >= 1 && r >= 1 && l + r == budget, "budget={budget} ({wl},{wr}) -> ({l},{r})");
+        }
+    }
+
+    // Bit-identical outputs across every sub-pool budget (2..=7) and full pool for 30-bit and 60-bit
+    // products, squares, chunked products, convolutions, spectra, and lent tables.
+    let mut rng = StdRng::seed_from_u64(0x6dad_u64.wrapping_add(0x600d));
+    let a: Vec<u64> = (0..1024).map(|_| rng.gen()).collect();
+    let b: Vec<u64> = (0..1024).map(|_| rng.gen()).collect();
+    let long: Vec<u64> = (0..4096).map(|_| rng.gen()).collect();
+    let short: Vec<u64> = (0..256).map(|_| rng.gen()).collect();
+
+    for wide in [false, true] {
+        let base = if wide { ON_POOL.with_wide(Some(0)) } else { ON_POOL.with_wide(None) }
+            .with_cut_light(Cut { least: 64, count: 2 })
+            .with_cut_stage(Cut { least: 64, count: 1 })
+            .with_cut_core(Cut { least: 64, count: 1 })
+            .with_cut_crt(Cut { least: 64, count: 2 })
+            .with_cut_last(Cut { least: 64, count: 2 });
+        let serial = base.with_pool_from(None).with_pool_from64(None);
+        let p_ser = Product::new(a.len(), b.len(), &serial).unwrap();
+        let mut want_mul = vec![0u64; a.len() + b.len()];
+        let mut want_sqr = vec![0u64; 2 * a.len()];
+        let mut scr_ser = vec![0u64; p_ser.scratch_len()];
+        p_ser.mul(&a, &b, &mut want_mul, &mut scr_ser);
+        p_ser.sqr(&a, &mut want_sqr, &mut scr_ser);
+
+        // Chunked unbalanced product reference.
+        let ch_ser = serial.with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_max(512).with_chunk_max64(512);
+        let pc_ser = Product::new(long.len(), short.len(), &ch_ser).unwrap();
+        let mut want_ch = vec![0u64; long.len() + short.len()];
+        let mut scr_ch = vec![0u64; pc_ser.scratch_len()];
+        pc_ser.mul(&long, &short, &mut want_ch, &mut scr_ch);
+
+        // SpectrumPlan reference (leave room for the 3-limb shift).
+        let sp_len = a.len() + b.len() + 4;
+        let sp_ser = SpectrumPlan::cpu(sp_len, Bound::Terms(a.len() as u64), &serial).unwrap();
+        let mut s_x = vec![0u64; sp_ser.spectrum_len()];
+        let mut s_y = vec![0u64; sp_ser.spectrum_len()];
+        let mut s_a = vec![0u64; sp_ser.spectrum_len()];
+        let sx = sp_ser.forward(&a, &mut s_x);
+        let sy = sp_ser.forward(&b, &mut s_y);
+        let mut acc = sp_ser.zeroed(&mut s_a);
+        acc.mul_add_shifted(&sx, &sy, 64 * 3 + 7, Sign::Plus);
+        let (mut w_lo, mut w_mid, mut w_hi) = (vec![0u64; sp_len], vec![0u64; sp_len], vec![0u64; sp_len]);
+        sp_ser.invert(acc, &mut w_lo, &mut w_mid, &mut w_hi).unwrap();
+
+        for budget in [2usize, 3, 4, 5, 6, 7, usize::MAX] {
+            // Test direct sub-pool budgets via `with_budget` (both outside and inside rayon).
+            let tb = base.with_pool_from(None).with_pool_from64(None).with_budget(budget);
+            let p = Product::new(a.len(), b.len(), &tb).unwrap();
+            let mut got_mul = vec![0u64; a.len() + b.len()];
+            let mut got_sqr = vec![0u64; 2 * a.len()];
+            let mut scr = vec![0u64; p.scratch_len()];
+            p.mul(&a, &b, &mut got_mul, &mut scr);
+            p.sqr(&a, &mut got_sqr, &mut scr);
+            assert_eq!(got_mul, want_mul, "mul mismatch wide={wide} budget={budget}");
+            assert_eq!(got_sqr, want_sqr, "sqr mismatch wide={wide} budget={budget}");
+
+            // Lent tables under sub-pool budget.
+            let mut tbl = vec![0u64; Product::table_len(a.len(), b.len(), &tb).unwrap()];
+            let pl = Product::new_in(a.len(), b.len(), &mut tbl, &tb).unwrap();
+            let mut got_lent = vec![0u64; a.len() + b.len()];
+            pl.mul(&a, &b, &mut got_lent, &mut scr);
+            assert_eq!(got_lent, want_mul, "lent mul mismatch wide={wide} budget={budget}");
+
+            // Chunked product under sub-pool budget.
+            let ch_b = tb.with_chunk_from(Some(0)).with_chunk_min_short(1).with_chunk_max(512).with_chunk_max64(512);
+            let pc = Product::new(long.len(), short.len(), &ch_b).unwrap();
+            let mut got_ch = vec![0u64; long.len() + short.len()];
+            let mut scr_c = vec![0u64; pc.scratch_len()];
+            pc.mul(&long, &short, &mut got_ch, &mut scr_c);
+            assert_eq!(got_ch, want_ch, "chunked mul mismatch wide={wide} budget={budget}");
+
+            // SpectrumPlan under sub-pool budget.
+            let sp = SpectrumPlan::cpu(sp_len, Bound::Terms(a.len() as u64), &tb).unwrap();
+            let sx = sp.forward(&a, &mut s_x);
+            let sy = sp.forward(&b, &mut s_y);
+            let mut acc = sp.zeroed(&mut s_a);
+            acc.mul_add_shifted(&sx, &sy, 64 * 3 + 7, Sign::Plus);
+            let (mut g_lo, mut g_mid, mut g_hi) = (vec![0u64; sp_len], vec![0u64; sp_len], vec![0u64; sp_len]);
+            sp.invert(acc, &mut g_lo, &mut g_mid, &mut g_hi).unwrap();
+            assert_eq!((&g_lo, &g_mid, &g_hi), (&w_lo, &w_mid, &w_hi), "spectrum mismatch wide={wide} budget={budget}");
+        }
     }
 }
 

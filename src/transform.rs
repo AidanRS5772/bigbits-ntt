@@ -9,7 +9,7 @@ use super::field::{
 };
 use super::preset::REORDER_WORK;
 use super::twiddles::{validate_ntt32, validate_ntt64, LeafRoots64, NTTDir, NTTForward, NTTTwidles32, NTTTwidles64, MAX_STAGES32};
-use super::{join, join_if, placed, reaches, Cut, Tuning};
+use super::{join, placed, reaches, split_budget_raw, Cut, Tuning};
 
 /// The transform of `buf` in place mod P, forward or backward by `D`, residues under p in and out.
 /// Forward leaves the sums of `x[j] w^(j k)`, w = `ntt_root32::<P>(n)`, in the stages' order
@@ -34,10 +34,10 @@ pub fn ntt32<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tw: &impl NTTTwidles32<P
                 let r = mul_shoup(*x, c, cp, P::P);
                 *x = r.min(r.wrapping_sub(P::P));
             }
-            each_facing(front, back, grain / 2, &|front, back| mirror::<P>(front, back, c, cp));
+            each_facing(front, back, grain / 2, tuning.pool_budget, &|front, back| mirror::<P>(front, back, c, cp));
         } else {
             let x = Shared(buf.as_mut_ptr());
-            stretches(n, grain, &|from, to| reduce_stretch::<P>(x, from, to));
+            stretches(n, grain, tuning.pool_budget, &|from, to| reduce_stretch::<P>(x, from, to));
         }
     })
 }
@@ -48,14 +48,20 @@ pub fn ntt32<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tw: &impl NTTTwidles32<P
 /// part of its points the target measured (on the M1 3/8 for a power of two, 3/4 otherwise).
 pub fn ntt_natural_order<T: Copy + Send>(buf: &mut [T], tuning: &Tuning) {
     let n = buf.len();
-    placed(tuning.pool_from, reorder_work::<T>(n), tuning, |t| reorder(buf, false, pool_grain(n, t) != usize::MAX, t))
+    placed(tuning.pool_from, reorder_work::<T>(n), tuning, |t| {
+        let budget = if pool_grain(n, t) != usize::MAX { t.pool_budget } else { 1 };
+        reorder(buf, false, budget, t)
+    })
 }
 
 /// The inverse of `ntt_natural_order`: a spectrum in frequency order, put in the order a backward
 /// transform takes.
 pub fn ntt_transform_order<T: Copy + Send>(buf: &mut [T], tuning: &Tuning) {
     let n = buf.len();
-    placed(tuning.pool_from, reorder_work::<T>(n), tuning, |t| reorder(buf, true, pool_grain(n, t) != usize::MAX, t))
+    placed(tuning.pool_from, reorder_work::<T>(n), tuning, |t| {
+        let budget = if pool_grain(n, t) != usize::MAX { t.pool_budget } else { 1 };
+        reorder(buf, true, budget, t)
+    })
 }
 
 // A reordering's work in transform points: the target's sixteenths of a point a word, by the word's
@@ -115,7 +121,7 @@ pub(crate) const fn frequency(mut n: usize, mut slot: usize) -> usize {
 
 // Stages' order to frequency order, or `back`. Block d of a 2^t holds a q + to[d] at q's bit reversal:
 // each block is bit-reversed, then the a blocks interleaved.
-pub(crate) fn reorder<T: Copy + Send>(buf: &mut [T], back: bool, par: bool, t: &Tuning) {
+pub(crate) fn reorder<T: Copy + Send>(buf: &mut [T], back: bool, budget: usize, t: &Tuning) {
     let n = buf.len();
     if n < 2 {
         return;
@@ -126,14 +132,14 @@ pub(crate) fn reorder<T: Copy + Send>(buf: &mut [T], back: bool, par: bool, t: &
     let short = odd > 1 && n <= INTERLEAVE_HELD;
     let blocks = |buf: &mut [T]| {
         if !short {
-            each_block(buf, block, par, 0, &|_, block| bit_reverse(block, par, t));
+            each_block(buf, block, budget, 0, &|_, block, b| bit_reverse(block, b, t));
         }
     };
     if !back {
         blocks(buf);
     }
     if odd > 1 {
-        interleave(buf, odd, &BLOCK_RESIDUES[part], (short, back), par);
+        interleave(buf, odd, &BLOCK_RESIDUES[part], (short, back), budget);
     }
     if back {
         blocks(buf);
@@ -192,7 +198,7 @@ const TILE_GRAIN: usize = 8;
 
 // Bit reversal by tiles: an index is top, middle and low parts; one middle's points are a tile of runs,
 // swapped with the turned middle's tile run for run.
-fn bit_reverse<T: Copy + Send>(x: &mut [T], par: bool, t: &Tuning) {
+fn bit_reverse<T: Copy + Send>(x: &mut [T], budget: usize, t: &Tuning) {
     let bits = x.len().trailing_zeros();
     debug_assert!(x.len().is_power_of_two());
     if bits < 2 {
@@ -206,7 +212,7 @@ fn bit_reverse<T: Copy + Send>(x: &mut [T], par: bool, t: &Tuning) {
     }
     let x = Shared(x.as_mut_ptr());
     if mid > 1 {
-        return tiles(x, (side, mid), &turned, (0, 1 << mid), par, t);
+        return tiles(x, (side, mid), &turned, (0, 1 << mid), budget, t);
     }
     // A middle of at most one bit turns to itself: swap in place.
     for b in 0..1usize << mid {
@@ -220,10 +226,16 @@ fn bit_reverse<T: Copy + Send>(x: &mut [T], par: bool, t: &Tuning) {
     }
 }
 
-fn tiles<T: Copy + Send>(x: Shared<T>, (side, mid): (u32, u32), turned: &[usize; 1 << TILE_LOG], (from, to): (usize, usize), par: bool, t: &Tuning) {
-    if par && to - from > TILE_GRAIN {
-        let half = (from + to) / 2;
-        join(|| tiles(x, (side, mid), turned, (from, half), par, t), || tiles(x, (side, mid), turned, (half, to), par, t));
+fn tiles<T: Copy + Send>(x: Shared<T>, (side, mid): (u32, u32), turned: &[usize; 1 << TILE_LOG], (from, to): (usize, usize), budget: usize, t: &Tuning) {
+    if budget > 1 && to - from > TILE_GRAIN {
+        let (b_left, b_right) = split_budget_raw(budget, 1, 1);
+        let half = if b_left == b_right {
+            (from + to) / 2
+        } else {
+            let off = (((to - from) as u128 * b_left as u128) / budget as u128) as usize;
+            from + off.clamp(1, to - from - 1)
+        };
+        join(|| tiles(x, (side, mid), turned, (from, half), b_left, t), || tiles(x, (side, mid), turned, (half, to), b_right, t));
         return;
     }
     let len = 1usize << side;
@@ -286,7 +298,7 @@ const INTERLEAVE_CHUNKS: usize = 256;
 // Rows to columns: point q of row d goes to q rows + to[d] (or back). A short matrix goes through the
 // stack (with `turn`, bit-reversing q); a longer one moves chunks along their permutation's cycles.
 // `turn` and `back` stay values: as const generics this was 1-3% slower.
-fn interleave<T: Copy + Send>(x: &mut [T], rows: usize, to: &[u8; ODD_MAX], (turn, back): (bool, bool), par: bool) {
+fn interleave<T: Copy + Send>(x: &mut [T], rows: usize, to: &[u8; ODD_MAX], (turn, back): (bool, bool), budget: usize) {
     let len = x.len() / rows;
     if x.len() <= INTERLEAVE_HELD {
         let bits = len.trailing_zeros();
@@ -314,7 +326,7 @@ fn interleave<T: Copy + Send>(x: &mut [T], rows: usize, to: &[u8; ODD_MAX], (tur
     let reach = 1 << (INTERLEAVE_HELD / rows).ilog2();
     let chunks = (len / reach).min(INTERLEAVE_CHUNKS);
     let chunk = len / chunks;
-    let columns = |x: &mut [T]| each_block(x, rows * chunk, par, 0, &|_, columns| interleave(columns, rows, to, (false, back), par));
+    let columns = |x: &mut [T]| each_block(x, rows * chunk, budget, 0, &|_, columns, b| interleave(columns, rows, to, (false, back), b));
     if back {
         columns(x);
     }
@@ -1035,22 +1047,33 @@ unsafe fn double_stretch_on<V: Lanes, P: NTTPrime32, D: NTTDir>(x: Shared, q: us
 
 by_arch!(fn double_stretch<P: NTTPrime32, D: NTTDir>(x: Shared, q: usize, w: &[u32], wp: &[u32], from: usize, to: usize) => double_stretch_on);
 
-// `f` over [0, len) in stretches of at most `grain`, each but the last whole vectors.
+// `f` over [0, len) in stretches of at most `grain` (capped by `budget` leaves), each but the last
+// whole vectors.
 #[inline(always)]
-pub(crate) fn stretches(len: usize, grain: usize, f: &(impl Fn(usize, usize) + Sync)) {
-    if len <= grain {
+pub(crate) fn stretches(len: usize, grain: usize, budget: usize, f: &(impl Fn(usize, usize) + Sync)) {
+    if budget <= 1 || len <= grain {
         f(0, len)
     } else {
-        halves(0, len, grain, f)
+        halves(0, len, grain, budget, f)
     }
 }
 
-fn halves(from: usize, to: usize, grain: usize, f: &(impl Fn(usize, usize) + Sync)) {
-    if to - from <= grain.max(2 * MAX_LANES) {
+fn halves(from: usize, to: usize, grain: usize, budget: usize, f: &(impl Fn(usize, usize) + Sync)) {
+    let span = to - from;
+    if budget <= 1 || span <= grain.max(2 * MAX_LANES) {
         return f(from, to);
     }
-    let mid = from + (((to - from) / 2) & !(MAX_LANES - 1));
-    join(|| halves(from, mid, grain, f), || halves(mid, to, grain, f));
+    let (b_left, b_right) = split_budget_raw(budget, 1, 1);
+    let mid_off = if b_left == b_right {
+        (span / 2) & !(MAX_LANES - 1)
+    } else {
+        (((span as u128 * b_left as u128) / budget as u128) as usize) & !(MAX_LANES - 1)
+    };
+    if mid_off == 0 || mid_off >= span {
+        return f(from, to);
+    }
+    let mid = from + mid_off;
+    join(|| halves(from, mid, grain, b_left, f), || halves(mid, to, grain, b_right, f));
 }
 
 // `least` points a stretch, only where that makes `count` of them.
@@ -1137,14 +1160,20 @@ fn about_zero<T>(buf: &mut [T]) -> (&mut T, &mut [T], &mut [T], &mut [T]) {
     (first, front, middle, back)
 }
 
-fn each_facing<T: Send>(front: &mut [T], back: &mut [T], grain: usize, f: &(impl Fn(&mut [T], &mut [T]) + Sync)) {
+fn each_facing<T: Send>(front: &mut [T], back: &mut [T], grain: usize, budget: usize, f: &(impl Fn(&mut [T], &mut [T]) + Sync)) {
     let len = front.len();
-    if len <= grain.max(1) {
+    if budget <= 1 || len <= grain.max(1) {
         return f(front, back);
     }
-    let (near, far) = front.split_at_mut(len / 2);
-    let (facing_far, facing_near) = back.split_at_mut(len - len / 2);
-    join(|| each_facing(near, facing_near, grain, f), || each_facing(far, facing_far, grain, f));
+    let (b_left, b_right) = split_budget_raw(budget, 1, 1);
+    let mid = if b_left == b_right {
+        len / 2
+    } else {
+        (((len as u128 * b_left as u128) / budget as u128) as usize).clamp(1, len - 1)
+    };
+    let (near, far) = front.split_at_mut(mid);
+    let (facing_far, facing_near) = back.split_at_mut(len - mid);
+    join(|| each_facing(near, facing_near, grain, b_left, f), || each_facing(far, facing_far, grain, b_right, f));
 }
 
 fn core_par<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], w: &[u32], wp: &[u32], t: &Tuning) {
@@ -1158,12 +1187,12 @@ fn core_par<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], w: &[u32], wp: &[u32], t:
     let grain = t.cut_core.grain(q, true);
     let widest = |buf: &mut [u32]| {
         let x = Shared(buf.as_mut_ptr());
-        stretches(q, grain, &|from, to| double_stretch::<P, D>(x, q, w, wp, from, to))
+        stretches(q, grain, t.pool_budget, &|from, to| double_stretch::<P, D>(x, q, w, wp, from, to))
     };
     if !D::INV {
         widest(buf);
     }
-    each_block(buf, q, true, 0, &|_, quarter| core_par::<P, D>(quarter, w, wp, t));
+    each_block(buf, q, t.pool_budget, 0, &|_, quarter, b| core_par::<P, D>(quarter, w, wp, &t.with_budget(b)));
     if D::INV {
         widest(buf);
     }
@@ -1171,18 +1200,24 @@ fn core_par<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], w: &[u32], wp: &[u32], t:
 
 pub(crate) fn core_halves<P: NTTPrime32>(buf: &mut [u32], w: &[u32], wp: &[u32], t: &Tuning) {
     let half = buf.len() / 2;
-    each_block(buf, half, core_splits(half, t), 0, &|_, half| core_par::<P, NTTForward>(half, w, wp, t));
+    let budget = if core_splits(half, t) { t.pool_budget } else { 1 };
+    each_block(buf, half, budget, 0, &|_, half, b| core_par::<P, NTTForward>(half, w, wp, &t.with_budget(b)));
 }
 
-// `f` over each block with its index: in turn, or halved across the pool.
-fn each_block<T: Send>(buf: &mut [T], len: usize, par: bool, at: usize, f: &(impl Fn(usize, &mut [T]) + Sync)) {
+// `f` over each block with its index and remaining worker budget: in turn, or halved across the pool.
+fn each_block<T: Send>(buf: &mut [T], len: usize, budget: usize, at: usize, f: &(impl Fn(usize, &mut [T], usize) + Sync)) {
     let blocks = buf.len() / len;
     debug_assert!(buf.len() == blocks * len);
-    if blocks <= 1 {
-        return f(at, buf);
+    if blocks <= 1 || budget <= 1 {
+        for (i, blk) in buf.chunks_exact_mut(len).enumerate() {
+            f(at + i, blk, budget);
+        }
+        return;
     }
-    let (a, b) = buf.split_at_mut(blocks / 2 * len);
-    join_if(par, || each_block(a, len, par, at, f), || each_block(b, len, par, at + blocks / 2, f));
+    let half = blocks / 2;
+    let (a, b) = buf.split_at_mut(half * len);
+    let (b_left, b_right) = split_budget_raw(budget, half, blocks - half);
+    join(|| each_block(a, len, b_left, at, f), || each_block(b, len, b_right, at + half, f));
 }
 
 /// `transform32` a lane at a time on one thread: what the vector kernels are tested and timed
@@ -1204,15 +1239,16 @@ fn ntt_outer<P: NTTPrime32, D: NTTDir>(buf: &mut [u32], tw: &impl NTTTwidles32<P
     let (w, wp) = tw.stage(radix, n);
     let k = Knobs32::of(t);
     let (par, leg) = (t.splits(n), n / radix);
+    let budget = if par { t.pool_budget } else { 1 };
     let grain = t.cut_stage.grain(leg, par);
     let butterflies = |buf: &mut [u32]| {
         let x = Shared(buf.as_mut_ptr());
-        stretches(leg, grain, &|from, to| stage_stretch::<P, D>(x, n, radix, w, wp, from, to, k))
+        stretches(leg, grain, budget, &|from, to| stage_stretch::<P, D>(x, n, radix, w, wp, from, to, k))
     };
     if !D::INV {
         butterflies(buf);
     }
-    each_block(buf, leg, par, 0, &|_, block| transform32_on::<P, D>(block, tw, t));
+    each_block(buf, leg, budget, 0, &|_, block, b| transform32_on::<P, D>(block, tw, &t.with_budget(b)));
     if D::INV {
         butterflies(buf);
     }
@@ -1240,10 +1276,10 @@ pub fn ntt64<Q: NTTPrime64, D: NTTDir>(buf: &mut [u64], tw: &impl NTTTwidles64<Q
             for x in core::iter::once(first).chain(middle) {
                 *x = under(mul_shoup64(*x, c, Q::P), Q::P);
             }
-            each_facing(front, back, grain / 2, &|front, back| on_lanes64::<Q, _>(Mirror { front, back, c }));
+            each_facing(front, back, grain / 2, t.pool_budget, &|front, back| on_lanes64::<Q, _>(Mirror { front, back, c }));
         } else {
             transform64::<Q, D>(buf, tw, t, loaded_under(n));
-            pass64::<Q, 1>(buf, grain, Reduced);
+            pass64::<Q, 1>(buf, grain, t.pool_budget, Reduced);
         }
     })
 }
@@ -1299,18 +1335,19 @@ fn blocks64<Q: NTTPrime64, D: NTTDir, F: Fill64>(x: &mut [u64], tw: &impl NTTTwi
         return trip9_64::<Q, D, F>(x, tw, t, (blocks, at), bound, fill);
     }
     let (freq, grain) = (frequency(blocks, at), stage_grain(radix, len, t));
+    let budget = if t.splits(len) { t.pool_budget } else { 1 };
     // The whole transform's legs are untwisted, so forward skips the twist where they are under 2p.
     if !D::INV {
         let unit = whole && bound <= 2;
         let fold = grows(&mut bound, stage_adds(radix));
         match fill {
             Some(fill) => first_stage64::<Q, F>(x, radix, (fold, unit), grain, fill, t),
-            None => stage64::<Q, D>(x, radix, blocks, freq, (fold, unit), grain),
+            None => stage64::<Q, D>(x, radix, blocks, freq, (fold, unit), grain, budget),
         }
     }
-    each_block(x, len / radix, t.splits(len), at * radix, &|at, x| blocks64::<Q, D, fn(usize, &mut [u64])>(x, tw, t, (blocks * radix, at), bound, None));
+    each_block(x, len / radix, budget, at * radix, &|at, x, b| blocks64::<Q, D, fn(usize, &mut [u64])>(x, tw, &t.with_budget(b), (blocks * radix, at), bound, None));
     if D::INV {
-        stage64::<Q, D>(x, radix, blocks, freq, (false, whole), grain);
+        stage64::<Q, D>(x, radix, blocks, freq, (false, whole), grain, budget);
     }
 }
 
@@ -1331,6 +1368,7 @@ fn trip9_64<Q: NTTPrime64, D: NTTDir, F: Fill64>(
 ) {
     let len = x.len();
     let (whole, grain, roots) = (blocks == 1, stage_grain(9, len, t), roots9::<Q>(blocks, at));
+    let budget = if t.splits(len) { t.pool_budget } else { 1 };
     if !D::INV {
         let unit = whole && bound <= 2;
         let (fold, folds) = (grows(&mut bound, stage_adds(3)), grows(&mut bound, stage_adds(3)));
@@ -1343,7 +1381,7 @@ fn trip9_64<Q: NTTPrime64, D: NTTDir, F: Fill64>(
             _ => nine_fwd::<Q, F, false, false, false>(x, grain, roots, fill, t),
         }
     }
-    each_block(x, len / 9, t.splits(len), at * 9, &|at, x| blocks64::<Q, D, fn(usize, &mut [u64])>(x, tw, t, (blocks * 9, at), bound, None));
+    each_block(x, len / 9, budget, at * 9, &|at, x, b| blocks64::<Q, D, fn(usize, &mut [u64])>(x, tw, &t.with_budget(b), (blocks * 9, at), bound, None));
     if D::INV {
         if whole {
             nine_bwd::<Q, true>(x, grain, roots, t)
@@ -1379,7 +1417,7 @@ fn nine64<Q: NTTPrime64, A: Butterfly64<3> + Sync, B: Butterfly64<3> + Sync, F: 
     t: &Tuning,
 ) {
     let leg = x.len() / 9;
-    tiles64(legs64::<9>(x), grain, t.tile64, &|at, mut tile| {
+    tiles64(legs64::<9>(x), grain, t.pool_budget, t.tile64, &|at, mut tile| {
         if let Some(fill) = fill {
             tile.iter_mut().enumerate().for_each(|(k, part)| fill(k * leg + at, part));
         }
@@ -1555,12 +1593,12 @@ pub(crate) fn run_steps64<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], tw: &impl NTT
             for (at, block) in x.chunks_exact_mut(n / blocks).enumerate() {
                 let rho = |l: usize| twists[level][at * (r - 1) + l - 1];
                 typed!(F = fold, U = unit => match (r, D::INV) {
-                    (3, false) => pass64::<Q, 3>(block, one, Stage3Fwd::<{ F::ON }, { U::ON }> { rho: [rho(1), rho(2)] }),
-                    (3, true) => pass64::<Q, 3>(block, one, Stage3Bwd::<{ U::ON }> { rho: [rho(1), rho(2)] }),
-                    (5, false) => pass64::<Q, 5>(block, one, Stage5Fwd::<{ F::ON }, { U::ON }>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
-                    (5, true) => pass64::<Q, 5>(block, one, Stage5Bwd::<{ U::ON }>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
-                    (_, false) => pass64::<Q, 7>(block, one, Stage7Fwd::<{ F::ON }, { U::ON }>::of::<Q>()),
-                    (_, true) => pass64::<Q, 7>(block, one, Stage7Bwd::of::<Q>()),
+                    (3, false) => pass64::<Q, 3>(block, one, 1, Stage3Fwd::<{ F::ON }, { U::ON }> { rho: [rho(1), rho(2)] }),
+                    (3, true) => pass64::<Q, 3>(block, one, 1, Stage3Bwd::<{ U::ON }> { rho: [rho(1), rho(2)] }),
+                    (5, false) => pass64::<Q, 5>(block, one, 1, Stage5Fwd::<{ F::ON }, { U::ON }>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
+                    (5, true) => pass64::<Q, 5>(block, one, 1, Stage5Bwd::<{ U::ON }>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
+                    (_, false) => pass64::<Q, 7>(block, one, 1, Stage7Fwd::<{ F::ON }, { U::ON }>::of::<Q>()),
+                    (_, true) => pass64::<Q, 7>(block, one, 1, Stage7Bwd::of::<Q>()),
                 })
             }
             continue;
@@ -1571,14 +1609,14 @@ pub(crate) fn run_steps64<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], tw: &impl NTT
             let four = |i: usize| [roots[m + i], roots[2 * (m + i)], roots[2 * (m + i) + 1]];
             for (i, block) in part.chunks_exact_mut(core >> depth).enumerate() {
                 match (step, D::INV) {
-                    (Step64::Pass4 { fold }, false) => typed!(F = fold => pass64::<Q, 4>(block, one, Pass4Fwd::<{ F::ON }> { roots: four(i) })),
-                    (Step64::Pass4 { .. }, true) => pass64::<Q, 4>(block, one, Pass4Bwd { roots: four(i) }),
-                    (Step64::Pass2 { fold }, false) => typed!(F = fold => pass64::<Q, 2>(block, one, Pass2Fwd::<{ F::ON }> { s: roots[m + i] })),
-                    (Step64::Pass2 { .. }, true) => pass64::<Q, 2>(block, one, Pass2Bwd { s: roots[m + i] }),
-                    (Step64::Pass4Unit { fold }, false) => typed!(F = fold => pass64::<Q, 4>(block, one, Pass4FwdUnit::<{ F::ON }> { u1: roots[3] })),
-                    (Step64::Pass4Unit { .. }, true) => pass64::<Q, 4>(block, one, Pass4BwdUnit { u1: roots[3] }),
-                    (Step64::Pass2Unit { fold }, false) => typed!(F = fold => pass64::<Q, 2>(block, one, Pass2FwdUnit::<{ F::ON }>)),
-                    (Step64::Pass2Unit { .. }, true) => pass64::<Q, 2>(block, one, Pass2BwdUnit),
+                    (Step64::Pass4 { fold }, false) => typed!(F = fold => pass64::<Q, 4>(block, one, 1, Pass4Fwd::<{ F::ON }> { roots: four(i) })),
+                    (Step64::Pass4 { .. }, true) => pass64::<Q, 4>(block, one, 1, Pass4Bwd { roots: four(i) }),
+                    (Step64::Pass2 { fold }, false) => typed!(F = fold => pass64::<Q, 2>(block, one, 1, Pass2Fwd::<{ F::ON }> { s: roots[m + i] })),
+                    (Step64::Pass2 { .. }, true) => pass64::<Q, 2>(block, one, 1, Pass2Bwd { s: roots[m + i] }),
+                    (Step64::Pass4Unit { fold }, false) => typed!(F = fold => pass64::<Q, 4>(block, one, 1, Pass4FwdUnit::<{ F::ON }> { u1: roots[3] })),
+                    (Step64::Pass4Unit { .. }, true) => pass64::<Q, 4>(block, one, 1, Pass4BwdUnit { u1: roots[3] }),
+                    (Step64::Pass2Unit { fold }, false) => typed!(F = fold => pass64::<Q, 2>(block, one, 1, Pass2FwdUnit::<{ F::ON }>)),
+                    (Step64::Pass2Unit { .. }, true) => pass64::<Q, 2>(block, one, 1, Pass2BwdUnit),
                     (Step64::Top8 { fold }, false) => typed!(F = fold => top8_fwd::<Q, fn(usize, &mut [u64]), { F::ON }>(block, roots, one, None, t)),
                     (Step64::Top8 { .. }, true) => top8_bwd::<Q>(block, roots, one, t),
                     (Step64::Stage { .. }, _) => unreachable!(),
@@ -1599,18 +1637,25 @@ fn legs64<const N: usize>(x: &mut [u64]) -> [&mut [u64]; N] {
     core::array::from_fn(|_| legs.next().unwrap())
 }
 
-// `f` over legs cut at the same places into stretches of at most `grain`, each with its start.
-pub(crate) fn each_stretch<const N: usize>(legs: [&mut [u64]; N], grain: usize, at: usize, f: &(impl Fn(usize, [&mut [u64]; N]) + Sync)) {
+// `f` over legs cut at the same places into stretches of at most `grain` (capped by `budget`
+// leaves), each with its start.
+pub(crate) fn each_stretch<const N: usize>(legs: [&mut [u64]; N], grain: usize, budget: usize, at: usize, f: &(impl Fn(usize, [&mut [u64]; N]) + Sync)) {
     let len = legs[0].len();
-    if len <= grain {
+    if budget <= 1 || len <= grain {
         return f(at, legs);
     }
+    let (b_left, b_right) = split_budget_raw(budget, 1, 1);
+    let mid = if b_left == b_right {
+        len / 2
+    } else {
+        (((len as u128 * b_left as u128) / budget as u128) as usize).clamp(1, len - 1)
+    };
     let mut left: [&mut [u64]; N] = core::array::from_fn(|_| Default::default());
     let mut right: [&mut [u64]; N] = core::array::from_fn(|_| Default::default());
     for (i, leg) in legs.into_iter().enumerate() {
-        (left[i], right[i]) = leg.split_at_mut(len / 2);
+        (left[i], right[i]) = leg.split_at_mut(mid);
     }
-    join(|| each_stretch(left, grain, at, f), || each_stretch(right, grain, at + len / 2, f));
+    join(|| each_stretch(left, grain, b_left, at, f), || each_stretch(right, grain, b_right, at + mid, f));
 }
 
 // One butterfly across N legs, on a word or a vector of each.
@@ -1671,8 +1716,8 @@ impl<Q: NTTPrime64, B: Butterfly64<N>, const N: usize> Kernel64<Q> for Sweep<'_,
     }
 }
 
-pub(crate) fn pass64<Q: NTTPrime64, const N: usize>(x: &mut [u64], grain: usize, step: impl Butterfly64<N> + Sync) {
-    each_stretch(legs64::<N>(x), grain, 0, &|_, legs| on_lanes64::<Q, _>(Sweep { legs, step }));
+pub(crate) fn pass64<Q: NTTPrime64, const N: usize>(x: &mut [u64], grain: usize, budget: usize, step: impl Butterfly64<N> + Sync) {
+    each_stretch(legs64::<N>(x), grain, budget, 0, &|_, legs| on_lanes64::<Q, _>(Sweep { legs, step }));
 }
 
 #[derive(Clone, Copy)]
@@ -1941,16 +1986,16 @@ impl Butterfly64<7> for Stage7Bwd {
 }
 
 // One block's outer stage: mod z^m - w_blocks^freq, legs twisted by powers of w_(blocks radix)^freq.
-fn stage64<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], radix: usize, blocks: usize, freq: usize, (fold, unit): (bool, bool), grain: usize) {
+fn stage64<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], radix: usize, blocks: usize, freq: usize, (fold, unit): (bool, bool), grain: usize, budget: usize) {
     let rho = |i: usize| unit_root64::<Q>(freq * i, blocks * radix);
     debug_assert!(radix != 7 || (blocks == 1 && (unit || !D::INV)));
     typed!(F = fold, U = unit => match (radix, D::INV) {
-        (3, false) => pass64::<Q, 3>(x, grain, Stage3Fwd::<{ F::ON }, { U::ON }> { rho: [rho(1), rho(2)] }),
-        (3, true) => pass64::<Q, 3>(x, grain, Stage3Bwd::<{ U::ON }> { rho: [rho(1), rho(2)] }),
-        (7, false) => pass64::<Q, 7>(x, grain, Stage7Fwd::<{ F::ON }, { U::ON }>::of::<Q>()),
-        (7, true) => pass64::<Q, 7>(x, grain, Stage7Bwd::of::<Q>()),
-        (_, false) => pass64::<Q, 5>(x, grain, Stage5Fwd::<{ F::ON }, { U::ON }>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
-        (_, true) => pass64::<Q, 5>(x, grain, Stage5Bwd::<{ U::ON }>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
+        (3, false) => pass64::<Q, 3>(x, grain, budget, Stage3Fwd::<{ F::ON }, { U::ON }> { rho: [rho(1), rho(2)] }),
+        (3, true) => pass64::<Q, 3>(x, grain, budget, Stage3Bwd::<{ U::ON }> { rho: [rho(1), rho(2)] }),
+        (7, false) => pass64::<Q, 7>(x, grain, budget, Stage7Fwd::<{ F::ON }, { U::ON }>::of::<Q>()),
+        (7, true) => pass64::<Q, 7>(x, grain, budget, Stage7Bwd::of::<Q>()),
+        (_, false) => pass64::<Q, 5>(x, grain, budget, Stage5Fwd::<{ F::ON }, { U::ON }>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
+        (_, true) => pass64::<Q, 5>(x, grain, budget, Stage5Bwd::<{ U::ON }>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
     })
 }
 
@@ -1965,7 +2010,7 @@ fn first_stage64<Q: NTTPrime64, F: Fill64>(x: &mut [u64], radix: usize, (fold, u
 
 fn filled_pass64<Q: NTTPrime64, F: Fill64, const N: usize>(x: &mut [u64], grain: usize, step: impl Butterfly64<N> + Sync, fill: &F, t: &Tuning) {
     let leg = x.len() / N;
-    tiles64(legs64::<N>(x), grain, t.tile64, &|at, mut tile| {
+    tiles64(legs64::<N>(x), grain, t.pool_budget, t.tile64, &|at, mut tile| {
         tile.iter_mut().enumerate().for_each(|(k, part)| fill(k * leg + at, part));
         sweep64::<Q, N>(tile, step)
     });
@@ -2122,8 +2167,8 @@ impl<const FOLD: bool> Butterfly64<2> for Top2Fwd<FOLD> {
 
 // `f` over a block's legs a tile at a time, so each leg's run stays cached through `f`'s passes; `f` is
 // told the tile's place.
-fn tiles64<const N: usize>(legs: [&mut [u64]; N], grain: usize, tile: usize, f: &(impl Fn(usize, [&mut [u64]; N]) + Sync)) {
-    each_stretch(legs, grain, 0, &|mut at, mut legs: [&mut [u64]; N]| {
+fn tiles64<const N: usize>(legs: [&mut [u64]; N], grain: usize, budget: usize, tile: usize, f: &(impl Fn(usize, [&mut [u64]; N]) + Sync)) {
+    each_stretch(legs, grain, budget, 0, &|mut at, mut legs: [&mut [u64]; N]| {
         while !legs[0].is_empty() {
             let points = tile.min(legs[0].len());
             let tile = legs.each_mut().map(|leg| {
@@ -2150,7 +2195,7 @@ fn multi64<Q: NTTPrime64, const N: usize>(x: &mut [u64], grain: usize, roots: &[
     // Half `tile64` points a leg whatever the count: shorter runs were slower.
     let tile = (t.tile64 / 2).max(1);
     let grain = if grain == usize::MAX { grain } else { (grain * 16 / N).max(tile) };
-    tiles64(legs64::<N>(x), grain, tile, &|_, mut legs: [&mut [u64]; N]| {
+    tiles64(legs64::<N>(x), grain, t.pool_budget, tile, &|_, mut legs: [&mut [u64]; N]| {
         for step in 0..levels {
             let s = if inv { levels - 1 - step } else { step };
             let (span, quarter) = (N >> (2 * s), N >> (2 * s + 2));
@@ -2203,7 +2248,7 @@ fn trip_folds64(layers: u32, mut bound: u64) -> ([bool; 3], u64) {
 fn top8_fwd<Q: NTTPrime64, F: Fill64, const FOLD: bool>(x: &mut [u64], roots: &[[u64; 2]], grain: usize, fill: Option<&F>, t: &Tuning) {
     let (first, second) = (Pass4FwdUnit::<false> { u1: roots[3] }, Pass4Fwd::<false> { roots: roots4(roots, 2, 1) });
     let leg = x.len() / 8;
-    tiles64(legs64::<8>(x), grain, t.tile64, &|at, mut tile| {
+    tiles64(legs64::<8>(x), grain, t.pool_budget, t.tile64, &|at, mut tile| {
         if let Some(fill) = fill {
             tile.iter_mut().enumerate().for_each(|(k, part)| fill(k * leg + at, part));
         }
@@ -2247,7 +2292,8 @@ fn core64_fwd<Q: NTTPrime64, F: Fill64>(x: &mut [u64], roots: &[[u64; 2]], leave
     let n = x.len();
     debug_assert!(n.is_power_of_two() && (fill.is_none() || whole && n >= 4));
     let (par, odd) = (core_splits(n, t), n.trailing_zeros() % 2 == 1);
-    let blocks = |x: &mut [u64], kids: usize, bound: u64| each_block(x, n / kids, par, 0, &|at, part| block64_fwd::<Q>(part, roots, leaves, kids, at, bound, t));
+    let budget = if par { t.pool_budget } else { 1 };
+    let blocks = |x: &mut [u64], kids: usize, bound: u64| each_block(x, n / kids, budget, 0, &|at, part, b| block64_fwd::<Q>(part, roots, leaves, kids, at, bound, &t.with_budget(b)));
     if whole && n >= 4 {
         debug_assert!(roots[1][0] == 1 && roots[2][0] == 1);
         if odd && reaches(t.top8_min, n) {
@@ -2261,7 +2307,7 @@ fn core64_fwd<Q: NTTPrime64, F: Fill64>(x: &mut [u64], roots: &[[u64; 2]], leave
         }
         if odd {
             let grain = t.cut_core.grain(n / 2, par);
-            typed!(F = bound > 8 => pass64::<Q, 2>(x, grain, Pass2FwdUnit::<{ F::ON }>));
+            typed!(F = bound > 8 => pass64::<Q, 2>(x, grain, budget, Pass2FwdUnit::<{ F::ON }>));
             return blocks(x, 2, 16);
         }
         let (grain, u1) = (t.cut_core.grain(n / 4, par), roots[3]);
@@ -2274,7 +2320,7 @@ fn core64_fwd<Q: NTTPrime64, F: Fill64>(x: &mut [u64], roots: &[[u64; 2]], leave
             multi64_of::<Q>(x, t.cut_core.grain(n / 16, par), roots, (1, 0), true, ([bound > 4, under[0], under[1]], layers / 2), false, t);
             return blocks(x, 1 << layers, after);
         } else {
-            typed!(F = bound > 4 => pass64::<Q, 4>(x, grain, Pass4FwdUnit::<{ F::ON }> { u1 }));
+            typed!(F = bound > 4 => pass64::<Q, 4>(x, grain, budget, Pass4FwdUnit::<{ F::ON }> { u1 }));
         }
         return blocks(x, 4, 16);
     }
@@ -2282,7 +2328,7 @@ fn core64_fwd<Q: NTTPrime64, F: Fill64>(x: &mut [u64], roots: &[[u64; 2]], leave
         return block64_fwd::<Q>(x, roots, leaves, 1, 0, bound, t);
     }
     let (grain, s) = (t.cut_core.grain(n / 2, par), roots[1]);
-    typed!(F = grows(&mut bound, 2) => pass64::<Q, 2>(x, grain, Pass2Fwd::<{ F::ON }> { s }));
+    typed!(F = grows(&mut bound, 2) => pass64::<Q, 2>(x, grain, budget, Pass2Fwd::<{ F::ON }> { s }));
     blocks(x, 2, bound)
 }
 
@@ -2294,6 +2340,7 @@ fn block64_fwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<
         return leaf_roots64::<Q, _>(roots, leaves, m, i, len, |roots, m, i| on_lanes64::<Q, _>(LeafFwd { x, roots, m, i, bound }));
     }
     let par = core_splits(len, t);
+    let budget = if par { t.pool_budget } else { 1 };
     let kids = if doubles64(len, t) {
         let layers = trip_layers64(len, t);
         let folds;
@@ -2302,10 +2349,10 @@ fn block64_fwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<
         1 << layers
     } else {
         let (grain, roots4) = (t.cut_core.grain(len / 4, par), roots4(roots, m, i));
-        typed!(F = grows(&mut bound, 4) => pass64::<Q, 4>(x, grain, Pass4Fwd::<{ F::ON }> { roots: roots4 }));
+        typed!(F = grows(&mut bound, 4) => pass64::<Q, 4>(x, grain, budget, Pass4Fwd::<{ F::ON }> { roots: roots4 }));
         4
     };
-    each_block(x, len / kids, par, kids * i, &|at, part| block64_fwd::<Q>(part, roots, leaves, kids * m, at, bound, t));
+    each_block(x, len / kids, budget, kids * i, &|at, part, b| block64_fwd::<Q>(part, roots, leaves, kids * m, at, bound, &t.with_budget(b)));
 }
 
 // A leaf's roots: its core's table, or where that stops above it (`leaf_roots64`) its own, made in this
@@ -2423,7 +2470,7 @@ impl Butterfly64<2> for Top2Bwd {
 
 fn top8_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], grain: usize, t: &Tuning) {
     let (first, second) = (Pass4BwdUnit { u1: roots[3] }, Pass4Bwd { roots: roots4(roots, 2, 1) });
-    tiles64(legs64::<8>(x), grain, t.tile64, &|_, [x0, x1, x2, x3, x4, x5, x6, x7]| {
+    tiles64(legs64::<8>(x), grain, t.pool_budget, t.tile64, &|_, [x0, x1, x2, x3, x4, x5, x6, x7]| {
         sweep64::<Q, 4>([&mut *x0, &mut *x1, &mut *x2, &mut *x3], first);
         sweep64::<Q, 4>([&mut *x4, &mut *x5, &mut *x6, &mut *x7], second);
         sweep64::<Q, 2>([x0, x4], Top2Bwd);
@@ -2456,7 +2503,8 @@ fn core64_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<&
     let n = x.len();
     debug_assert!(n.is_power_of_two());
     let (par, odd) = (core_splits(n, t), n.trailing_zeros() % 2 == 1);
-    let blocks = |x: &mut [u64], kids: usize| each_block(x, n / kids, par, 0, &|at, part| block64_bwd::<Q>(part, roots, leaves, kids, at, t));
+    let budget = if par { t.pool_budget } else { 1 };
+    let blocks = |x: &mut [u64], kids: usize| each_block(x, n / kids, budget, 0, &|at, part, b| block64_bwd::<Q>(part, roots, leaves, kids, at, &t.with_budget(b)));
     if whole && n >= 4 {
         if odd && reaches(t.top8_min, n) {
             blocks(x, 8);
@@ -2464,7 +2512,7 @@ fn core64_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<&
         }
         if odd {
             blocks(x, 2);
-            return pass64::<Q, 2>(x, t.cut_core.grain(n / 2, par), Pass2BwdUnit);
+            return pass64::<Q, 2>(x, t.cut_core.grain(n / 2, par), budget, Pass2BwdUnit);
         }
         if doubles64(n, t) {
             let layers = trip_layers64(n, t);
@@ -2472,13 +2520,13 @@ fn core64_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<&
             return multi64_of::<Q>(x, t.cut_core.grain(n / 16, par), roots, (1, 0), true, ([false; 3], layers / 2), true, t);
         }
         blocks(x, 4);
-        return pass64::<Q, 4>(x, t.cut_core.grain(n / 4, par), Pass4BwdUnit { u1: roots[3] });
+        return pass64::<Q, 4>(x, t.cut_core.grain(n / 4, par), budget, Pass4BwdUnit { u1: roots[3] });
     }
     if !odd {
         return block64_bwd::<Q>(x, roots, leaves, 1, 0, t);
     }
     blocks(x, 2);
-    pass64::<Q, 2>(x, t.cut_core.grain(n / 2, par), Pass2Bwd { s: roots[1] });
+    pass64::<Q, 2>(x, t.cut_core.grain(n / 2, par), budget, Pass2Bwd { s: roots[1] });
 }
 
 fn block64_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<&LeafRoots64>, m: usize, i: usize, t: &Tuning) {
@@ -2487,13 +2535,14 @@ fn block64_bwd<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], leaves: Option<
         return leaf_roots64::<Q, _>(roots, leaves, m, i, len, |roots, m, i| on_lanes64::<Q, _>(LeafBwd { x, roots, m, i }));
     }
     let par = core_splits(len, t);
+    let budget = if par { t.pool_budget } else { 1 };
     let layers = if doubles64(len, t) { trip_layers64(len, t) } else { 2 };
     let kids = 1 << layers;
-    each_block(x, len / kids, par, kids * i, &|at, part| block64_bwd::<Q>(part, roots, leaves, kids * m, at, t));
+    each_block(x, len / kids, budget, kids * i, &|at, part, b| block64_bwd::<Q>(part, roots, leaves, kids * m, at, &t.with_budget(b)));
     if layers > 2 {
         multi64_of::<Q>(x, t.cut_core.grain(len / 16, par), roots, (m, i), false, ([false; 3], layers / 2), true, t)
     } else {
-        pass64::<Q, 4>(x, t.cut_core.grain(len / 4, par), Pass4Bwd { roots: roots4(roots, m, i) })
+        pass64::<Q, 4>(x, t.cut_core.grain(len / 4, par), budget, Pass4Bwd { roots: roots4(roots, m, i) })
     }
 }
 
@@ -2585,39 +2634,41 @@ fn core64_reduced<Q: NTTPrime64, D: NTTDir>(x: &mut [u64], roots: &[[u64; 2]]) {
 #[cfg(test)]
 pub(crate) fn probe_pass64<Q: NTTPrime64>(kind: &str, x: &mut [u64], roots: &[[u64; 2]], grain: usize, t: &Tuning) {
     let (s, four, rho) = (roots[3], roots4(roots, 2, 1), |i: usize| unit_root64::<Q>(i, 9));
+    let b = if grain < usize::MAX { usize::MAX } else { 1 };
+    let tp = t.with_budget(b);
     match kind {
-        "top8_fwd" => top8_fwd::<Q, fn(usize, &mut [u64]), false>(x, roots, grain, None, t),
-        "pass4_fwd_unit" => pass64::<Q, 4>(x, grain, Pass4FwdUnit::<false> { u1: s }),
-        "pass2_fwd" => pass64::<Q, 2>(x, grain, Pass2Fwd::<false> { s }),
-        "pass4_fwd" => pass64::<Q, 4>(x, grain, Pass4Fwd::<false> { roots: four }),
-        "pass4_fwd_fold" => pass64::<Q, 4>(x, grain, Pass4Fwd::<true> { roots: four }),
-        "top8_bwd" => top8_bwd::<Q>(x, roots, grain, t),
-        "pass4_bwd_unit" => pass64::<Q, 4>(x, grain, Pass4BwdUnit { u1: s }),
-        "pass2_bwd" => pass64::<Q, 2>(x, grain, Pass2Bwd { s }),
-        "pass4_bwd" => pass64::<Q, 4>(x, grain, Pass4Bwd { roots: four }),
-        "stage3_fwd_unit" => pass64::<Q, 3>(x, grain, Stage3Fwd::<false, true> { rho: [rho(1), rho(2)] }),
-        "stage3_fwd" => pass64::<Q, 3>(x, grain, Stage3Fwd::<false, false> { rho: [rho(1), rho(2)] }),
-        "stage3_bwd" => pass64::<Q, 3>(x, grain, Stage3Bwd::<false> { rho: [rho(1), rho(2)] }),
-        "stage5_fwd_unit" => pass64::<Q, 5>(x, grain, Stage5Fwd::<false, true>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
-        "stage5_fwd" => pass64::<Q, 5>(x, grain, Stage5Fwd::<false, false>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
-        "stage5_bwd" => pass64::<Q, 5>(x, grain, Stage5Bwd::<false>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
-        "stage5_bwd_unit" => pass64::<Q, 5>(x, grain, Stage5Bwd::<true>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
-        "stage3_bwd_unit" => pass64::<Q, 3>(x, grain, Stage3Bwd::<true> { rho: [rho(1), rho(2)] }),
-        "stage7_fwd_unit" => pass64::<Q, 7>(x, grain, Stage7Fwd::<false, true>::of::<Q>()),
-        "stage7_fwd" => pass64::<Q, 7>(x, grain, Stage7Fwd::<true, false>::of::<Q>()),
-        "stage7_bwd" => pass64::<Q, 7>(x, grain, Stage7Bwd::of::<Q>()),
+        "top8_fwd" => top8_fwd::<Q, fn(usize, &mut [u64]), false>(x, roots, grain, None, &tp),
+        "pass4_fwd_unit" => pass64::<Q, 4>(x, grain, b, Pass4FwdUnit::<false> { u1: s }),
+        "pass2_fwd" => pass64::<Q, 2>(x, grain, b, Pass2Fwd::<false> { s }),
+        "pass4_fwd" => pass64::<Q, 4>(x, grain, b, Pass4Fwd::<false> { roots: four }),
+        "pass4_fwd_fold" => pass64::<Q, 4>(x, grain, b, Pass4Fwd::<true> { roots: four }),
+        "top8_bwd" => top8_bwd::<Q>(x, roots, grain, &tp),
+        "pass4_bwd_unit" => pass64::<Q, 4>(x, grain, b, Pass4BwdUnit { u1: s }),
+        "pass2_bwd" => pass64::<Q, 2>(x, grain, b, Pass2Bwd { s }),
+        "pass4_bwd" => pass64::<Q, 4>(x, grain, b, Pass4Bwd { roots: four }),
+        "stage3_fwd_unit" => pass64::<Q, 3>(x, grain, b, Stage3Fwd::<false, true> { rho: [rho(1), rho(2)] }),
+        "stage3_fwd" => pass64::<Q, 3>(x, grain, b, Stage3Fwd::<false, false> { rho: [rho(1), rho(2)] }),
+        "stage3_bwd" => pass64::<Q, 3>(x, grain, b, Stage3Bwd::<false> { rho: [rho(1), rho(2)] }),
+        "stage5_fwd_unit" => pass64::<Q, 5>(x, grain, b, Stage5Fwd::<false, true>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
+        "stage5_fwd" => pass64::<Q, 5>(x, grain, b, Stage5Fwd::<false, false>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
+        "stage5_bwd" => pass64::<Q, 5>(x, grain, b, Stage5Bwd::<false>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
+        "stage5_bwd_unit" => pass64::<Q, 5>(x, grain, b, Stage5Bwd::<true>::of::<Q>([rho(1), rho(2), rho(3), rho(4)])),
+        "stage3_bwd_unit" => pass64::<Q, 3>(x, grain, b, Stage3Bwd::<true> { rho: [rho(1), rho(2)] }),
+        "stage7_fwd_unit" => pass64::<Q, 7>(x, grain, b, Stage7Fwd::<false, true>::of::<Q>()),
+        "stage7_fwd" => pass64::<Q, 7>(x, grain, b, Stage7Fwd::<true, false>::of::<Q>()),
+        "stage7_bwd" => pass64::<Q, 7>(x, grain, b, Stage7Bwd::of::<Q>()),
         "stage9_fwd_unit" | "stage9_fwd" | "stage9_bwd_unit" | "stage9_bwd" => {
             let (unit, inv) = (kind.ends_with("unit"), kind.contains("bwd"));
             let roots = if unit { roots9::<Q>(1, 0) } else { roots9::<Q>(5, 1) };
             let none: Option<&fn(usize, &mut [u64])> = None;
             match (inv, unit) {
-                (false, true) => nine_fwd::<Q, _, false, true, false>(x, grain, roots, none, t),
-                (false, false) => nine_fwd::<Q, _, false, false, false>(x, grain, roots, none, t),
-                (true, true) => nine_bwd::<Q, true>(x, grain, roots, t),
-                (true, false) => nine_bwd::<Q, false>(x, grain, roots, t),
+                (false, true) => nine_fwd::<Q, _, false, true, false>(x, grain, roots, none, &tp),
+                (false, false) => nine_fwd::<Q, _, false, false, false>(x, grain, roots, none, &tp),
+                (true, true) => nine_bwd::<Q, true>(x, grain, roots, &tp),
+                (true, false) => nine_bwd::<Q, false>(x, grain, roots, &tp),
             }
         }
-        "reduced" => pass64::<Q, 1>(x, grain, Reduced),
+        "reduced" => pass64::<Q, 1>(x, grain, b, Reduced),
         other => panic!("{other:?} names no pass"),
     }
 }
@@ -2660,7 +2711,7 @@ pub(crate) fn probe_butterfly64<Q: NTTPrime64>(op: u32, v: [u64; 8], r: [[u64; 2
 #[cfg(test)]
 pub(crate) fn probe_leaves64<Q: NTTPrime64>(x: &mut [u64], roots: &[[u64; 2]], len: usize, inv: bool, own: bool, par: bool) {
     let m = x.len() / len;
-    each_block(x, len, par, 0, &|at, leaf| {
+    each_block(x, len, if par { usize::MAX } else { 1 }, 0, &|at, leaf, _| {
         let i = if own { at } else { 0 };
         if inv {
             on_lanes64::<Q, _>(LeafBwd { x: leaf, roots, m, i })

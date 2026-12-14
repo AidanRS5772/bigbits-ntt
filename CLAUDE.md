@@ -248,22 +248,33 @@ never freed (80 bytes a limb of the largest operand on the 30-bit tier, 96 on th
 
 ### Threads (`docs/design/cpu.md` 5)
 
-- **`placed` (`lib.rs`) alone decides where a splittable call runs**: the call's work in points
-  (a transform n, a convolution 3n, a square 2n, a product its primes' convolutions, a reordering
-  `reorder_work` by its target's `REORDER_WORK`, a spectrum's term its points over `SHIFTED32`/`PLAIN32` or `SHIFTED64`/`PLAIN64`,
-  a plan's lent tables their roots over `TABLES32`/`TABLES64`)
-  against its tier's floor (`pool_from`, `pool_from64`). Under it the call runs where it is and
-  nothing splits; over it the call gets `Tuning::pooled` and runs on the pool.
+- **`placed` (`lib.rs`) alone decides where a splittable call runs and its active worker budget**:
+  the call's work in points (a transform n, a convolution 3n, a square 2n, a 30-bit product its
+  primes' convolutions plus 3/8 of a forward transform for its multi-prime CRT pass, a 60-bit
+  product its primes' convolutions, a reordering `reorder_work` by its target's `REORDER_WORK`, a
+  spectrum's term its points over `SHIFTED32`/`PLAIN32` or `SHIFTED64`/`PLAIN64`, a plan's lent
+  tables their roots over `TABLES32`/`TABLES64`) against its tier's floor (`pool_from`,
+  `pool_from64`). Under it the call runs where it is and nothing splits (`pool_budget = 1`); over
+  it `pool_budget_for` assigns a crate-private graduated worker budget (`(work * 4) / floor`,
+  capped at the pool width and promoting to `usize::MAX` for full-pool work-stealing once saturated;
+  on heterogeneous CPUs with `pool > fast_cores()` — detected once with zero heap via macOS
+  `sysctlbyname`, x86-64 CPUID `HYBRID` + Linux `/sys/devices/cpu_core/cpus`, or Linux ARM
+  `cpu_capacity` — multiplied by `STEAL_OVER = 4` so slow E/LITTLE cores never stall fast cores on
+  indivisible quarters) and runs the call on the pool.
 - **A new kind of call needs its count measured**, not assumed (`docs/guides/tuning.md`).
 - **No threshold that is right only in a tight loop**: one high floor, and smaller work is the
   caller's to spread (the user's decision, replacing ten gates).
-- On the pool, whole transforms run side by side; a block splits from `split_from`
-  (`Tuning::splits`, `core_splits`, no core under 256 points); other passes are cut by `stretches`
-  with a `Cut` (`cut_light`, `cut_stage`, `cut_core`, `cut_crt`, `cut_last`). `cut_last` stays
-  apart from `cut_light`: nothing follows it, and cut as finely as a load it was 12 to 15% slower.
+- On the pool, prime fan-out (`primes32`, `primes32_sqr`, `join3`), transform block splits
+  (`split_from`, `Tuning::splits`, `core_splits`, no core under 256 points), and pass stretches
+  (`stretches` / `halves`, `each_stretch`, `each_facing`, `carry_stretches` with `cut_light`,
+  `cut_stage`, `cut_core`, `cut_crt`, `cut_last`) split `pool_budget` proportionally and stop
+  splitting once `budget <= 1` (`usize::MAX` stays unbounded down to the cut/split floor).
+  `cut_last` stays apart from `cut_light`: nothing follows it, and cut as finely as a load it was
+  12 to 15% slower.
 - Rayon is asked four things, all in `lib.rs` and all behind `std`: `join`, `scope`, whether this
-  is a pool thread, whether the pool is one thread. A caller-supplied pool would replace exactly
-  these. Without `std` nothing is asked: every call runs where it is, unsplit.
+  is a pool thread, and the active pool thread count (`current_num_threads`). A caller-supplied
+  pool would replace exactly these. Without `std` nothing is asked: every call runs where it is,
+  unsplit.
 - **Code under a public call splits by the tuning it is handed** (tests calling it directly pass
   `SPLIT`).
 

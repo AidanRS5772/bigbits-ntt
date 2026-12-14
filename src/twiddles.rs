@@ -11,7 +11,7 @@ use super::field::{
 use super::field::{ntt_pool, ntt_primes64, NTT_ODD_PARTS};
 use super::size::{NttSizes, NTT_MAX_PRIMES};
 use super::transform::{frequency, ntt_radix, under};
-use super::{join, join_if, Tuning};
+use super::{join, split_budget_raw, Tuning};
 #[cfg(feature = "std")]
 use std::collections::BTreeMap;
 use core::marker::PhantomData;
@@ -317,31 +317,33 @@ pub(crate) struct LentTables32<'t> {
 }
 
 // A plan's pool primes' tables, built in `tables`: a prime after another where it is, side by side on
-// the pool (`tuning.on_pool`, as `placed` hands it).
+// the pool (`tuning.pool_budget`, as `placed` hands it).
 pub(crate) fn lend32<'t>(sizes: &NttSizes, tables: &'t mut [u64], tuning: &Tuning) -> [LentTables32<'t>; NTT_MAX_PRIMES] {
     assert!(tables.len() >= sizes.points(), "a plan's tables take {} words and were lent {}", sizes.points(), tables.len());
     let mut lent = [LentTables32 { tw: &[], outer: [(0, 0, 0); MAX_STAGES32], core: (0, 0) }; NTT_MAX_PRIMES];
-    build32(sizes.primes(), sizes.sizes(), &mut tables[..sizes.points()], &mut lent[..sizes.cnt], tuning.on_pool);
+    build32(sizes.primes(), sizes.sizes(), &mut tables[..sizes.points()], &mut lent[..sizes.cnt], tuning.pool_budget);
     lent
 }
 
-// These primes' tables one after another in `tables`, into `lent`: in turn, or each half on the pool.
-fn build32<'t>(primes: &[usize], sizes: &[usize], tables: &'t mut [u64], lent: &mut [LentTables32<'t>], par: bool) {
-    if let ([prime], [slot]) = (primes, &mut *lent) {
-        *slot = with_ntt_prime(*prime, Build { buf: tables });
+// These primes' tables one after another in `tables`, into `lent`: in turn, or halved across `budget`.
+fn build32<'t>(primes: &[usize], sizes: &[usize], mut tables: &'t mut [u64], lent: &mut [LentTables32<'t>], budget: usize) {
+    if primes.len() == 1 || budget <= 1 {
+        for ((&prime, &n), slot) in primes.iter().zip(sizes).zip(lent.iter_mut()) {
+            let (buf, rest) = tables.split_at_mut(n);
+            *slot = with_ntt_prime(prime, Build { buf });
+            tables = rest;
+        }
         return;
     }
     #[cfg(test)]
-    if par {
-        joined(0);
-    }
+    joined(0);
     let half = primes.len() / 2;
     let (first, last) = tables.split_at_mut(sizes[..half].iter().sum());
     let (lent_first, lent_last) = lent.split_at_mut(half);
-    join_if(
-        par,
-        move || build32(&primes[..half], &sizes[..half], first, lent_first, par),
-        move || build32(&primes[half..], &sizes[half..], last, lent_last, par),
+    let (b_left, b_right) = split_budget_raw(budget, half, primes.len() - half);
+    join(
+        move || build32(&primes[..half], &sizes[..half], first, lent_first, b_left),
+        move || build32(&primes[half..], &sizes[half..], last, lent_last, b_right),
     );
 }
 
@@ -720,12 +722,12 @@ pub(crate) fn times_steps64<Q: NTTPrime64>(mut w: u64, i: usize, steps: &[[u64; 
 // order.
 #[cfg(feature = "std")]
 pub(crate) fn fill_core64<Q: NTTPrime64>(kind: (u64, u64), have: usize, table: &mut [[u64; 2]]) {
-    fill_core64_cut::<Q>(kind, have, table, usize::MAX)
+    fill_core64_cut::<Q>(kind, have, table, usize::MAX, 1)
 }
 
-// The same on the pool: a table over `grain` roots has its top layer, half of it, made beside the
-// layers under it (`usize::MAX`: a layer after another, where it is).
-fn fill_core64_cut<Q: NTTPrime64>(kind: (u64, u64), have: usize, table: &mut [[u64; 2]], grain: usize) {
+// The same on the pool: a table over `grain` roots with `budget > 1` has its top layer, half of it,
+// made beside the layers under it (`usize::MAX` or `budget <= 1`: a layer after another, where it is).
+fn fill_core64_cut<Q: NTTPrime64>(kind: (u64, u64), have: usize, table: &mut [[u64; 2]], grain: usize, budget: usize) {
     let len = table.len();
     debug_assert!(len.is_power_of_two() && (have == 0 || have.is_power_of_two()));
     // A root a layer and a step a bit, on the stack: a table has under 64 layers.
@@ -737,7 +739,7 @@ fn fill_core64_cut<Q: NTTPrime64>(kind: (u64, u64), have: usize, table: &mut [[u
         *step = shoup_of64::<Q>(unit);
     }
     let from = have.max(1);
-    if len > grain && from <= len / 2 {
+    if budget > 1 && len > grain && from <= len / 2 {
         #[cfg(test)]
         joined(2);
         // The two are the same work: the layers under the top one are as many roots as it is.
@@ -787,18 +789,18 @@ pub struct SliceNTTTwidles64<'t, Q: NTTPrime64> {
 impl<'t, Q: NTTPrime64> SliceNTTTwidles64<'t, Q> {
     /// `buf` is two words a point of the transform.
     pub fn build(buf: &'t mut [u64]) -> Self {
-        Self::build_cut(buf, usize::MAX)
+        Self::build_cut(buf, usize::MAX, 1)
     }
 
     // The same with its blocks' tables side by side on the pool, cut while a run of them is over
-    // `grain` roots (`usize::MAX`: a block after another, where it is).
-    pub(crate) fn build_cut(buf: &'t mut [u64], grain: usize) -> Self {
+    // `grain` roots and `budget > 1` (`usize::MAX` or `budget <= 1`: a block after another, where it is).
+    pub(crate) fn build_cut(buf: &'t mut [u64], grain: usize, budget: usize) -> Self {
         let buf_len = buf.len();
         let (tw, odd_word) = buf.as_chunks_mut::<2>();
         let n = tw.len();
         assert!(odd_word.is_empty() && valid_size64::<Q>(n), "{} has no transform of {n} points (buffer length {buf_len})", Q::P);
         let core = 1usize << n.trailing_zeros();
-        fill_blocks64::<Q>(n / core, 0, core, tw, grain);
+        fill_blocks64::<Q>(n / core, 0, core, tw, grain, budget);
         Self { tw, core, _phantom: PhantomData }
     }
 
@@ -837,34 +839,38 @@ impl core::fmt::Debug for LentTables64<'_> {
 }
 
 // Blocks `from..` of a transform of `odd` blocks, a table of `core` roots each, one after another in
-// `tables`: in turn, or each half on the pool while they are over `grain` roots, and then a table
-// over `grain` roots in two (`fill_core64_cut`).
-fn fill_blocks64<Q: NTTPrime64>(odd: usize, from: usize, core: usize, tables: &mut [[u64; 2]], grain: usize) {
+// `tables`: in turn, or each half on the pool while they are over `grain` roots and `budget > 1`,
+// and then a table over `grain` roots in two (`fill_core64_cut`).
+fn fill_blocks64<Q: NTTPrime64>(odd: usize, from: usize, core: usize, tables: &mut [[u64; 2]], grain: usize, budget: usize) {
     let blocks = tables.len() / core;
-    if blocks > 1 && tables.len() > grain {
+    if budget > 1 && blocks > 1 && tables.len() > grain {
         #[cfg(test)]
         joined(1);
         let half = blocks / 2;
         let (first, last) = tables.split_at_mut(half * core);
-        join(|| fill_blocks64::<Q>(odd, from, core, first, grain), || fill_blocks64::<Q>(odd, from + half, core, last, grain));
+        let (b_left, b_right) = split_budget_raw(budget, half, blocks - half);
+        join(
+            || fill_blocks64::<Q>(odd, from, core, first, grain, b_left),
+            || fill_blocks64::<Q>(odd, from + half, core, last, grain, b_right),
+        );
         return;
     }
     for (block, table) in tables.chunks_exact_mut(core).enumerate() {
         // No pass reads the first entry (a root is at `[m + i]`, m at least 1): zero, as the cache's.
         table[0] = [0, 0];
-        fill_core64_cut::<Q>(core_kind(odd, frequency(odd, from + block)), 0, table, grain);
+        fill_core64_cut::<Q>(core_kind(odd, frequency(odd, from + block)), 0, table, grain, budget);
     }
 }
 
 // The three primes' tables for a transform of n points, built in `tables`, two words a point a prime: a
-// prime after another where it is, side by side on the pool (`tuning.on_pool`, as `placed` hands it),
+// prime after another where it is, side by side on the pool (`tuning.pool_budget`, as `placed` hands it),
 // and there each prime's blocks side by side too and a block's table in two, cut as a light pass is.
 pub(crate) fn lend64<'t>(n: usize, tables: &'t mut [u64], tuning: &Tuning) -> [LentTables64<'t>; 3] {
     assert!(tables.len() / 6 >= n, "a plan's tables take {} words and were lent {}", 6 * n, tables.len());
     let (t1, rest) = tables.split_at_mut(2 * n);
     let (t2, rest) = rest.split_at_mut(2 * n);
     let t3 = &mut rest[..2 * n];
-    if !tuning.on_pool {
+    if !tuning.on_pool() {
         return [
             SliceNTTTwidles64::<Q1>::build(t1).untyped(),
             SliceNTTTwidles64::<Q2>::build(t2).untyped(),
@@ -874,10 +880,29 @@ pub(crate) fn lend64<'t>(n: usize, tables: &'t mut [u64], tuning: &Tuning) -> [L
     #[cfg(test)]
     joined(0);
     let grain = tuning.cut_light.grain(n, true);
-    let (l1, (l2, l3)) = join(
-        || SliceNTTTwidles64::<Q1>::build_cut(t1, grain).untyped(),
-        || join(|| SliceNTTTwidles64::<Q2>::build_cut(t2, grain).untyped(), || SliceNTTTwidles64::<Q3>::build_cut(t3, grain).untyped()),
-    );
+    let (b1, b23) = split_budget_raw(tuning.pool_budget, 1, 2);
+    let (l1, (l2, l3)) = if b23 <= 1 {
+        join(
+            || SliceNTTTwidles64::<Q1>::build_cut(t1, grain, b1).untyped(),
+            || {
+                (
+                    SliceNTTTwidles64::<Q2>::build_cut(t2, grain, 1).untyped(),
+                    SliceNTTTwidles64::<Q3>::build_cut(t3, grain, 1).untyped(),
+                )
+            },
+        )
+    } else {
+        let (b2, b3) = split_budget_raw(b23, 1, 1);
+        join(
+            || SliceNTTTwidles64::<Q1>::build_cut(t1, grain, b1).untyped(),
+            || {
+                join(
+                    || SliceNTTTwidles64::<Q2>::build_cut(t2, grain, b2).untyped(),
+                    || SliceNTTTwidles64::<Q3>::build_cut(t3, grain, b3).untyped(),
+                )
+            },
+        )
+    };
     [l1, l2, l3]
 }
 

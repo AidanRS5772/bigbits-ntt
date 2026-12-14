@@ -12,7 +12,7 @@ use super::size::{
 };
 use super::transform::{core_halves, each_stretch, fills64, loaded_under, pool_grain, stretches, transform32_on, transform64, transform64_of, under, Shared};
 use super::twiddles::{lend32, lend64, validate_ntt32, validate_ntt64, with_tables32, with_tables64, Lent, LentTables32, LentTables64, NTTBackward, NTTForward, NTTTwidles32, NTTTwidles64};
-use super::{gpu_here, join, join_if, placed, plan_threads, pool_threads, reaches, Device, Tuning};
+use super::{gpu_here, join, join3, join_if, placed, plan_threads, pool_threads, reaches, split_budget_raw, Device, Tuning};
 
 // Residues of limbs [from, to), limb j at slot `last - j`.
 #[inline(always)]
@@ -53,12 +53,12 @@ by_arch!(fn load_stretch<P: NTTPrime32>(rest: &[u64], last: Shared, from: usize,
 
 // Residues in [0, 2p), limb j at slot (n - j) mod n: one root serves both directions.
 #[inline(always)]
-pub(crate) fn load32<P: NTTPrime32>(src: &[u64], dst: &mut [u32], grain: usize) {
+pub(crate) fn load32<P: NTTPrime32>(src: &[u64], dst: &mut [u32], grain: usize, budget: usize) {
     let rest = load_head::<P>(src, dst);
     if !rest.is_empty() {
         // SAFETY: each limb has its own slot.
         let last = Shared(unsafe { dst.as_mut_ptr().add(dst.len() - 1) });
-        stretches(rest.len(), grain, &|from, to| load_stretch::<P>(rest, last, from, to));
+        stretches(rest.len(), grain, budget, &|from, to| load_stretch::<P>(rest, last, from, to));
     }
 }
 
@@ -88,10 +88,10 @@ by_arch!(fn pointwise_stretch<P: NTTPrime32, N: Flag>(a: Shared, b: Option<&[u32
 
 // Out of line, so a convolution stays small enough to inline.
 #[inline(never)]
-pub(crate) fn pointwise32<P: NTTPrime32, N: Flag>(a: &mut [u32], b: Option<&[u32]>, grain: usize) {
+pub(crate) fn pointwise32<P: NTTPrime32, N: Flag>(a: &mut [u32], b: Option<&[u32]>, grain: usize, budget: usize) {
     debug_assert!(b.is_none_or(|b| b.len() >= a.len()));
     let x = Shared(a.as_mut_ptr());
-    stretches(a.len(), grain, &|from, to| pointwise_stretch::<P, N>(x, b, from, to));
+    stretches(a.len(), grain, budget, &|from, to| pointwise_stretch::<P, N>(x, b, from, to));
 }
 
 // Load fused with the widest layer: the lower half is zero but point 0, so the butterfly is (0, y) ->
@@ -154,10 +154,10 @@ pub(crate) unsafe fn load_top_stretch_on<V: Lanes, P: NTTPrime32>(
 by_arch!(fn load_top_stretch<P: NTTPrime32>(rest: &[u64], dst: Shared, h: usize, w: &[u32], wp: &[u32], from: usize, to: usize) => load_top_stretch_on);
 
 #[inline(always)]
-pub(crate) fn load_top<P: NTTPrime32>(src: &[u64], dst: &mut [u32], w: &[u32], wp: &[u32], grain: usize) {
+pub(crate) fn load_top<P: NTTPrime32>(src: &[u64], dst: &mut [u32], w: &[u32], wp: &[u32], grain: usize, budget: usize) {
     let rest = load_top_head::<P>(src, dst, w, wp);
     let (h, dst) = (dst.len() / 2, Shared(dst.as_mut_ptr()));
-    stretches(rest.len(), grain, &|from, to| load_top_stretch::<P>(rest, dst, h, w, wp, from, to));
+    stretches(rest.len(), grain, budget, &|from, to| load_top_stretch::<P>(rest, dst, h, w, wp, from, to));
 }
 
 pub(crate) fn forward32<P: NTTPrime32>(src: &[u64], dst: &mut [u32], tw: &impl NTTTwidles32<P>, tuning: &Tuning) {
@@ -168,11 +168,11 @@ pub(crate) fn forward32<P: NTTPrime32>(src: &[u64], dst: &mut [u32], tw: &impl N
         && src.len() - 1 <= n / 2;
     let grain = pool_grain(n, tuning);
     if !fused {
-        load32::<P>(src, dst, grain);
+        load32::<P>(src, dst, grain, tuning.pool_budget);
         return transform32_on::<P, NTTForward>(dst, tw, tuning);
     }
     let (w, wp) = tw.core();
-    load_top::<P>(src, dst, w, wp, grain);
+    load_top::<P>(src, dst, w, wp, grain, tuning.pool_budget);
     core_halves::<P>(dst, w, wp, tuning);
 }
 
@@ -217,13 +217,14 @@ fn convolution32<P: NTTPrime32>(a: &[u64], b: Option<&[u64]>, res: &mut [u32], t
     let second = if let Some(b) = b {
         debug_assert!(scratch.len() >= n);
         let second = &mut scratch[..n];
-        join_if(tuning.on_pool, || forward32::<P>(a, res, tw, tuning), || forward32::<P>(b, second, tw, tuning));
+        let (ta, tb) = tuning.split_budget(1, 1);
+        join_if(tuning.on_pool(), || forward32::<P>(a, res, tw, &ta), || forward32::<P>(b, second, tw, &tb));
         Some(&*second)
     } else {
         forward32::<P>(a, res, tw, tuning);
         None
     };
-    pointwise32::<P, Off>(res, second, pool_grain(n, tuning));
+    pointwise32::<P, Off>(res, second, pool_grain(n, tuning), tuning.pool_budget);
     transform32_on::<P, NTTBackward>(res, tw, tuning);
 }
 
@@ -240,7 +241,7 @@ pub(crate) fn forward64<Q: NTTPrime64>(src: &[u64], dst: &mut [u64], tw: &impl N
     }
     dst[0] = loaded64::<Q>(first, takes);
     dst[1..n - rest.len()].fill(0);
-    load64::<Q>(rest, &mut dst[n - rest.len()..], takes, pool_grain(n, tuning));
+    load64::<Q>(rest, &mut dst[n - rest.len()..], takes, pool_grain(n, tuning), tuning.pool_budget);
     transform64::<Q, NTTForward>(dst, tw, tuning, takes);
 }
 
@@ -319,23 +320,29 @@ fn load_rev64<Q: NTTPrime64>(src: &[u64], dst: &mut [u64], takes: u64) {
     typed!(Two = takes == 2 => on_lanes64::<Q, _>(LoadRev64::<Two> { src, dst, _two: core::marker::PhantomData }));
 }
 
-pub(crate) fn load64<Q: NTTPrime64>(limbs: &[u64], slots: &mut [u64], takes: u64, grain: usize) {
+pub(crate) fn load64<Q: NTTPrime64>(limbs: &[u64], slots: &mut [u64], takes: u64, grain: usize, budget: usize) {
     let len = limbs.len();
-    if len <= grain {
+    if budget <= 1 || len <= grain {
         load_rev64::<Q>(limbs, slots, takes);
         return;
     }
-    let (first, last) = limbs.split_at(len / 2);
-    let (far, near) = slots.split_at_mut(len - len / 2);
-    join(|| load64::<Q>(first, near, takes, grain), || load64::<Q>(last, far, takes, grain));
+    let (b_left, b_right) = split_budget_raw(budget, 1, 1);
+    let mid = if b_left == b_right {
+        len / 2
+    } else {
+        (((len as u128 * b_left as u128) / budget as u128) as usize).clamp(1, len - 1)
+    };
+    let (first, last) = limbs.split_at(mid);
+    let (far, near) = slots.split_at_mut(len - mid);
+    join(|| load64::<Q>(first, near, takes, grain, b_left), || load64::<Q>(last, far, takes, grain, b_right));
 }
 
 // a[i] = a[i] b[i] / 2^64 (squared with no b).
-pub(crate) fn pointwise64<Q: NTTPrime64>(a: &mut [u64], b: Option<&[u64]>, grain: usize) {
-    if a.len() <= grain {
+pub(crate) fn pointwise64<Q: NTTPrime64>(a: &mut [u64], b: Option<&[u64]>, grain: usize, budget: usize) {
+    if budget <= 1 || a.len() <= grain {
         return on_lanes64::<Q, _>(Pointwise { a, b });
     }
-    each_stretch([a], grain, 0, &|at, [a]| on_lanes64::<Q, _>(Pointwise { b: b.map(|b| &b[at..at + a.len()]), a }));
+    each_stretch([a], grain, budget, 0, &|at, [a]| on_lanes64::<Q, _>(Pointwise { b: b.map(|b| &b[at..at + a.len()]), a }));
 }
 
 struct Pointwise<'a> {
@@ -420,13 +427,14 @@ fn convolution64<Q: NTTPrime64>(a: &[u64], b: Option<&[u64]>, res: &mut [u64], t
     let n = res.len();
     let second = if let Some(b) = b {
         let second = &mut scratch[..n];
-        join_if(tuning.on_pool, || forward64::<Q>(a, res, tw, tuning), || forward64::<Q>(b, second, tw, tuning));
+        let (ta, tb) = tuning.split_budget(1, 1);
+        join_if(tuning.on_pool(), || forward64::<Q>(a, res, tw, &ta), || forward64::<Q>(b, second, tw, &tb));
         Some(&*second)
     } else {
         forward64::<Q>(a, res, tw, tuning);
         None
     };
-    pointwise64::<Q>(res, second, pool_grain(n, tuning));
+    pointwise64::<Q>(res, second, pool_grain(n, tuning), tuning.pool_budget);
     transform64::<Q, NTTBackward>(res, tw, tuning, 16);
 }
 
@@ -459,7 +467,7 @@ impl Plan {
         match self {
             Plan::Pool(sizes) => {
                 let (work, floor) = self.work(false, tuning);
-                if tuning.on_pool || reaches(floor, work) {
+                if tuning.on_pool() || reaches(floor, work) {
                     sizes.points()
                 } else {
                     let max_n = sizes.sizes().iter().copied().max().unwrap_or(0);
@@ -468,7 +476,7 @@ impl Plan {
             }
             Plan::Wide(n) => {
                 let (work, floor) = self.work(false, tuning);
-                if in_turn64(*n, tuning.on_pool || reaches(floor, work), tuning) { 4 * n } else { 6 * n }
+                if in_turn64(*n, tuning.on_pool() || reaches(floor, work), tuning) { 4 * n } else { 6 * n }
             }
         }
     }
@@ -549,13 +557,18 @@ impl Plan {
         }
     }
 
-    // Its primes' convolutions' points (3n a prime, 2n squared) and its tier's pool floor.
+    // Its primes' convolutions' points (3n a prime, 2n squared) plus the 30-bit multi-prime CRT
+    // pass (measured ~3/8 of a forward transform across the 5–6 primes), and its tier's pool floor.
     fn work(&self, square: bool, tuning: &Tuning) -> (usize, Option<usize>) {
-        let (points, floor) = match self {
-            Plan::Pool(sizes) => (sizes.points(), tuning.pool_from),
-            Plan::Wide(n) => (n.saturating_mul(3), tuning.pool_from64),
-        };
-        (points.saturating_mul(if square { 2 } else { 3 }), floor)
+        let mult = if square { 2 } else { 3 };
+        match self {
+            Plan::Pool(sizes) => {
+                let points = sizes.points();
+                let crt = points.saturating_mul(3) / 8;
+                (points.saturating_mul(mult).saturating_add(crt), tuning.pool_from)
+            }
+            Plan::Wide(n) => (n.saturating_mul(3).saturating_mul(mult), tuning.pool_from64),
+        }
     }
 }
 
@@ -741,7 +754,7 @@ fn plan_chunked(len_a: usize, len_b: usize, direct: Plan, tuning: &Tuning) -> Op
     let chunk_len = (min_n - s + 1).min(l.div_ceil(2)).max(1);
     let num_chunks = l.div_ceil(chunk_len);
     let (total_work, floor) = chunked_work(&inner, num_chunks, tuning);
-    let pooled = tuning.on_pool || reaches(floor, total_work);
+    let pooled = tuning.on_pool() || reaches(floor, total_work);
 
     // Hard compile-time `TABLE_SLOPE` / `SCRATCH_SLOPE` (or `SCRATCH_TURN_SLOPE` when serial) gate.
     let direct_table_budget = (Product::TABLE_SLOPE / 2)
@@ -1506,7 +1519,7 @@ pub(crate) fn convolve_on(
     assert!(out.holds(len) && scratch.len() >= need, "a product's outputs or its scratch are too short");
     let (work, floor) = plan.work(b.is_none(), tuning);
     placed(floor, work, tuning, |tuning| {
-        let par = tuning.on_pool;
+        let par = tuning.on_pool();
         let grain = tuning.cut_crt.grain(len, par);
         match plan {
             Plan::Pool(sizes) => {
@@ -1545,7 +1558,7 @@ pub(crate) fn convolve_on(
                 let (crt, res) = (CRT32.scaled(sizes), &res[..sizes.cnt]);
                 match out {
                     Out::Split(limbs) => crt32_stretches(&crt, res, limbs, grain, tuning),
-                    Out::Carried(out, top) => carried(out, top, grain, &|at, limbs| {
+                    Out::Carried(out, top) => carried(out, top, grain, tuning.pool_budget, &|at, limbs| {
                         let mut part = [&[][..]; NTT_MAX_PRIMES];
                         for (part, res) in part.iter_mut().zip(res) {
                             *part = &res[at..at + limbs.len()];
@@ -1568,9 +1581,11 @@ pub(crate) fn convolve_on(
                         prime64::<Q2>(a, None, r2, &mut [], tw(1), tuning);
                         prime64::<Q3>(a, None, r3, &mut [], tw(2), tuning);
                     } else {
-                        join(
-                            || prime64::<Q1>(a, None, r1, &mut [], tw(0), tuning),
-                            || join(|| prime64::<Q2>(a, None, r2, &mut [], tw(1), tuning), || prime64::<Q3>(a, None, r3, &mut [], tw(2), tuning)),
+                        join3(
+                            tuning,
+                            |t| prime64::<Q1>(a, None, r1, &mut [], tw(0), t),
+                            |t| prime64::<Q2>(a, None, r2, &mut [], tw(1), t),
+                            |t| prime64::<Q3>(a, None, r3, &mut [], tw(2), t),
                         );
                     }
                 } else if in_turn64(n, par, tuning) {
@@ -1582,15 +1597,17 @@ pub(crate) fn convolve_on(
                     let (s1, rest) = seconds.split_at_mut(n);
                     let (s2, s3) = rest.split_at_mut(n);
                     let s3 = &mut s3[..n];
-                    join(
-                        || prime64::<Q1>(a, b, r1, s1, tw(0), tuning),
-                        || join(|| prime64::<Q2>(a, b, r2, s2, tw(1), tuning), || prime64::<Q3>(a, b, r3, s3, tw(2), tuning)),
+                    join3(
+                        tuning,
+                        |t| prime64::<Q1>(a, b, r1, s1, tw(0), t),
+                        |t| prime64::<Q2>(a, b, r2, s2, tw(1), t),
+                        |t| prime64::<Q3>(a, b, r3, s3, tw(2), t),
                     );
                 }
                 let (crt, res) = (CRT64.scaled(n), [&*r1, &*r2, &*r3]);
                 match out {
-                    Out::Split(limbs) => crt64_stretches(&crt, res, limbs, grain),
-                    Out::Carried(out, top) => carried(out, top, grain, &|at, limbs| {
+                    Out::Split(limbs) => crt64_stretches(&crt, res, limbs, grain, tuning.pool_budget),
+                    Out::Carried(out, top) => carried(out, top, grain, tuning.pool_budget, &|at, limbs| {
                         let mut carry = Carry::default();
                         let part = res.map(|r| &r[at..at + limbs.len()]);
                         crt.crt_into(part, limbs.len(), [limbs, &mut [], &mut []], &mut carry);
@@ -1604,19 +1621,28 @@ pub(crate) fn convolve_on(
 
 // A product's limbs, `crt(at, limbs)` carrying from `at` and returning what is owed past: in stretches
 // across the pool, each tail added into the ones after, and the last's first limb the product's `top`.
-fn carried(limbs: &mut [u64], top: &mut u64, grain: usize, crt: &(impl Fn(usize, &mut [u64]) -> [u64; 3] + Sync)) {
-    let tail = carry_stretches(limbs, 0, grain, crt);
+fn carried(limbs: &mut [u64], top: &mut u64, grain: usize, budget: usize, crt: &(impl Fn(usize, &mut [u64]) -> [u64; 3] + Sync)) {
+    let tail = carry_stretches(limbs, 0, grain, budget, crt);
     debug_assert!(tail[1] == 0 && tail[2] == 0, "a product carried past its limbs: {tail:x?}");
     *top = tail[0];
 }
 
-fn carry_stretches(limbs: &mut [u64], at: usize, grain: usize, crt: &(impl Fn(usize, &mut [u64]) -> [u64; 3] + Sync)) -> [u64; 3] {
+fn carry_stretches(limbs: &mut [u64], at: usize, grain: usize, budget: usize, crt: &(impl Fn(usize, &mut [u64]) -> [u64; 3] + Sync)) -> [u64; 3] {
     let len = limbs.len();
-    if len <= grain {
+    if budget <= 1 || len <= grain {
         return crt(at, limbs);
     }
-    let (left, right) = limbs.split_at_mut(len / 2);
-    let (owed, mut tail) = join(|| carry_stretches(left, at, grain, crt), || carry_stretches(right, at + len / 2, grain, crt));
+    let (b_left, b_right) = split_budget_raw(budget, 1, 1);
+    let mid = if b_left == b_right {
+        len / 2
+    } else {
+        (((len as u128 * b_left as u128) / budget as u128) as usize).clamp(1, len - 1)
+    };
+    let (left, right) = limbs.split_at_mut(mid);
+    let (owed, mut tail) = join(
+        || carry_stretches(left, at, grain, b_left, crt),
+        || carry_stretches(right, at + mid, grain, b_right, crt),
+    );
     add_owed(right, &mut tail, owed);
     tail
 }
@@ -1647,7 +1673,7 @@ fn add_owed(limbs: &mut [u64], tail: &mut [u64; 3], owed: [u64; 3]) {
 }
 
 pub(crate) fn crt32_stretches(crt: &ScaledCrt32, res: &[&[u32]], limbs: [&mut [u64]; 3], grain: usize, tuning: &Tuning) {
-    each_stretch(limbs, grain, 0, &|at, [lo, mid, hi]| {
+    each_stretch(limbs, grain, tuning.pool_budget, 0, &|at, [lo, mid, hi]| {
         let mut part = [&[][..]; NTT_MAX_PRIMES];
         for (part, res) in part.iter_mut().zip(res) {
             *part = &res[at..at + lo.len()];
@@ -1656,8 +1682,8 @@ pub(crate) fn crt32_stretches(crt: &ScaledCrt32, res: &[&[u32]], limbs: [&mut [u
     });
 }
 
-pub(crate) fn crt64_stretches(crt: &ScaledCrt64, res: [&[u64]; 3], limbs: [&mut [u64]; 3], grain: usize) {
-    each_stretch(limbs, grain, 0, &|at, [lo, mid, hi]| crt.crt(res.map(|r| &r[at..at + lo.len()]), lo, mid, hi));
+pub(crate) fn crt64_stretches(crt: &ScaledCrt64, res: [&[u64]; 3], limbs: [&mut [u64]; 3], grain: usize, budget: usize) {
+    each_stretch(limbs, grain, budget, 0, &|at, [lo, mid, hi]| crt.crt(res.map(|r| &r[at..at + lo.len()]), lo, mid, hi));
 }
 
 // One pool prime's convolution into the first half of `buf`, the second half its scratch.
@@ -1677,18 +1703,23 @@ impl NTTPrimeFn for Prime32<'_> {
     }
 }
 
-fn primes32(primes: &[usize], sizes: &[usize], lent: Option<&[LentTables32<'_>]>, a: &[u64], b: &[u64], points: &mut [u32], tuning: &Tuning) {
-    debug_assert!(tuning.on_pool);
+fn primes32(primes: &[usize], sizes: &[usize], lent: Option<&[LentTables32<'_>]>, a: &[u64], b: &[u64], mut points: &mut [u32], tuning: &Tuning) {
     let lent_at = |j: usize| lent.map(|lent| lent[j]);
-    if let [prime] = primes {
-        return with_ntt_prime(*prime, Prime32 { a, b, buf: &mut points[..2 * sizes[0]], lent: lent_at(0), tuning });
+    if primes.len() == 1 || !tuning.on_pool() {
+        for (j, (&prime, &n)) in primes.iter().zip(sizes).enumerate() {
+            let (buf, rest) = points.split_at_mut(2 * n);
+            with_ntt_prime(prime, Prime32 { a, b, buf, lent: lent_at(j), tuning });
+            points = rest;
+        }
+        return;
     }
     let half = primes.len() / 2;
     let (first, last) = points.split_at_mut(2 * sizes[..half].iter().sum::<usize>());
     let (lent_first, lent_last) = (lent.map(|lent| &lent[..half]), lent.map(|lent| &lent[half..]));
+    let (t_left, t_right) = tuning.split_budget(half, primes.len() - half);
     join(
-        || primes32(&primes[..half], &sizes[..half], lent_first, a, b, first, tuning),
-        || primes32(&primes[half..], &sizes[half..], lent_last, a, b, last, tuning),
+        || primes32(&primes[..half], &sizes[..half], lent_first, a, b, first, &t_left),
+        || primes32(&primes[half..], &sizes[half..], lent_last, a, b, last, &t_right),
     );
 }
 
@@ -1745,7 +1776,7 @@ impl NTTPrimeFn for Prime32Sqr<'_> {
 
 fn primes32_sqr(primes: &[usize], sizes: &[usize], lent: Option<&[LentTables32<'_>]>, a: &[u64], mut points: &mut [u32], tuning: &Tuning) {
     let lent_at = |j: usize| lent.map(|lent| lent[j]);
-    if !tuning.on_pool {
+    if primes.len() == 1 || !tuning.on_pool() {
         for (j, (&prime, &n)) in primes.iter().zip(sizes).enumerate() {
             let (res, rest) = points.split_at_mut(n);
             with_ntt_prime(prime, Prime32Sqr { a, res, lent: lent_at(j), tuning });
@@ -1753,15 +1784,13 @@ fn primes32_sqr(primes: &[usize], sizes: &[usize], lent: Option<&[LentTables32<'
         }
         return;
     }
-    if let [prime] = primes {
-        return with_ntt_prime(*prime, Prime32Sqr { a, res: &mut points[..sizes[0]], lent: lent_at(0), tuning });
-    }
     let half = primes.len() / 2;
     let (first, last) = points.split_at_mut(sizes[..half].iter().sum());
     let (lent_first, lent_last) = (lent.map(|lent| &lent[..half]), lent.map(|lent| &lent[half..]));
+    let (t_left, t_right) = tuning.split_budget(half, primes.len() - half);
     join(
-        || primes32_sqr(&primes[..half], &sizes[..half], lent_first, a, first, tuning),
-        || primes32_sqr(&primes[half..], &sizes[half..], lent_last, a, last, tuning),
+        || primes32_sqr(&primes[..half], &sizes[..half], lent_first, a, first, &t_left),
+        || primes32_sqr(&primes[half..], &sizes[half..], lent_last, a, last, &t_right),
     );
 }
 
@@ -1989,8 +2018,8 @@ fn product_chunked(
     let (total_work, floor) = chunked_work(&inner, k, tuning);
     placed(floor, total_work, tuning, |t| {
         let spec_words = inner.spectrum_len();
-        let active_threads = if t.on_pool { pool_threads() } else { 1 };
-        let call_lanes = chunked_call_lanes(lanes, t.on_pool, active_threads, k, s, chunk_len);
+        let active_threads = if t.on_pool() { pool_threads().min(t.pool_budget) } else { 1 };
+        let call_lanes = chunked_call_lanes(lanes, t.on_pool(), active_threads, k, s, chunk_len);
         let (b_spec, rest) = scratch.split_at_mut(spec_words);
         let (work_all, rest) = rest.split_at_mut(call_lanes * spec_words);
         let tails = if call_lanes > 1 { &mut rest[..(call_lanes - 1) * short_cap] } else { &mut [] };
@@ -2001,7 +2030,7 @@ fn product_chunked(
         // Build CRT constants once and share by reference across all chunks and lanes.
         let mut run = |crt: ChunkCrt<'_>| {
             if call_lanes == 1 {
-                // Step 2: serial chunk loop (parallelizing inside each chunk if `t.on_pool`).
+                // Step 2: serial chunk loop (parallelizing inside each chunk if `t.on_pool()`).
                 *top = run_chunk_range(&crt, lent, long, short, b_spec, work_all, out, None, 0, k, chunk_len, t);
                 return;
             }
@@ -2067,16 +2096,12 @@ fn forward_spec(plan: &Plan, lent: Option<&Lent<'_>>, src: &[u64], dst: &mut [u6
             let (b1, rest) = dst[..3 * n].split_at_mut(n);
             let (b2, b3) = rest.split_at_mut(n);
             let tw = |j: usize| lent.map(|lent| lent.wide(j));
-            if tuning.on_pool {
-                join(
-                    || forward_prime64::<Q1>(src, b1, tw(0), tuning),
-                    || join(|| forward_prime64::<Q2>(src, b2, tw(1), tuning), || forward_prime64::<Q3>(src, b3, tw(2), tuning)),
-                );
-            } else {
-                forward_prime64::<Q1>(src, b1, tw(0), tuning);
-                forward_prime64::<Q2>(src, b2, tw(1), tuning);
-                forward_prime64::<Q3>(src, b3, tw(2), tuning);
-            }
+            join3(
+                tuning,
+                |t| forward_prime64::<Q1>(src, b1, tw(0), t),
+                |t| forward_prime64::<Q2>(src, b2, tw(1), t),
+                |t| forward_prime64::<Q3>(src, b3, tw(2), t),
+            );
         }
     }
 }
@@ -2097,7 +2122,7 @@ impl NTTPrimeFn for ForwardPrime32<'_> {
 
 fn forward_primes32(primes: &[usize], sizes: &[usize], lent: Option<&[LentTables32<'_>]>, src: &[u64], mut pts: &mut [u32], tuning: &Tuning) {
     let lent_at = |j: usize| lent.map(|lent| lent[j]);
-    if !tuning.on_pool {
+    if primes.len() == 1 || !tuning.on_pool() {
         for (j, (&prime, &n)) in primes.iter().zip(sizes).enumerate() {
             let (buf, rest) = pts.split_at_mut(n);
             with_ntt_prime(prime, ForwardPrime32 { src, dst: buf, lent: lent_at(j), tuning });
@@ -2105,15 +2130,13 @@ fn forward_primes32(primes: &[usize], sizes: &[usize], lent: Option<&[LentTables
         }
         return;
     }
-    if let [prime] = primes {
-        return with_ntt_prime(*prime, ForwardPrime32 { src, dst: &mut pts[..sizes[0]], lent: lent_at(0), tuning });
-    }
     let half = primes.len() / 2;
     let (first, last) = pts.split_at_mut(sizes[..half].iter().sum());
     let (lent_first, lent_last) = (lent.map(|lent| &lent[..half]), lent.map(|lent| &lent[half..]));
+    let (t_left, t_right) = tuning.split_budget(half, primes.len() - half);
     join(
-        || forward_primes32(&primes[..half], &sizes[..half], lent_first, src, first, tuning),
-        || forward_primes32(&primes[half..], &sizes[half..], lent_last, src, last, tuning),
+        || forward_primes32(&primes[..half], &sizes[..half], lent_first, src, first, &t_left),
+        || forward_primes32(&primes[half..], &sizes[half..], lent_last, src, last, &t_right),
     );
 }
 
@@ -2135,7 +2158,7 @@ impl NTTPrimeFn for ChunkPrime32<'_> {
         let n = self.work.len();
         with_tables32!(P, self.lent, n, |tw| {
             forward32::<P>(self.chunk, self.work, tw, self.tuning);
-            pointwise32::<P, Off>(self.work, Some(self.b_spec), pool_grain(n, self.tuning));
+            pointwise32::<P, Off>(self.work, Some(self.b_spec), pool_grain(n, self.tuning), self.tuning.pool_budget);
             transform32_on::<P, NTTBackward>(self.work, tw, self.tuning);
         })
     }
@@ -2151,7 +2174,7 @@ fn chunk_primes32(
     tuning: &Tuning,
 ) {
     let lent_at = |j: usize| lent.map(|lent| lent[j]);
-    if !tuning.on_pool {
+    if primes.len() == 1 || !tuning.on_pool() {
         for (j, (&prime, &n)) in primes.iter().zip(sizes).enumerate() {
             let (b_j, b_rest) = b_pts.split_at(n);
             let (w_j, w_rest) = work_pts.split_at_mut(n);
@@ -2160,18 +2183,15 @@ fn chunk_primes32(
         }
         return;
     }
-    if let [prime] = primes {
-        let n = sizes[0];
-        return with_ntt_prime(*prime, ChunkPrime32 { chunk, b_spec: &b_pts[..n], work: &mut work_pts[..n], lent: lent_at(0), tuning });
-    }
     let half = primes.len() / 2;
     let split = sizes[..half].iter().sum();
     let (b_first, b_last) = b_pts.split_at(split);
     let (w_first, w_last) = work_pts.split_at_mut(split);
     let (lent_first, lent_last) = (lent.map(|lent| &lent[..half]), lent.map(|lent| &lent[half..]));
+    let (t_left, t_right) = tuning.split_budget(half, primes.len() - half);
     join(
-        || chunk_primes32(&primes[..half], &sizes[..half], lent_first, chunk, b_first, w_first, tuning),
-        || chunk_primes32(&primes[half..], &sizes[half..], lent_last, chunk, b_last, w_last, tuning),
+        || chunk_primes32(&primes[..half], &sizes[..half], lent_first, chunk, b_first, w_first, &t_left),
+        || chunk_primes32(&primes[half..], &sizes[half..], lent_last, chunk, b_last, w_last, &t_right),
     );
 }
 
@@ -2179,7 +2199,7 @@ fn chunk_prime64<Q: NTTPrime64>(chunk: &[u64], b_spec: &[u64], work: &mut [u64],
     let n = work.len();
     with_tables64!(Q, lent, n, tuning, |tw| {
         forward64::<Q>(chunk, work, tw, tuning);
-        pointwise64::<Q>(work, Some(b_spec), pool_grain(n, tuning));
+        pointwise64::<Q>(work, Some(b_spec), pool_grain(n, tuning), tuning.pool_budget);
         transform64::<Q, NTTBackward>(work, tw, tuning, 16);
     })
 }
@@ -2263,12 +2283,12 @@ fn run_chunk_range(
                     tail[spill] = carry.top();
                 } else {
                     let dst = &mut out_g[local..local + mi];
-                    let grain = if tail_g.is_none() { tuning.cut_crt.grain(mi, tuning.on_pool) } else { usize::MAX };
+                    let grain = if tail_g.is_none() { tuning.cut_crt.grain(mi, tuning.on_pool()) } else { usize::MAX };
                     if overlap > 0 {
                         dst[overlap - 1] = pending_top;
                         if grain < usize::MAX {
                             let (ov, rest) = dst.split_at_mut(overlap);
-                            let owed0 = carry_stretches(ov, 0, grain, &|at, limbs| {
+                            let owed0 = carry_stretches(ov, 0, grain, tuning.pool_budget, &|at, limbs| {
                                 let mut carry = AddCarry::<On>::default();
                                 crt32_add(scaled, res, at, limbs, &mut carry, tuning);
                                 carry.tail()
@@ -2276,7 +2296,7 @@ fn run_chunk_range(
                             let tail = if rest.is_empty() {
                                 owed0
                             } else {
-                                let mut tail = carry_stretches(rest, overlap, grain, &|at, limbs| {
+                                let mut tail = carry_stretches(rest, overlap, grain, tuning.pool_budget, &|at, limbs| {
                                     let mut carry = AddCarry::<Off>::default();
                                     crt32_add(scaled, res, at, limbs, &mut carry, tuning);
                                     carry.tail()
@@ -2294,7 +2314,7 @@ fn run_chunk_range(
                             pending_top = carry.top();
                         }
                     } else if grain < usize::MAX {
-                        carried(dst, &mut pending_top, grain, &|at, limbs| {
+                        carried(dst, &mut pending_top, grain, tuning.pool_budget, &|at, limbs| {
                             let mut carry = AddCarry::<Off>::default();
                             crt32_add(scaled, res, at, limbs, &mut carry, tuning);
                             carry.tail()
@@ -2313,16 +2333,12 @@ fn run_chunk_range(
                 let (w1, w_rest) = work[..3 * n].split_at_mut(n);
                 let (w2, w3) = w_rest.split_at_mut(n);
                 let tw = |j: usize| lent.map(|lent| lent.wide(j));
-                if tuning.on_pool {
-                    join(
-                        || chunk_prime64::<Q1>(chunk, b1, w1, tw(0), tuning),
-                        || join(|| chunk_prime64::<Q2>(chunk, b2, w2, tw(1), tuning), || chunk_prime64::<Q3>(chunk, b3, w3, tw(2), tuning)),
-                    );
-                } else {
-                    chunk_prime64::<Q1>(chunk, b1, w1, tw(0), tuning);
-                    chunk_prime64::<Q2>(chunk, b2, w2, tw(1), tuning);
-                    chunk_prime64::<Q3>(chunk, b3, w3, tw(2), tuning);
-                }
+                join3(
+                    tuning,
+                    |t| chunk_prime64::<Q1>(chunk, b1, w1, tw(0), t),
+                    |t| chunk_prime64::<Q2>(chunk, b2, w2, tw(1), t),
+                    |t| chunk_prime64::<Q3>(chunk, b3, w3, tw(2), t),
+                );
                 let res = [&*w1, &*w2, &*w3];
                 if is_spill {
                     let tail = &mut tail_g.as_deref_mut().unwrap()[..s];
@@ -2343,12 +2359,12 @@ fn run_chunk_range(
                     tail[spill] = carry.top();
                 } else {
                     let dst = &mut out_g[local..local + mi];
-                    let grain = if tail_g.is_none() { tuning.cut_crt.grain(mi, tuning.on_pool) } else { usize::MAX };
+                    let grain = if tail_g.is_none() { tuning.cut_crt.grain(mi, tuning.on_pool()) } else { usize::MAX };
                     if overlap > 0 {
                         dst[overlap - 1] = pending_top;
                         if grain < usize::MAX {
                             let (ov, rest) = dst.split_at_mut(overlap);
-                            let owed0 = carry_stretches(ov, 0, grain, &|at, limbs| {
+                            let owed0 = carry_stretches(ov, 0, grain, tuning.pool_budget, &|at, limbs| {
                                 let mut carry = AddCarry::<On>::default();
                                 crt64_add(scaled, res, at, limbs, &mut carry);
                                 carry.tail()
@@ -2356,7 +2372,7 @@ fn run_chunk_range(
                             let tail = if rest.is_empty() {
                                 owed0
                             } else {
-                                let mut tail = carry_stretches(rest, overlap, grain, &|at, limbs| {
+                                let mut tail = carry_stretches(rest, overlap, grain, tuning.pool_budget, &|at, limbs| {
                                     let mut carry = AddCarry::<Off>::default();
                                     crt64_add(scaled, res, at, limbs, &mut carry);
                                     carry.tail()
@@ -2374,7 +2390,7 @@ fn run_chunk_range(
                             pending_top = carry.top();
                         }
                     } else if grain < usize::MAX {
-                        carried(dst, &mut pending_top, grain, &|at, limbs| {
+                        carried(dst, &mut pending_top, grain, tuning.pool_budget, &|at, limbs| {
                             let mut carry = AddCarry::<Off>::default();
                             crt64_add(scaled, res, at, limbs, &mut carry);
                             carry.tail()
@@ -2432,9 +2448,10 @@ fn run_chunk_groups(
     let (out_l, out_r) = out.split_at_mut((c_mid - c_g0) * chunk_len);
     let (work_l, work_r) = work.split_at_mut((mid - g0) * spec_words);
     let (tails_l, tails_r) = tails.split_at_mut((mid - g0) * short_cap);
+    let (t_left, t_right) = tuning.split_budget(mid - g0, g1 - mid);
     let (_, top) = join(
-        || run_chunk_groups(crt, lent, long, short, b_spec, work_l, tails_l, out_l, g0, mid, call_lanes, k, chunk_len, short_cap, tuning),
-        || run_chunk_groups(crt, lent, long, short, b_spec, work_r, tails_r, out_r, mid, g1, call_lanes, k, chunk_len, short_cap, tuning),
+        || run_chunk_groups(crt, lent, long, short, b_spec, work_l, tails_l, out_l, g0, mid, call_lanes, k, chunk_len, short_cap, &t_left),
+        || run_chunk_groups(crt, lent, long, short, b_spec, work_r, tails_r, out_r, mid, g1, call_lanes, k, chunk_len, short_cap, &t_right),
     );
     top
 }

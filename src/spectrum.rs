@@ -17,7 +17,7 @@ use super::twiddles::{
     factor_of, factors, ntt_root32, ntt_root64, scale, times_steps64, with_tables32, with_tables64, Lent, LentTables32, LentTables64,
     NTTBackward,
 };
-use super::{gpu_here, join, placed, Device, Tuning};
+use super::{gpu_here, join, join3, placed, Device, Tuning};
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 
@@ -388,7 +388,7 @@ impl<'t> SpectrumPlan<'t> {
                     for (res, &n) in res.iter_mut().zip(sizes.sizes()) {
                         (*res, rest) = (&rest[from..n], &rest[n..]);
                     }
-                    crt32_stretches(&self.crt32(&sizes, deg), &res[..sizes.cnt], [lo, mid, hi], t.cut_crt.grain(len, t.on_pool), t);
+                    crt32_stretches(&self.crt32(&sizes, deg), &res[..sizes.cnt], [lo, mid, hi], t.cut_crt.grain(len, t.on_pool()), t);
                 });
             }
             Plan::Wide(n) => placed(t.pool_from64, 3 * n, t, |t| {
@@ -396,7 +396,7 @@ impl<'t> SpectrumPlan<'t> {
                 let (r1, rest) = words.split_at(n);
                 let (r2, r3) = rest.split_at(n);
                 let res = [&r1[from..], &r2[from..], &r3[from..n]];
-                crt64_stretches(&self.crt64(n, deg), res, [lo, mid, hi], t.cut_crt.grain(len, t.on_pool));
+                crt64_stretches(&self.crt64(n, deg), res, [lo, mid, hi], t.cut_crt.grain(len, t.on_pool()), t.pool_budget);
             }),
         }
         Ok(())
@@ -437,7 +437,7 @@ impl<'t> SpectrumPlan<'t> {
 
     #[cfg(test)]
     pub(crate) fn on_pool(&self) -> bool {
-        self.tuning.on_pool
+        self.tuning.on_pool()
     }
 
     #[cfg(test)]
@@ -1023,7 +1023,7 @@ fn primes32<O: PrimeOp32>(plan: &SpectrumPlan<'_>, sizes: &NttSizes, points: &mu
 
 #[allow(clippy::too_many_arguments)]
 fn halves32<O: PrimeOp32>(plan: &SpectrumPlan<'_>, sizes: &NttSizes, at: usize, first: usize, end: usize, points: &mut [u32], op: &O, t: &Tuning) {
-    if !t.on_pool || end - first == 1 {
+    if !t.on_pool() || end - first == 1 {
         let mut at = at;
         let mut rest = points;
         for j in first..end {
@@ -1037,7 +1037,8 @@ fn halves32<O: PrimeOp32>(plan: &SpectrumPlan<'_>, sizes: &NttSizes, at: usize, 
     let half = first + (end - first) / 2;
     let len: usize = sizes.sizes[first..half].iter().sum();
     let (left, right) = points.split_at_mut(len);
-    join(|| halves32(plan, sizes, at, first, half, left, op, t), || halves32(plan, sizes, at + len, half, end, right, op, t));
+    let (t_left, t_right) = t.split_budget(half - first, end - half);
+    join(|| halves32(plan, sizes, at, first, half, left, op, &t_left), || halves32(plan, sizes, at + len, half, end, right, op, &t_right));
 }
 
 struct Visit32<'v, O> {
@@ -1065,13 +1066,7 @@ fn primes64<O: PrimeOp64>(plan: &SpectrumPlan<'_>, n: usize, words: &mut [u64], 
     let (w1, rest) = words.split_at_mut(n);
     let (w2, w3) = rest.split_at_mut(n);
     let tw = |j: usize| plan.lent64_at(j);
-    if t.on_pool {
-        join(|| op.on::<Q1>(0, w1, tw(0), t), || join(|| op.on::<Q2>(1, w2, tw(1), t), || op.on::<Q3>(2, w3, tw(2), t)));
-    } else {
-        op.on::<Q1>(0, w1, tw(0), t);
-        op.on::<Q2>(1, w2, tw(1), t);
-        op.on::<Q3>(2, w3, tw(2), t);
-    }
+    join3(t, |t| op.on::<Q1>(0, w1, tw(0), t), |t| op.on::<Q2>(1, w2, tw(1), t), |t| op.on::<Q3>(2, w3, tw(2), t));
 }
 
 struct Forward32<'x> {
@@ -1110,7 +1105,7 @@ struct Backward64 {
 impl PrimeOp64 for Backward64 {
     fn on<Q: NTTPrime64>(&self, _: usize, points: &mut [u64], lent: Option<LentTables64<'_>>, t: &Tuning) {
         if self.wide {
-            pass64::<Q, 1>(points, pool_grain(points.len(), t), Reduced);
+            pass64::<Q, 1>(points, pool_grain(points.len(), t), t.pool_budget, Reduced);
         }
         with_tables64!(Q, lent, points.len(), t, |tw| transform64::<Q, NTTBackward>(points, tw, t, 16))
     }
@@ -1123,7 +1118,7 @@ struct Times32<'y> {
 impl PrimeOp32 for Times32<'_> {
     fn on<P: NTTPrime32>(&self, at: usize, points: &mut [u32], _: Option<LentTables32<'_>>, t: &Tuning) {
         let n = points.len();
-        pointwise32::<P, On>(points, self.y.map(|y| &y[at..at + n]), pool_grain(n, t));
+        pointwise32::<P, On>(points, self.y.map(|y| &y[at..at + n]), pool_grain(n, t), t.pool_budget);
     }
 }
 
@@ -1134,7 +1129,7 @@ struct Times64<'y> {
 impl PrimeOp64 for Times64<'_> {
     fn on<Q: NTTPrime64>(&self, j: usize, points: &mut [u64], _: Option<LentTables64<'_>>, t: &Tuning) {
         let n = points.len();
-        pointwise64::<Q>(points, self.y.map(|y| &y[j * n..(j + 1) * n]), pool_grain(n, t));
+        pointwise64::<Q>(points, self.y.map(|y| &y[j * n..(j + 1) * n]), pool_grain(n, t), t.pool_budget);
     }
 }
 
@@ -1152,7 +1147,7 @@ impl PrimeOp32 for Scale32 {
         let n = points.len();
         let k = Shoup::new(k, P::P);
         let acc = Shared(points.as_mut_ptr());
-        stretches(n, pool_grain(n, t), &|from, to| scale_stretch::<P>(acc, k, from, to));
+        stretches(n, pool_grain(n, t), t.pool_budget, &|from, to| scale_stretch::<P>(acc, k, from, to));
     }
 }
 
@@ -1188,7 +1183,7 @@ impl PrimeOp64 for Scale64 {
         }
         let n = points.len();
         let k = shoup_of64::<Q>(k);
-        each_stretch([points], pool_grain(n, t), 0, &|_, [acc]| on_lanes64::<Q, _>(ScaleKernel64 { acc, k }));
+        each_stretch([points], pool_grain(n, t), t.pool_budget, 0, &|_, [acc]| on_lanes64::<Q, _>(ScaleKernel64 { acc, k }));
     }
 }
 
@@ -1236,7 +1231,7 @@ impl AddTerm32<'_> {
         let grain = pool_grain(n, t);
         let (fresh, minus) = (self.term.fresh, self.term.minus());
         let k = Shoup::new(k, P::P);
-        typed!(F = fresh, M = minus, K = k.w != 1 => stretches(n, grain, &|from, to| add_stretch::<P, F, M, K>(acc, x, y, k, from, to)));
+        typed!(F = fresh, M = minus, K = k.w != 1 => stretches(n, grain, t.pool_budget, &|from, to| add_stretch::<P, F, M, K>(acc, x, y, k, from, to)));
     }
 
     #[inline(never)]
@@ -1247,7 +1242,7 @@ impl AddTerm32<'_> {
         let (fresh, minus) = (self.term.fresh, self.term.minus());
         let mut twist = MaybeUninit::<Twist32>::uninit();
         let twist = Twist32::init::<Red, P>(&mut twist, n, shift, k, t.twist_run);
-        typed!(F = fresh, M = minus => stretches(n, grain, &|from, to| twisted_stretch::<P, F, M>(acc, x, y, twist, from, to)));
+        typed!(F = fresh, M = minus => stretches(n, grain, t.pool_budget, &|from, to| twisted_stretch::<P, F, M>(acc, x, y, twist, from, to)));
     }
 }
 
@@ -1309,7 +1304,7 @@ impl AddTerms32<'_> {
         let acc = Shared(points.as_mut_ptr());
         let grain = pool_grain(n, t);
         let chunk = t.twist_run.max(256);
-        stretches(n, grain, &|from, to| {
+        stretches(n, grain, t.pool_budget, &|from, to| {
             let mut c = from;
             while c < to {
                 let end = ((c / chunk + 1) * chunk).min(to);
@@ -1348,7 +1343,7 @@ impl AddTerms32<'_> {
         let acc = Shared(points.as_mut_ptr());
         let grain = pool_grain(n, t);
         let chunk = t.twist_run.max(256);
-        stretches(n, grain, &|from, to| {
+        stretches(n, grain, t.pool_budget, &|from, to| {
             let mut c = from;
             while c < to {
                 let end = ((c / chunk + 1) * chunk).min(to);
@@ -1555,13 +1550,13 @@ impl AddTerm64<'_> {
         let grain = pool_grain(n, t);
         let (fresh, minus, wide) = (self.term.fresh, self.term.minus(), self.wide && !self.term.fresh);
         if fresh {
-            typed!(M = minus, K = !plain => each_stretch([points], grain, 0, &|at, [acc]| {
+            typed!(M = minus, K = !plain => each_stretch([points], grain, t.pool_budget, 0, &|at, [acc]| {
                 let (x, y) = (&x[at..at + acc.len()], &y[at..at + acc.len()]);
                 let kernel = AddKernel64::<On, M, K, Off> { acc, x, y, at, k, twist: None, flags: PhantomData };
                 on_lanes64::<Q, _>(kernel)
             }))
         } else {
-            typed!(M = minus, K = !plain, W = wide => each_stretch([points], grain, 0, &|at, [acc]| {
+            typed!(M = minus, K = !plain, W = wide => each_stretch([points], grain, t.pool_budget, 0, &|at, [acc]| {
                 let (x, y) = (&x[at..at + acc.len()], &y[at..at + acc.len()]);
                 let kernel = AddKernel64::<Off, M, K, W> { acc, x, y, at, k, twist: None, flags: PhantomData };
                 on_lanes64::<Q, _>(kernel)
@@ -1577,13 +1572,13 @@ impl AddTerm64<'_> {
         let grain = pool_grain(n, t);
         let (fresh, minus, wide) = (self.term.fresh, self.term.minus(), self.wide && !self.term.fresh);
         if fresh {
-            typed!(M = minus => each_stretch([points], grain, 0, &|at, [acc]| {
+            typed!(M = minus => each_stretch([points], grain, t.pool_budget, 0, &|at, [acc]| {
                 let (x, y) = (&x[at..at + acc.len()], &y[at..at + acc.len()]);
                 let kernel = AddKernel64::<On, M, On, Off> { acc, x, y, at, k: [0, 0], twist: Some(twist), flags: PhantomData };
                 on_lanes64::<Q, _>(kernel)
             }))
         } else {
-            typed!(M = minus, W = wide => each_stretch([points], grain, 0, &|at, [acc]| {
+            typed!(M = minus, W = wide => each_stretch([points], grain, t.pool_budget, 0, &|at, [acc]| {
                 let (x, y) = (&x[at..at + acc.len()], &y[at..at + acc.len()]);
                 let kernel = AddKernel64::<Off, M, On, W> { acc, x, y, at, k: [0, 0], twist: Some(twist), flags: PhantomData };
                 on_lanes64::<Q, _>(kernel)
@@ -2416,13 +2411,13 @@ impl AddTerms64<'_> {
             debug_assert!(prepared[1..].iter().all(|term| !term.fresh));
             sort_by_kind(prepared, PreparedPlain64::kind_rank);
             if count <= 4 {
-                each_stretch([points], grain, 0, &|base, [stretch]| {
+                each_stretch([points], grain, t.pool_budget, 0, &|base, [stretch]| {
                     dispatch_plain_sub::<Q>(stretch, base, prepared, fresh);
                 });
             } else {
                 let split = if count == 5 { 3 } else { 4 };
                 let chunk = t.twist_run.clamp(256, 512);
-                each_stretch([points], grain, 0, &|base, [stretch]| {
+                each_stretch([points], grain, t.pool_budget, 0, &|base, [stretch]| {
                     let mut off = 0;
                     while off < stretch.len() {
                         let abs = base + off;
@@ -2438,7 +2433,7 @@ impl AddTerms64<'_> {
             return;
         }
         let chunk = t.twist_run.clamp(256, 512);
-        each_stretch([points], grain, 0, &|base, [stretch]| {
+        each_stretch([points], grain, t.pool_budget, 0, &|base, [stretch]| {
             let mut off = 0;
             while off < stretch.len() {
                 let abs = base + off;
@@ -2495,13 +2490,13 @@ impl AddTerms64<'_> {
             debug_assert!(prepared[1..].iter().all(|term| !term.fresh));
             sort_by_kind(prepared, Prepared64::kind_rank);
             if count <= 4 {
-                each_stretch([points], grain, 0, &|base, [stretch]| {
+                each_stretch([points], grain, t.pool_budget, 0, &|base, [stretch]| {
                     dispatch_mixed_sub::<Q>(stretch, base, prepared, twists, fresh);
                 });
             } else {
                 let split = if count == 5 { 3 } else { 4 };
                 let chunk = t.twist_run.clamp(256, 512);
-                each_stretch([points], grain, 0, &|base, [stretch]| {
+                each_stretch([points], grain, t.pool_budget, 0, &|base, [stretch]| {
                     let mut off = 0;
                     while off < stretch.len() {
                         let abs = base + off;
@@ -2517,7 +2512,7 @@ impl AddTerms64<'_> {
             return;
         }
         let chunk = t.twist_run.clamp(256, 512);
-        each_stretch([points], grain, 0, &|base, [stretch]| {
+        each_stretch([points], grain, t.pool_budget, 0, &|base, [stretch]| {
             let mut off = 0;
             while off < stretch.len() {
                 let abs = base + off;

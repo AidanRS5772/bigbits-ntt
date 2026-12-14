@@ -234,8 +234,12 @@ impl Figure {
         // Scratch for either tier, since the tuning being tried says which, and for the 60-bit tier
         // on the pool, whose primes side by side take 6 words a point where in turn they take 4.
         let one = Tuning::preset(1);
-        let pooled = one.with_wide(Some(0)).with_pool_from64(Some(0));
-        let either = [one.with_wide(Some(0)), one.with_wide(None), pooled].iter().filter_map(|t| ntt_product_scratch_len(l, l, t).ok()).max()?;
+        let pooled32 = one.with_wide(None).with_pool_from(Some(0));
+        let pooled64 = one.with_wide(Some(0)).with_pool_from64(Some(0));
+        let either = [one.with_wide(Some(0)), one.with_wide(None), pooled32, pooled64]
+            .iter()
+            .filter_map(|t| ntt_product_scratch_len(l, l, t).ok())
+            .max()?;
         let out = [vec![0; 2 * l - 1], vec![0; 2 * l - 1], vec![0; 2 * l - 1]];
         Self::of(format!("product, {l} limbs an operand"), Work::Product { a: limbs(l, 1), b: limbs(l, 2), out, scratch: vec![0; either] })
     }

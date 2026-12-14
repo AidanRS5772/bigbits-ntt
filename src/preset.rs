@@ -23,7 +23,7 @@ pub(crate) type Points = (usize, usize);
 pub(crate) type ReorderWork = [(usize, usize); 2];
 
 // The Apple M1's (NEON; the 60-bit tier a word at a time). Other targets override what they name.
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[cfg_attr(not(all(target_arch = "aarch64", target_os = "macos")), allow(dead_code))]
 mod m1 {
     use super::{Costs, Cut, Points, ReorderWork, Tuning};
 
@@ -67,9 +67,9 @@ mod m1 {
     // A row per thread count; a pool takes the greatest at or under its width.
     pub(crate) const PRESETS: &[(usize, Tuning)] = &[
         (1, BASE.with_wide(Some(16777215))),
-        (2, BASE.with_pool_from(Some(30720)).with_pool_from64(Some(13824)).with_wide(Some(12582911)).with_cut_light(Cut { least: 1 << 10, count: 8 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 10, count: 8 })),
+        (2, BASE.with_pool_from(Some(36864)).with_pool_from64(Some(19200)).with_wide(Some(12582911)).with_cut_light(Cut { least: 1 << 10, count: 8 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 10, count: 8 })),
         (4, BASE.with_pool_from(Some(49152)).with_pool_from64(Some(27648)).with_wide(Some(8388607)).with_cut_light(Cut { least: 1 << 12, count: 4 }).with_cut_stage(Cut { least: 1 << 12, count: 1 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 13, count: 8 })),
-        (8, BASE.with_pool_from(Some(98304)).with_pool_from64(Some(73728)).with_wide(Some(8388607)).with_chunk_from(Some(1 << 17)).with_cut_light(Cut { least: 1 << 13, count: 4 }).with_cut_stage(Cut { least: 1 << 12, count: 1 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 13, count: 8 })),
+        (8, BASE.with_pool_from(Some(96000)).with_pool_from64(Some(64512)).with_wide(Some(8388607)).with_chunk_from(Some(1 << 17)).with_cut_light(Cut { least: 1 << 13, count: 4 }).with_cut_stage(Cut { least: 1 << 12, count: 1 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 13, count: 8 })),
     ];
 
     // A convolution's cost a point by size (1024 = 1x at 2^10 points), and the pool search's figures
@@ -103,8 +103,28 @@ mod m1 {
     pub(crate) const QUOTIENT_STEP: bool = true;
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub(crate) use m1::*;
+
+// Generic AArch64 (Graviton, Ampere, Cortex-A on Linux/Windows/etc.): standard 64-byte cache lines
+// rather than Apple Silicon's 128-byte lines; `NTT_COSTS`, `POINTS32`, and `leaf_log = 12` (16 KiB
+// on 30-bit) stay shared with `m1`.
+#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+mod aarch64_generic {
+    pub(crate) use super::m1::*;
+    use super::{Cut, Tuning};
+
+    pub(crate) const BASE: Tuning = super::m1::BASE.with_line(64);
+
+    pub(crate) const PRESETS: &[(usize, Tuning)] = &[
+        (1, BASE.with_wide(Some(16777215))),
+        (2, BASE.with_pool_from(Some(36864)).with_pool_from64(Some(19200)).with_wide(Some(12582911)).with_cut_light(Cut { least: 1 << 10, count: 8 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 10, count: 8 })),
+        (4, BASE.with_pool_from(Some(49152)).with_pool_from64(Some(27648)).with_wide(Some(8388607)).with_cut_light(Cut { least: 1 << 12, count: 4 }).with_cut_stage(Cut { least: 1 << 12, count: 1 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 13, count: 8 })),
+        (8, BASE.with_pool_from(Some(96000)).with_pool_from64(Some(64512)).with_wide(Some(8388607)).with_chunk_from(Some(1 << 17)).with_cut_light(Cut { least: 1 << 13, count: 4 }).with_cut_stage(Cut { least: 1 << 12, count: 1 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 13, count: 8 })),
+    ];
+}
+#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+pub(crate) use aarch64_generic::*;
 
 // An Intel Core i7-8750H (AVX2; six cores, twelve threads; Linux), 2026-11-30. The 60-bit tier is in
 // AVX2's four lanes.
@@ -176,6 +196,7 @@ mod wasm32 {
     pub(crate) use super::m1::*;
     use super::{Costs, Points, Tuning};
 
+    pub(crate) const BASE: Tuning = super::m1::BASE.with_line(64);
     pub(crate) const PRESETS: &[(usize, Tuning)] = &[(1, BASE)];
 
     pub(crate) const NTT_COSTS: Costs = [

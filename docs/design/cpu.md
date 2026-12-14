@@ -564,11 +564,27 @@ which is a term's time against a forward transform's.
 
 The crate runs on the calling thread unless the tuning says otherwise, call by call, and one
 function decides (`placed` in `lib.rs`). Each call hands it its work in the points its transforms
-go over: a transform of n points is n, a convolution 3n, a square 2n, a product its primes'
-convolutions together, and building a plan's lent tables their roots over `TABLES32` (5) or
+go over: a transform of n points is n, a convolution 3n, a square 2n, a 30-bit product its primes'
+convolutions plus 3/8 of a forward transform for its multi-prime CRT pass, a 60-bit product its
+primes' convolutions, and building a plan's lent tables their roots over `TABLES32` (5) or
 `TABLES64` (4), counts measured on the i7 (`guides/tuning.md`). Under the tier's floor
-(`pool_from`, `pool_from64`) the call runs where it is and nothing splits. Over it the call runs on rayon's pool: taken there once from a thread
-outside it, or run in place from one of its threads.
+(`pool_from`, `pool_from64`) the call runs where it is and nothing splits (`pool_budget = 1`). Over
+it the call runs on rayon's pool: taken there once from a thread outside it, or run in place from
+one of its threads, with a crate-private graduated worker budget (`pool_budget_for` in `lib.rs`).
+
+`pool_budget_for` scales logical workers from `work / floor` (`(work * 4) / floor`, clamped to
+`[2, pool_threads()]`, promoting to `usize::MAX` for full-pool work-stealing once saturated). On
+homogeneous wide pools (8–64+ cores), this opens at 4 workers near the floor and scales smoothly
+with work without waking idle threads; sub-pool budgets partition proportionally across prime
+fan-out (`primes32`, `primes32_sqr`, `join3`), transform block splits (`each_block`, `core_halves`),
+and linear stretches (`halves`, `each_stretch`, `each_facing`, `carry_stretches`), stopping once
+`budget <= 1` so outer prime concurrency is preferred before inner splits. On heterogeneous CPUs
+(detected once with zero heap via `fast_cores()`: macOS `sysctlbyname` `hw.nperflevels` /
+`hw.perflevel0.logicalcpu`, x86-64 CPUID leaf `0x07` EDX[15] `HYBRID` plus Linux
+`/sys/devices/cpu_core/cpus`, and Linux ARM `cpu_capacity`), pools wider than `fast_cores()`
+multiply the task budget by `STEAL_OVER = 4` (promoting to `usize::MAX` once `tasks >= 2 * pool`,
+matching `bigbits-fft/src/par.rs`) so slow E/LITTLE cores never stall fast cores with large
+indivisible quarters while still capping very wide (16–32+ thread) hybrid pools.
 
 Rayon is the `std` feature's. A build without it has no pool: `placed` runs every call where it
 is with the tuning it was given, so nothing below it splits, and `join` runs its two sides in
@@ -578,10 +594,11 @@ same time in both: over four pairs of runs on the i7 the build without `std` too
 times the other's, 2^14 to 2^20 limbs on both tiers, but for one pair at 1.06 to 1.09 on the
 60-bit rows.
 
-On the pool a product's primes and a convolution's two forward transforms always run side by
-side; a block of one transform splits from `split_from` points (4,096); and passes that are not
-transforms (loads, pointwise products, a stage's butterflies, the core's widest layers, the CRT)
-are cut into stretches by a `Cut` a kind of pass.
+On the pool a product's primes and a convolution's two forward transforms split first (consuming
+`pool_budget` proportionally); a block of one transform splits from `split_from` points (4,096)
+while budget remains; and passes that are not transforms (loads, pointwise products, a stage's
+butterflies, the core's widest layers, the CRT) are cut into stretches by a `Cut` a kind of pass
+capped by the remaining budget.
 
 The floor is high on purpose, about a hundred microseconds of work. A split near break-even is a
 gain when the pool's other threads are awake and a loss when they have gone to sleep, which they
@@ -596,12 +613,15 @@ product gains 2.6 to 3.5 times on four threads that way, where a prime's convolu
 On the M1, whose four slow cores hold up what waits on them, a pool of eight threads is slower
 than a pool of four from the floor to about half a million points, and a call from outside the
 pool pays 5 to 37 microseconds to be handed over. Both are the caller's choice; the README says
-how.
+how. With the 30-bit CRT pass counted in `Plan::work` and `STEAL_OVER = 4` active on `8t`, the M1
+rows sit at `pool_from = 36,864 / 49,152 / 96,000` and `pool_from64 = 19,200 / 27,648 / 64,512`
+for 2 / 4 / 8 threads, eliminating the 4,096-limb `Product::sqr` `4t → 8t` serial-fallback cliff
+while keeping every work kind free of regressions against one thread.
 
 On the i7 (six cores, twelve threads, all alike) the floors are higher and nearly flat across
 widths: 110,592 points of work on two threads and 82,944 to 98,304 on four, six and twelve,
-against the M1's 30,720 to 98,304. With the calls apart, the M1's pool gains from about a 10,000
-to 33,000-point convolution, where the i7's needs one of 27,000 to 37,000 points, about 200 to 290
+against the M1's 36,864 to 96,000. With the calls apart, the M1's pool gains from about a 12,000
+to 32,000-point convolution, where the i7's needs one of 27,000 to 37,000 points, about 200 to 290
 microseconds on one thread: its sleeping threads are slower to wake. Over the floor it gains more,
 having more cores: a convolution of 262,144 points 1.7 times on two threads, 3.1 to 3.4 on four,
 3.3 to 4.0 on six and 3.8 to 4.3 on twelve (both ways of calling). Twelve threads are level with

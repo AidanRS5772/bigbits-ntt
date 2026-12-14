@@ -38,9 +38,10 @@ the part a change to the crate has to keep.
 
 `preset(threads)` (`preset.rs`) is the row of the greatest thread count at or under it, built
 from `Tuning::FLOOR` by the setters. `m1` holds the M1's rows (1, 2, 4, 8) over one `BASE`, and
-`x86_64` the i7's (1, 2, 4, 6, 12: its cores and its threads) over a `BASE` of its own. aarch64 is
-`m1` and x86-64 is `x86_64`; WebAssembly and other targets start from `m1` and shadow what they
-have measured. Row 1 never touches the pool (asserted at compile time). `device_from`,
+`x86_64` the i7's (1, 2, 4, 6, 12: its cores and its threads) over a `BASE` of its own.
+`aarch64-apple-darwin` takes `m1`; generic non-macOS `aarch64` (`aarch64_generic`) and `wasm32`
+start from `m1` with 64-byte cache lines (`line = 64`), and `x86_64` takes `x86_64`. Row 1 never
+touches the pool (asserted at compile time). `device_from`,
 `device_wide` and `leaf_roots64` are never in any row: a caller opts in. `trip` is in a row only
 where it was measured to pay, which is the i7's rows from four threads (`design/cpu.md` 3.9) and
 no row of the M1's.
@@ -71,7 +72,9 @@ and `--inside` it, back to back and `--pause 200`). Then read it through the pro
 while a reordering lost.
 
 **A new kind of call needs its count measured**, not assumed. `placed` weighs a call's work in
-points against the tier's floor, and a new kind's count is what it costs against a transform:
+points against the tier's floor (assigning a graduated worker budget from `work / floor`,
+`design/cpu.md` 5; 30-bit multi-prime products and convolutions also count `3/8` of a forward
+transform for their CRT pass), and a new kind's count is what it costs against a transform:
 time it on the pool against off it at every size, back to back and with `--pause 200`:
 
 ```bash

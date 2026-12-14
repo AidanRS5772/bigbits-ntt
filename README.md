@@ -466,7 +466,7 @@ every one in the table but `cut_light`, `line`, `device_group` and `device_nativ
 
 | Fields | What they are |
 |---|---|
-| `pool_from` | The work from which a call runs on rayon's pool, in the points its transforms go over (a transform of n points is n, a convolution 3 n, a square 2 n, a product its primes' convolutions together, a spectrum's term a fraction of its primes' points, a plan's tables built in lent memory a fraction of their roots). `None`, which the one-thread preset has: never. |
+| `pool_from` | The work from which a call runs on rayon's pool, in the points its transforms go over (a transform of n points is n, a convolution 3 n, a square 2 n, a 30-bit product its primes' convolutions plus 3/8 of a forward transform for its multi-prime CRT pass, a spectrum's term a fraction of its primes' points, a plan's tables built in lent memory a fraction of their roots). Past the floor, active worker count graduates with `work / floor` up to the pool width. `None`, which the one-thread preset has: never. |
 | `pool_from64` | The same for the 60-bit tier's calls, in its points. A 60-bit point is about three times the work, so this is the lower of the two. |
 | `split_from` | In a call that is on the pool, the points from which a block of one transform is split into pieces that run side by side. (Whole transforms need no number: on the pool a product's primes run side by side, and so do a convolution's two forward transforms.) |
 | `wide` | Coefficients from which a `Product` takes the 60-bit tier where the pool of 30-bit primes would also reach (`None`: only past its reach). Its tables are twice the pool's. |
@@ -525,12 +525,13 @@ Two things about the pool are yours and are worth more than any field of a tunin
   (`ThreadPoolBuilder::use_current_thread`, or any call made from inside a task) runs the
   call where it is.
 
-The M1's rows put `pool_from` at a convolution of 10,240 points on two threads, 16,384 on four
-and 32,768 on eight (45, 73 and 156 microseconds on one thread). From that floor a convolution
-takes 0.75 to 0.78 of its time on one thread with the calls back to back and 0.88 to 0.95 with
-200 microseconds between them; from 262,144 points it gains 1.8 to 1.9 times on two threads,
-3.2 to 3.5 on four and 3.2 to 3.8 on eight, and a product of 32,768 limbs an operand 1.9, 3.3
-and 3.3 times. Nothing a plan does reads slower than on one thread in any way of calling.
+The M1's rows put `pool_from` at 36,864 on two threads, 49,152 on four and 96,000 on eight (a
+single-prime convolution of 12,288, 16,384 and 32,768 points, or a 30-bit product square from 4,096
+limbs on eight threads), and `pool_from64` at 19,200, 27,648 and 64,512. From that floor a
+convolution takes 0.72 to 0.79 of its time on one thread with the calls back to back and 0.89 to
+0.96 with 200 microseconds between them; from 262,144 points it gains 1.8 to 1.9 times on two
+threads, 3.2 to 3.5 on four and 3.2 to 3.8 on eight, and a product of 32,768 limbs an operand 1.9,
+3.3 and 3.3 times. Nothing a plan does reads slower than on one thread in any way of calling.
 
 The i7's rows (x86-64) put it higher: at a convolution of 36,864 points on two threads, 27,648 on
 four and six and 32,768 on twelve (about 290, 210 and 250 microseconds on one thread). Just over
@@ -583,9 +584,13 @@ On an M1, through Metal:
 - **Against one thread** the GPU is faster from about 24,576 limbs an operand, which is the
   value above. From 262,144 limbs it takes about a quarter of the time: 19.5 ms for a product
   of 2^20 limbs an operand, against 86.
-- **Against all eight cores** it is faster from about 393,216 limbs an operand
-  (`with_device_from(Some(786_431))`), taking 13 to 35% less time from there to 4M limbs; under
-  that the cores are the faster.
+- **Against all eight cores (intermittent calls)** it is faster from about 393,216 limbs an operand
+  (`with_device_from(Some(786_431))`), where Metal DVFS ramp-up after idle pauses is amortized,
+  taking 13 to 35% less time from there to 4M limbs; under that the cores are the faster.
+- **Against all eight cores (sustained batches)** once the GPU stays hot (81–92% device
+  utilization without idle gaps), it crosses earlier, at about 131,072 to 196,608 limbs an operand
+  (`with_device_from(Some(262_143))` to `Some(393_215)`), taking 20 to 38% less time at 262K to
+  1M limbs.
 - **The 60-bit tier on the device** takes a fifth of one thread's time on that tier, and 0.63
   to 0.76 of all eight cores' from 262,144 limbs an operand.
 

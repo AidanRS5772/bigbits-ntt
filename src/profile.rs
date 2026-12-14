@@ -147,11 +147,11 @@ fn profile_phases() {
             let tw = dyn_ntt_table32::<P1>(n);
             let (mut res, mut second) = (vec![0u32; n], vec![0u32; n]);
             let per = |t: f64| t / n as f64;
-            let t_load = per(best(|| load32::<P1>(black_box(&a), &mut res, usize::MAX)));
-            load32::<P1>(&b, &mut second, usize::MAX);
+            let t_load = per(best(|| load32::<P1>(black_box(&a), &mut res, usize::MAX, 1)));
+            load32::<P1>(&b, &mut second, usize::MAX, 1);
             let t_fwd = per(best(|| transform32::<P1, NTTForward>(black_box(&mut res), &tw, &SERIAL)));
             transform32::<P1, NTTForward>(&mut second, &tw, &SERIAL);
-            let t_pw = per(best(|| pointwise32::<P1, Off>(black_box(&mut res), Some(&second), usize::MAX)));
+            let t_pw = per(best(|| pointwise32::<P1, Off>(black_box(&mut res), Some(&second), usize::MAX, 1)));
             let t_bwd = per(best(|| transform32::<P1, NTTBackward>(black_box(&mut res), &tw, &SERIAL)));
             let t_whole = per(best(|| ntt_convolution32::<P1>(black_box(&a), &b, &mut res, &tw, &mut second, &SERIAL)));
             let t_sqr = per(best(|| ntt_sqr_convolution32::<P1>(black_box(&a), &mut res, &tw, &SERIAL)));
@@ -1035,13 +1035,13 @@ fn profile_passes64() {
         }
         let src = limbs(n, 1);
         for (name, takes) in [("load, under 4p", 4), ("load, under 2p", 2)] {
-            let serial = best(|| load64::<Q1>(black_box(&src), &mut x, takes, usize::MAX));
-            let pool = best(|| load64::<Q1>(black_box(&src), &mut x, takes, grain));
+            let serial = best(|| load64::<Q1>(black_box(&src), &mut x, takes, usize::MAX, 1));
+            let pool = best(|| load64::<Q1>(black_box(&src), &mut x, takes, grain, usize::MAX));
             report(name, serial, pool);
         }
         let b: Vec<u64> = limbs(n, 2).iter().map(|&l| l % (2 * Q1::P)).collect();
-        let serial = best(|| pointwise64::<Q1>(black_box(&mut x), Some(&b), usize::MAX));
-        let pool = best(|| pointwise64::<Q1>(black_box(&mut x), Some(&b), grain));
+        let serial = best(|| pointwise64::<Q1>(black_box(&mut x), Some(&b), usize::MAX, 1));
+        let pool = best(|| pointwise64::<Q1>(black_box(&mut x), Some(&b), grain, usize::MAX));
         report("pointwise", serial, pool);
         let serial = best(|| black_box(&mut x).fill(0));
         report("zero fill", serial, f64::NAN);
