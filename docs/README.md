@@ -18,6 +18,8 @@ code, and points here for the detail.
   this machine's habits.
 - `tuning.md`: `Tuning` and its rules, the presets, how the tuner settles a field, the cost table
   and the pool.
+- `gcp-avx512-gpu.md`: GCP VM setup (`scripts/gcp-setup.sh`) and combined AVX-512 + NVIDIA Vulkan
+  GPU correctness, benchmark, and GPU utilization runs (`scripts/avx512-gpu-bench.sh`).
 
 **`plans/`**: work not done.
 
