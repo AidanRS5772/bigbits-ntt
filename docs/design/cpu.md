@@ -572,19 +572,17 @@ primes' convolutions, and building a plan's lent tables their roots over `TABLES
 it the call runs on rayon's pool: taken there once from a thread outside it, or run in place from
 one of its threads, with a crate-private graduated worker budget (`pool_budget_for` in `lib.rs`).
 
-`pool_budget_for` scales logical workers from `work / floor` (`(work * 4) / floor`, clamped to
-`[2, pool_threads()]`, promoting to `usize::MAX` for full-pool work-stealing once saturated). On
-homogeneous wide pools (8–64+ cores), this opens at 4 workers near the floor and scales smoothly
-with work without waking idle threads; sub-pool budgets partition proportionally across prime
-fan-out (`primes32`, `primes32_sqr`, `join3`), transform block splits (`each_block`, `core_halves`),
-and linear stretches (`halves`, `each_stretch`, `each_facing`, `carry_stretches`), stopping once
-`budget <= 1` so outer prime concurrency is preferred before inner splits. On heterogeneous CPUs
-(detected once with zero heap via `fast_cores()`: macOS `sysctlbyname` `hw.nperflevels` /
-`hw.perflevel0.logicalcpu`, x86-64 CPUID leaf `0x07` EDX[15] `HYBRID` plus Linux
-`/sys/devices/cpu_core/cpus`, and Linux ARM `cpu_capacity`), pools wider than `fast_cores()`
-multiply the task budget by `STEAL_OVER = 4` (promoting to `usize::MAX` once `tasks >= 2 * pool`,
-matching `bigbits-fft/src/par.rs`) so slow E/LITTLE cores never stall fast cores with large
-indivisible quarters while still capping very wide (16–32+ thread) hybrid pools.
+`pool_budget_for` scales logical workers from `work / floor` (`(work * 6) / floor`, clamped to
+`[2, pool_threads()]`) and multiplies by `STEAL_OVER = 4`, promoting to `usize::MAX` for full-pool
+work-stealing once `w >= pool` or `tasks >= 2 * pool`. Opening at `6 * 4 = 24` stealable tasks
+divides evenly across both 3-prime (`(8, 8, 8)`) and 6-prime (`(4, 4, 4, 4, 4, 4)`) plans as well
+as 2-way convolution pairs, promoting `2–12`-thread pools (homogeneous SMT and heterogeneous P+E
+alike) to full work-stealing right at `1× floor` while still bounding wide `16–64+`-thread servers
+smoothly with work without waking idle threads or requiring platform-specific topology probing.
+Sub-pool budgets partition proportionally across prime fan-out (`primes32`, `primes32_sqr`,
+`join3`), transform block splits (`each_block`, `core_halves`), and linear stretches (`halves`,
+`each_stretch`, `each_facing`, `carry_stretches`), stopping once `budget <= 1` so outer prime
+concurrency is preferred before inner splits.
 
 Rayon is the `std` feature's. A build without it has no pool: `placed` runs every call where it
 is with the tuning it was given, so nothing below it splits, and `join` runs its two sides in
@@ -619,11 +617,13 @@ for 2 / 4 / 8 threads, eliminating the 4,096-limb `Product::sqr` `4t → 8t` ser
 while keeping every work kind free of regressions against one thread.
 
 On the i7 (six cores, twelve threads, all alike) the floors are higher and nearly flat across
-widths: 110,592 points of work on two threads and 82,944 to 98,304 on four, six and twelve,
-against the M1's 36,864 to 96,000. With the calls apart, the M1's pool gains from about a 12,000
-to 32,000-point convolution, where the i7's needs one of 27,000 to 37,000 points, about 200 to 290
-microseconds on one thread: its sleeping threads are slower to wake. Over the floor it gains more,
-having more cores: a convolution of 262,144 points 1.7 times on two threads, 3.1 to 3.4 on four,
-3.3 to 4.0 on six and 3.8 to 4.3 on twelve (both ways of calling). Twelve threads are level with
-six or a little ahead from there, and they split blocks from 8,192 points where the others split
-from 4,096. A reordering gains less than its time says (`REORDER_WORK`, `guides/tuning.md`).
+widths: `pool_from` sits at 73,728 points of work on two, four and twelve threads and 61,440 on
+six, and `pool_from64` at 25,920 on two, four and six threads and 30,720 on twelve (against the
+M1's 36,864 to 96,000 / 19,200 to 64,512). With the calls apart, the M1's pool gains from about a
+12,000 to 32,000-point convolution, where the i7's gains from a 20,480 to 24,576-point convolution,
+about 300 to 350 microseconds on one thread at base clock: its sleeping threads are slower to wake.
+Over the floor it gains more, having more cores: a 30-bit convolution of 262,144 points gains 1.8
+times on two threads, 3.1 to 3.4 on four, 4.0 to 4.3 on six and 4.5 to 4.9 on twelve (both ways of
+calling, and up to 5.6 times on 60-bit). Twelve threads lead six cleanly from medium sizes up, and
+they split blocks from 8,192 points where the others split from 4,096. A reordering gains less than
+its time says (`REORDER_WORK`, `guides/tuning.md`).

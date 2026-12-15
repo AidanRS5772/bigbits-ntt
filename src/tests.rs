@@ -6680,63 +6680,47 @@ fn test_one_thread_pool_stays_off_pool() {
 
 #[test]
 fn test_graduated_pool_budget_and_bit_identity() {
-    use super::{fast_cores, parse_cpu_list_count, parse_decimal_u32, pool_budget_for, pool_budget_for_topology, split_budget_raw};
+    use super::{pool_budget_for, split_budget_raw};
 
-    // Linux sysfs parsers (stack-only, zero-heap).
-    assert_eq!(parse_decimal_u32(b"1024\n"), Some(1024));
-    assert_eq!(parse_decimal_u32(b"  512 "), Some(512));
-    assert_eq!(parse_decimal_u32(b""), None);
-    assert_eq!(parse_decimal_u32(b"abc"), None);
-    assert_eq!(parse_cpu_list_count(b"0-15\n"), 16);
-    assert_eq!(parse_cpu_list_count(b"0-7,16-23\n"), 16);
-    assert_eq!(parse_cpu_list_count(b"0,2,4,6"), 4);
-    assert_eq!(parse_cpu_list_count(b""), 0);
-
-    // Host fast-core probe is positive and stable; Apple Silicon uses 128 B lines, others 64 B.
-    let fast = fast_cores();
-    assert!(fast >= 1 && fast == fast_cores());
-    assert_eq!(pool_budget_for(Some(100), 100, 8), pool_budget_for_topology(Some(100), 100, 8, fast));
+    // Apple Silicon uses 128 B lines, others 64 B.
     if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
         assert_eq!(Tuning::preset(1).line(), 128);
     } else {
         assert_eq!(Tuning::preset(1).line(), 64);
     }
 
-    // Homogeneous topology (`fast_cores = usize::MAX`): strict graduated cap 4..pool_max.
-    assert_eq!(pool_budget_for_topology(None, 1_000_000, 8, usize::MAX), 1);
-    assert_eq!(pool_budget_for_topology(Some(100), 99, 8, usize::MAX), 1);
-    assert_eq!(pool_budget_for_topology(Some(100), 100, 1, usize::MAX), 1);
-    assert_eq!(pool_budget_for_topology(Some(0), 1, 8, usize::MAX), usize::MAX);
-    assert_eq!(pool_budget_for_topology(Some(100), 100, 2, usize::MAX), usize::MAX);
-    assert_eq!(pool_budget_for_topology(Some(100), 100, 4, usize::MAX), usize::MAX);
-    assert_eq!(pool_budget_for_topology(Some(100), 100, 8, usize::MAX), 4);
-    assert_eq!(pool_budget_for_topology(Some(100), 150, 8, usize::MAX), 6);
-    assert_eq!(pool_budget_for_topology(Some(100), 200, 8, usize::MAX), usize::MAX);
-    assert_eq!(pool_budget_for_topology(Some(100), 100, 12, usize::MAX), 4);
-    assert_eq!(pool_budget_for_topology(Some(100), 150, 12, usize::MAX), 6);
-    assert_eq!(pool_budget_for_topology(Some(100), 300, 12, usize::MAX), usize::MAX);
-    assert_eq!(pool_budget_for_topology(Some(100), 100, 64, usize::MAX), 4);
-    assert_eq!(pool_budget_for_topology(Some(100), 200, 64, usize::MAX), 8);
-    assert_eq!(pool_budget_for_topology(Some(100), 400, 64, usize::MAX), 16);
-    assert_eq!(pool_budget_for_topology(Some(100), 1600, 64, usize::MAX), usize::MAX);
-
-    // Heterogeneous topologies (`fast_cores = 4` like M1, `8` like M1 Max, `16` like i9-13900K):
-    // pools within `fast_cores` stay strictly graduated; wider pools over-decompose (`STEAL_OVER = 4`).
-    assert_eq!(pool_budget_for_topology(Some(100), 100, 8, 4), usize::MAX);
-    assert_eq!(pool_budget_for_topology(Some(100), 100, 8, 8), 4);
-    assert_eq!(pool_budget_for_topology(Some(100), 100, 16, 4), 16);
-    assert_eq!(pool_budget_for_topology(Some(100), 200, 16, 4), usize::MAX);
-    assert_eq!(pool_budget_for_topology(Some(100), 100, 24, 16), 16);
-    assert_eq!(pool_budget_for_topology(Some(100), 200, 24, 16), 32);
-    assert_eq!(pool_budget_for_topology(Some(100), 300, 24, 16), usize::MAX);
-    assert_eq!(pool_budget_for_topology(Some(100), 100, 32, 16), 16);
-    assert_eq!(pool_budget_for_topology(Some(100), 200, 32, 16), 32);
-    assert_eq!(pool_budget_for_topology(Some(100), 400, 32, 16), usize::MAX);
+    // Graduated task budgets: `1` below floor or on a 1-thread pool, `24` balanced stealable tasks
+    // at `1x floor` (`(work * 6) / floor * 4`), promoting to `usize::MAX` once `tasks >= 2 * pool`
+    // (immediately at `1x floor` for 2–12t pools; smoothly graduated on 16–64+t pools).
+    assert_eq!(pool_budget_for(None, 1_000_000, 8), 1);
+    assert_eq!(pool_budget_for(Some(100), 99, 8), 1);
+    assert_eq!(pool_budget_for(Some(100), 100, 1), 1);
+    assert_eq!(pool_budget_for(Some(0), 1, 8), usize::MAX);
+    assert_eq!(pool_budget_for(Some(100), 100, 2), usize::MAX);
+    assert_eq!(pool_budget_for(Some(100), 100, 4), usize::MAX);
+    assert_eq!(pool_budget_for(Some(100), 100, 6), usize::MAX);
+    assert_eq!(pool_budget_for(Some(100), 100, 8), usize::MAX);
+    assert_eq!(pool_budget_for(Some(100), 100, 12), usize::MAX);
+    assert_eq!(pool_budget_for(Some(100), 100, 16), 24);
+    assert_eq!(pool_budget_for(Some(100), 120, 16), 28);
+    assert_eq!(pool_budget_for(Some(100), 134, 16), usize::MAX);
+    assert_eq!(pool_budget_for(Some(100), 100, 24), 24);
+    assert_eq!(pool_budget_for(Some(100), 150, 24), 36);
+    assert_eq!(pool_budget_for(Some(100), 200, 24), usize::MAX);
+    assert_eq!(pool_budget_for(Some(100), 100, 32), 24);
+    assert_eq!(pool_budget_for(Some(100), 200, 32), 48);
+    assert_eq!(pool_budget_for(Some(100), 267, 32), usize::MAX);
+    assert_eq!(pool_budget_for(Some(100), 100, 64), 24);
+    assert_eq!(pool_budget_for(Some(100), 200, 64), 48);
+    assert_eq!(pool_budget_for(Some(100), 400, 64), 96);
+    assert_eq!(pool_budget_for(Some(100), 534, 64), usize::MAX);
 
     // Budget splitting conserves sub-pool budgets and keeps full-pool (`usize::MAX`) unbounded.
     assert_eq!(split_budget_raw(1, 2, 3), (1, 1));
     assert_eq!(split_budget_raw(usize::MAX, 2, 3), (usize::MAX, usize::MAX));
-    for budget in 2..=16usize {
+    assert_eq!(split_budget_raw(24, 1, 2), (8, 16));
+    assert_eq!(split_budget_raw(24, 1, 1), (12, 12));
+    for budget in 2..=24usize {
         for (wl, wr) in [(1usize, 1usize), (1, 2), (2, 3), (3, 5), (4, 1)] {
             let (l, r) = split_budget_raw(budget, wl, wr);
             assert!(l >= 1 && r >= 1 && l + r == budget, "budget={budget} ({wl},{wr}) -> ({l},{r})");

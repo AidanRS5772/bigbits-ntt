@@ -255,12 +255,11 @@ never freed (80 bytes a limb of the largest operand on the 30-bit tier, 96 on th
   spectrum's term its points over `SHIFTED32`/`PLAIN32` or `SHIFTED64`/`PLAIN64`, a plan's lent
   tables their roots over `TABLES32`/`TABLES64`) against its tier's floor (`pool_from`,
   `pool_from64`). Under it the call runs where it is and nothing splits (`pool_budget = 1`); over
-  it `pool_budget_for` assigns a crate-private graduated worker budget (`(work * 4) / floor`,
-  capped at the pool width and promoting to `usize::MAX` for full-pool work-stealing once saturated;
-  on heterogeneous CPUs with `pool > fast_cores()` — detected once with zero heap via macOS
-  `sysctlbyname`, x86-64 CPUID `HYBRID` + Linux `/sys/devices/cpu_core/cpus`, or Linux ARM
-  `cpu_capacity` — multiplied by `STEAL_OVER = 4` so slow E/LITTLE cores never stall fast cores on
-  indivisible quarters) and runs the call on the pool.
+  it `pool_budget_for` assigns a crate-private graduated task budget (`((work * 6) / floor) * STEAL_OVER`
+  with `STEAL_OVER = 4`, opening at 24 balanced stealable tasks divisible by 3 and 6 primes, promoting
+  to `usize::MAX` for full-pool work-stealing once `w >= pool` or `tasks >= 2 * pool` — immediate
+  `usize::MAX` on `2–12`-thread pools and graduated on `16–64+`-thread servers) and runs the call on
+  the pool.
 - **A new kind of call needs its count measured**, not assumed (`docs/guides/tuning.md`).
 - **No threshold that is right only in a tight loop**: one high floor, and smaller work is the
   caller's to spread (the user's decision, replacing ten gates).

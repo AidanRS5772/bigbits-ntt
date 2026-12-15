@@ -870,254 +870,22 @@ pub(crate) const fn split_budget_raw(budget: usize, w_left: usize, w_right: usiz
     (left, budget - left)
 }
 
-// Over-decomposition factor on heterogeneous (P+E / big.LITTLE) pools (matching
-// `bigbits-fft/src/par.rs`): capping a call to 4–7 indivisible tasks lets a slow E-core grab a
-// large chunk and stall the fast P-cores, whereas multiplying the task budget by `STEAL_OVER = 4`
-// keeps chunks stealable while still capping wide heterogeneous pools (16–24+ threads).
+// Over-decomposition factor for graduated sub-pool budgets: multiplying the worker target
+// `(work * 6) / floor` by `STEAL_OVER = 4` opens every pool at 24 evenly divisible tasks
+// (`(4,4,4,4,4,4)` across 6 30-bit primes, `(8,8,8)` across 3 60-bit primes, `(12,12)` across
+// transform halves), preventing slow E/LITTLE cores or SMT siblings from stalling fast cores on
+// coarse indivisible chunks and eliminating prime-split imbalance. Promoting to `usize::MAX` at
+// `tasks >= 2 * pool_max` authorizes full-pool work-stealing immediately at `1x floor` for pools up
+// to 12 threads while smoothly graduating wide (16–64+ thread) pools from 24 tasks upward.
 #[cfg(feature = "std")]
 const STEAL_OVER: usize = 4;
 
-// Number of fast (P-core) hardware threads on heterogeneous CPUs, or `usize::MAX` on homogeneous
-// machines. Cached once in an atomic with zero heap allocations:
-// - macOS (`aarch64` & `x86_64`): `sysctlbyname` (`hw.nperflevels`, `hw.perflevel0.logicalcpu`).
-// - x86-64 (non-macOS): CPUID leaf `0x07` EDX bit 15 (`HYBRID`); on Linux counts P-core threads
-//   from `/sys/devices/cpu_core/cpus`, else defaults conservatively to `4`.
-// - Linux non-x86-64 (e.g. ARM big.LITTLE): scans `/sys/devices/system/cpu/cpu{i}/cpu_capacity`.
-// - Other / `wasm32`: `usize::MAX` (homogeneous).
+// Graduated task budget for `work` against `floor` on a pool of `pool_max` threads: `1` when below
+// floor or on a 1-thread pool, `usize::MAX` once `floor == 0` or the graduated task count reaches
+// `2 * pool_max` (authorizing full-pool work-stealing), and `24..` in between on wide pools.
 #[cfg(feature = "std")]
 #[inline(always)]
-pub(crate) fn fast_cores() -> usize {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        use core::sync::atomic::{AtomicUsize, Ordering};
-        static CACHED: AtomicUsize = AtomicUsize::new(0);
-        let v = CACHED.load(Ordering::Relaxed);
-        if v != 0 {
-            return v;
-        }
-        let detected = detect_fast_cores();
-        CACHED.store(detected, Ordering::Relaxed);
-        detected
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        usize::MAX
-    }
-}
-
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-#[cold]
-#[inline(never)]
-fn detect_fast_cores() -> usize {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(levels) = macos_sysctl_u32(c"hw.nperflevels") {
-            if levels >= 2 {
-                let fast = macos_sysctl_u32(c"hw.perflevel0.logicalcpu")
-                    .or_else(|| macos_sysctl_u32(c"hw.perflevel0.physicalcpu"))
-                    .unwrap_or(4) as usize;
-                return fast.clamp(1, usize::MAX - 1);
-            }
-            return usize::MAX;
-        }
-        if cfg!(target_arch = "aarch64") { 4 } else { usize::MAX }
-    }
-    #[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
-    {
-        if x86_64_is_hybrid() {
-            #[cfg(target_os = "linux")]
-            if let Some(n) = linux_x86_pcore_threads() {
-                return n.clamp(1, usize::MAX - 1);
-            }
-            return 4;
-        }
-        usize::MAX
-    }
-    #[cfg(all(not(target_os = "macos"), not(target_arch = "x86_64"), target_os = "linux"))]
-    {
-        linux_arm_fast_cores()
-    }
-    #[cfg(all(not(target_os = "macos"), not(target_arch = "x86_64"), not(target_os = "linux")))]
-    {
-        usize::MAX
-    }
-}
-
-#[cfg(all(feature = "std", target_os = "macos"))]
-fn macos_sysctl_u32(name: &core::ffi::CStr) -> Option<u32> {
-    extern "C" {
-        fn sysctlbyname(
-            name: *const core::ffi::c_char,
-            oldp: *mut core::ffi::c_void,
-            oldlenp: *mut usize,
-            newp: *const core::ffi::c_void,
-            newlen: usize,
-        ) -> core::ffi::c_int;
-    }
-    let mut val: u32 = 0;
-    let mut len = core::mem::size_of::<u32>();
-    // SAFETY: `name` is NUL-terminated; `oldp` points to `len` writable bytes; `newp` is null.
-    let rc = unsafe { sysctlbyname(name.as_ptr(), (&mut val as *mut u32).cast(), &mut len, core::ptr::null(), 0) };
-    if rc == 0 && len == core::mem::size_of::<u32>() {
-        Some(val)
-    } else {
-        None
-    }
-}
-
-#[cfg(all(feature = "std", not(target_os = "macos"), target_arch = "x86_64"))]
-#[allow(unused_unsafe)]
-fn x86_64_is_hybrid() -> bool {
-    if cfg!(target_env = "sgx") {
-        return false;
-    }
-    use core::arch::x86_64::{__cpuid, __cpuid_count};
-    // SAFETY: every x86-64 CPU supports CPUID; subleaf (7, 0) exists whenever leaf 0 EAX >= 7.
-    let most = unsafe { __cpuid(0).eax };
-    if most < 7 {
-        return false;
-    }
-    let edx = unsafe { __cpuid_count(7, 0).edx };
-    edx & (1 << 15) != 0
-}
-
-#[cfg(all(feature = "std", target_os = "linux", not(target_arch = "wasm32")))]
-fn read_sysfs_stack(path_nul: &[u8], buf: &mut [u8]) -> Option<usize> {
-    extern "C" {
-        fn open(path: *const core::ffi::c_char, oflag: core::ffi::c_int, ...) -> core::ffi::c_int;
-        fn read(fd: core::ffi::c_int, buf: *mut core::ffi::c_void, count: usize) -> isize;
-        fn close(fd: core::ffi::c_int) -> core::ffi::c_int;
-    }
-    debug_assert!(path_nul.last() == Some(&0));
-    // SAFETY: `path_nul` is NUL-terminated; `O_RDONLY == 0` on Linux; `buf` is valid for `buf.len()`.
-    let fd = unsafe { open(path_nul.as_ptr().cast(), 0) };
-    if fd < 0 {
-        return None;
-    }
-    let n = unsafe { read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-    unsafe { close(fd) };
-    if n > 0 { Some(n as usize) } else { None }
-}
-
-#[cfg(any(
-    all(test, feature = "std"),
-    all(feature = "std", target_os = "linux", not(target_arch = "x86_64"), not(target_arch = "wasm32"))
-))]
-pub(crate) fn parse_decimal_u32(bytes: &[u8]) -> Option<u32> {
-    let mut val: u32 = 0;
-    let mut any = false;
-    for &b in bytes {
-        if b.is_ascii_digit() {
-            val = val.checked_mul(10)?.checked_add((b - b'0') as u32)?;
-            any = true;
-        } else if any || !b.is_ascii_whitespace() {
-            break;
-        }
-    }
-    any.then_some(val)
-}
-
-#[cfg(any(all(test, feature = "std"), all(feature = "std", target_os = "linux", target_arch = "x86_64")))]
-pub(crate) fn parse_cpu_list_count(bytes: &[u8]) -> usize {
-    let mut total = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
-            i += 1;
-        }
-        if i >= bytes.len() || !bytes[i].is_ascii_digit() {
-            break;
-        }
-        let mut a = 0usize;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            a = a.saturating_mul(10).saturating_add((bytes[i] - b'0') as usize);
-            i += 1;
-        }
-        if i < bytes.len() && bytes[i] == b'-' {
-            i += 1;
-            let mut b = 0usize;
-            let mut has_b = false;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                b = b.saturating_mul(10).saturating_add((bytes[i] - b'0') as usize);
-                i += 1;
-                has_b = true;
-            }
-            if has_b && b >= a {
-                total = total.saturating_add(b - a + 1);
-            }
-        } else {
-            total = total.saturating_add(1);
-        }
-    }
-    total
-}
-
-#[cfg(all(feature = "std", target_os = "linux", target_arch = "x86_64"))]
-fn linux_x86_pcore_threads() -> Option<usize> {
-    let mut buf = [0u8; 128];
-    let n = read_sysfs_stack(b"/sys/devices/cpu_core/cpus\0", &mut buf)?;
-    let count = parse_cpu_list_count(&buf[..n]);
-    (count > 0).then_some(count)
-}
-
-#[cfg(all(feature = "std", target_os = "linux", not(target_arch = "x86_64"), not(target_arch = "wasm32")))]
-fn linux_arm_fast_cores() -> usize {
-    const MAX_SCAN: usize = 64;
-    let mut caps = [0u32; MAX_SCAN];
-    let mut seen = 0usize;
-    let mut min_cap = u32::MAX;
-    let mut max_cap = 0u32;
-    let mut missing_run = 0usize;
-    let mut path = [0u8; 64];
-    let prefix = b"/sys/devices/system/cpu/cpu";
-    let suffix = b"/cpu_capacity\0";
-    path[..prefix.len()].copy_from_slice(prefix);
-    let mut val_buf = [0u8; 32];
-    for cpu in 0..MAX_SCAN {
-        let mut pos = prefix.len();
-        if cpu >= 10 {
-            path[pos] = b'0' + (cpu / 10) as u8;
-            pos += 1;
-        }
-        path[pos] = b'0' + (cpu % 10) as u8;
-        pos += 1;
-        path[pos..pos + suffix.len()].copy_from_slice(suffix);
-        let len = pos + suffix.len();
-        if let Some(n) = read_sysfs_stack(&path[..len], &mut val_buf) {
-            if let Some(cap) = parse_decimal_u32(&val_buf[..n]) {
-                if cap > 0 {
-                    caps[seen] = cap;
-                    seen += 1;
-                    min_cap = min_cap.min(cap);
-                    max_cap = max_cap.max(cap);
-                    missing_run = 0;
-                    continue;
-                }
-            }
-        }
-        missing_run += 1;
-        if cpu >= 8 && missing_run >= 4 {
-            break;
-        }
-    }
-    if seen >= 2 && (min_cap as u64) * 5 < (max_cap as u64) * 4 {
-        let fast = caps[..seen].iter().filter(|&&c| (c as u64) * 4 >= (max_cap as u64) * 3).count();
-        fast.clamp(1, usize::MAX - 1)
-    } else {
-        usize::MAX
-    }
-}
-
-// Graduated worker budget for `work` against `floor` on a pool of `pool_max` threads given the
-// host's `fast_cores` (`usize::MAX` for homogeneous CPUs): `1` when below floor or on a 1-thread
-// pool, `usize::MAX` once `floor == 0` or the graduated count saturates the pool (authorizing
-// full-pool work-stealing), and `2..` in between.
-// Because `pool_from`/`pool_from64` are already ~100–250 us of work (~4 workers' worth), `1x floor`
-// opens at 4 workers and scales linearly (`(work * 4) / floor`), saturating 2–4 core pools right at
-// the floor while graduating wide (8–64+ thread) pools smoothly without thread stampedes.
-#[cfg(feature = "std")]
-#[inline(always)]
-pub(crate) const fn pool_budget_for_topology(floor: Option<usize>, work: usize, pool_max: usize, fast_cores: usize) -> usize {
+pub(crate) const fn pool_budget_for(floor: Option<usize>, work: usize, pool_max: usize) -> usize {
     let Some(floor) = floor else {
         return 1;
     };
@@ -1127,7 +895,7 @@ pub(crate) const fn pool_budget_for_topology(floor: Option<usize>, work: usize, 
     if floor == 0 {
         return usize::MAX;
     }
-    let scaled = (work as u128).saturating_mul(4) / (floor as u128);
+    let scaled = (work as u128).saturating_mul(6) / (floor as u128);
     let w = if scaled > pool_max as u128 {
         pool_max
     } else if scaled < 2 {
@@ -1138,22 +906,12 @@ pub(crate) const fn pool_budget_for_topology(floor: Option<usize>, work: usize, 
     if w >= pool_max {
         return usize::MAX;
     }
-    if pool_max > fast_cores {
-        let tasks = w.saturating_mul(STEAL_OVER);
-        if tasks >= pool_max.saturating_mul(2) {
-            usize::MAX
-        } else {
-            tasks
-        }
+    let tasks = w.saturating_mul(STEAL_OVER);
+    if tasks >= pool_max.saturating_mul(2) {
+        usize::MAX
     } else {
-        w
+        tasks
     }
-}
-
-#[cfg(feature = "std")]
-#[inline(always)]
-pub(crate) fn pool_budget_for(floor: Option<usize>, work: usize, pool_max: usize) -> usize {
-    pool_budget_for_topology(floor, work, pool_max, fast_cores())
 }
 
 // Under `floor` the call runs where it is, unsplit; over it, placed on the pool (taken there once

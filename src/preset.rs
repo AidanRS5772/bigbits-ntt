@@ -148,16 +148,17 @@ mod x86_64 {
         .with_cut_crt(Cut { least: 1 << 10, count: 4 })
         .with_cut_last(Cut { least: 1 << 13, count: 8 });
 
-    // Each floor is the highest of three or four readings. `trip` pays from four threads here, from
-    // blocks of 2^20 points (`docs/design/cpu.md` 3.9); on the M1 nowhere. `wide` is the 60-bit tier,
-    // with that trip, where it wins by 5%: on one thread at no size the pool reaches (level at 2^23
-    // limbs).
+    // Each floor is the higher of two `tune --only pool` readings under graduated `pool_budget_for`
+    // and 30-bit CRT work accounting, nudged up where cold `product`/`order` calls needed clearance
+    // (2026-12-14). `trip` pays from four threads here, from blocks of 2^20 points
+    // (`docs/design/cpu.md` 3.9); on the M1 nowhere. `wide` is the 60-bit tier, with that trip,
+    // where it wins by 5%: on one thread at no size the pool reaches (level at 2^23 limbs).
     pub(crate) const PRESETS: &[(usize, Tuning)] = &[
         (1, BASE),
-        (2, BASE.with_pool_from(Some(110592)).with_pool_from64(Some(32256)).with_wide(Some(16777215)).with_cut_light(Cut { least: 1 << 10, count: 8 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 10, count: 8 })),
-        (4, CUTS.with_pool_from(Some(82944)).with_pool_from64(Some(30720)).with_wide(Some(8388607)).with_trip(Some(1 << 20))),
-        (6, CUTS.with_pool_from(Some(82944)).with_pool_from64(Some(32256)).with_wide(Some(4194303)).with_trip(Some(1 << 20))),
-        (12, CUTS.with_pool_from(Some(98304)).with_pool_from64(Some(46080)).with_wide(Some(4194303)).with_trip(Some(1 << 20)).with_split_from(Some(1 << 13))),
+        (2, BASE.with_pool_from(Some(73728)).with_pool_from64(Some(25920)).with_wide(Some(16777215)).with_cut_light(Cut { least: 1 << 10, count: 8 }).with_cut_crt(Cut { least: 1 << 10, count: 4 }).with_cut_last(Cut { least: 1 << 10, count: 8 })),
+        (4, CUTS.with_pool_from(Some(73728)).with_pool_from64(Some(25920)).with_wide(Some(8388607)).with_trip(Some(1 << 20))),
+        (6, CUTS.with_pool_from(Some(61440)).with_pool_from64(Some(25920)).with_wide(Some(4194303)).with_trip(Some(1 << 20))),
+        (12, CUTS.with_pool_from(Some(73728)).with_pool_from64(Some(30720)).with_wide(Some(4194303)).with_trip(Some(1 << 20)).with_split_from(Some(1 << 13))),
     ];
 
     // The least of five runs of `profile_costs`.

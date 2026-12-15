@@ -533,12 +533,14 @@ convolution takes 0.72 to 0.79 of its time on one thread with the calls back to 
 threads, 3.2 to 3.5 on four and 3.2 to 3.8 on eight, and a product of 32,768 limbs an operand 1.9,
 3.3 and 3.3 times. Nothing a plan does reads slower than on one thread in any way of calling.
 
-The i7's rows (x86-64) put it higher: at a convolution of 36,864 points on two threads, 27,648 on
-four and six and 32,768 on twelve (about 290, 210 and 250 microseconds on one thread). Just over
-that floor a convolution takes 0.36 to 0.69 of its time on one thread with the calls back to back
-and 0.75 to 0.87 with 200 microseconds between them; from 262,144 points it gains 1.7 times on
-two threads, 3.1 to 3.4 on four, 3.3 to 4.0 on six and 3.8 to 4.3 on twelve, and a product of
-32,768 limbs an operand 1.8, 2.9 to 3.3, 3.5 to 3.9 and 3.7 to 4.2 times.
+The i7's rows (x86-64) put `pool_from` at 73,728 on two, four and twelve threads and 61,440 on six
+(a single-prime 30-bit convolution of 24,576 and 20,480 points, about 300 to 350 microseconds on
+one thread at base clock), and `pool_from64` at 25,920 on two, four and six threads and 30,720 on
+twelve. Just over that floor a convolution takes 0.47 to 0.72 of its time on one thread with the
+calls back to back and 0.65 to 1.00 with 200 microseconds between them; from 262,144 points it gains
+1.8 times on two threads, 3.1 to 3.4 on four, 4.0 to 4.3 on six and 4.5 to 4.9 on twelve (up to 5.6
+times on 60-bit), and a product of 32,768 limbs an operand 1.8, 3.1 to 3.4, 3.7 to 4.3 and 4.6 to
+5.0 times.
 
 To measure a machine, the tuner times each field's values in pairs taken in turn and prints
 the tuning as the calls that make it:
