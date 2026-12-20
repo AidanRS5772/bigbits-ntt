@@ -4,11 +4,12 @@ Built with the `wgpu` feature, either tier runs on a GPU through wgpu (Vulkan, M
 products, convolutions and spectra, every prime's transforms and the CRT on the device. This is
 how that path works as built (`src/gpu.rs` and its WGSL: `gpu.wgsl` for the 30-bit tier,
 `gpu64.wgsl` with `gpu64_native.wgsl` or `gpu64_pairs.wgsl` for the 60-bit one). `cpu.md`
-is what each tier computes; this document assumes it. Every figure is an Apple M1's GPU through
-Metal, which shares the host's memory; no discrete card has been timed. A CUDA backend is a plan
-and nothing more (`docs/plans/cuda.md`), and so is moving these kernels to CubeCL, which would
-reach CUDA from the same source (`docs/plans/cubecl.md`). What the path does not do yet is in
-`docs/plans/open.md`.
+is what each tier computes; this document assumes it. Shared-memory figures are from an Apple M1's
+GPU through Metal (and Intel UHD 630 under Vulkan); discrete-GPU figures (2026-12-19) are from an
+NVIDIA L4 (24 GB GDDR6, PCIe Gen 3 x16) under Vulkan. A CUDA backend is a plan and nothing more
+(`docs/plans/cuda.md`, evaluated quantitatively in `.prof-opt/2026-12-19-avx512-nvidia/final.md`),
+and so is moving these kernels to CubeCL, which would reach CUDA from the same source
+(`docs/plans/cubecl.md`). What the path does not do yet is in `docs/plans/open.md`.
 
 ## 1. The ways in
 
@@ -29,7 +30,13 @@ reach CUDA from the same source (`docs/plans/cubecl.md`). What the path does not
 (`SHADER_INT64`), and on a GPU that shares the host's memory with buffers the kernels write and
 the host maps (`MAPPABLE_PRIMARY_BUFFERS`). The pipelines, each prime's tables and the buffers are
 kept for the process behind one lock, so one product runs at a time; the buffers are as large as
-the largest product run so far. Nothing of it goes through rayon's pool.
+the largest product run so far. Bind groups are cached in a leaf mutex (`Gpu::bind_groups`, capped
+at 512 entries, evicted immediately on buffer replacement, error rollback, `release_buffers`, and
+`DeviceSpectrum::drop`). Nothing of it goes through rayon's pool; on a discrete card
+(`!gpu.shared`), large readback copies (`>= 4 MiB`) fan across up to 4 OS threads via
+`std::thread::scope` when the caller's `Tuning` already allows multi-threading (`pool_from` /
+`pool_from64` is `Some` and `rayon::current_num_threads() > 1`), while `Tuning::preset(1)` stays
+single-threaded.
 
 ## 2. The device's words
 
@@ -204,6 +211,18 @@ differ, so only they are public; the rest are the crate's own (`history.md`, 202
 On the UHD 630 the device beats one thread's product from about 32,768 limbs an operand (by
 about half from there) and never beats twelve threads'.
 
+**On a discrete NVIDIA L4** (24 GB GDDR6, PCIe Gen 3 x16, Vulkan `1.4.312`, 2026-12-19): raw
+`wgpu` VRAM copy hits 231 GB/s (of 300 GB/s spec), D2H PCIe DMA hits 13.17 GB/s (99% of Gen 3
+x16), and the NTT passes already sustain 220–246 GB/s on GDDR6 and 565–960 GB/s in L4's 48 MiB L2.
+With bind-group caching and 4-thread discrete `MAP_READ` copy (multi-thread tuning), `carried@1M`
+takes 6.48 ms (30-bit) and 7.95 ms (60-bit under `x86_64::BASE`), dropping to **6.27 ms** at 1M,
+14.37 ms at 2M, and 31.45 ms at 4M with `device_native64 = 1, device_group64 = 256` (1.67x faster
+60-bit compute on L4; left off in `x86_64::BASE` because UHD 630 prefers `device_native64 = 0`).
+Because Vulkan compute and DMA already sit near hardware ceilings, a dedicated CUDA backend is not
+warranted for workloads up to ~2M limbs (~1.05–1.21x theoretical headroom at 1M) and would only
+pay on >=4M–64M+ limb workloads needing 99 KiB opt-in shared memory, >2 GiB flat buffers, async
+stream overlap, or headless CUDA-only containers without Vulkan ICDs.
+
 **Where the time goes** in a 30-bit product of 2^21 limbs: 42.6 ms of dispatches in 32, of which
 the paired forward passes are 48%, the backward 29%, the fused product passes 16% and the CRT 7%;
 the host's writes, encoding and read are about a fifth of the product. On shared memory a pass
@@ -230,8 +249,9 @@ that it was NOT checked where there is no adapter.
   or three tests.
 
 An x86-64 build holds the 30-bit tier's device to the CPU's lazy words with `==`: on an M1 under
-Rosetta on Metal, and natively on the i7's Intel UHD Graphics 630 under Mesa's Vulkan, where all
-of `tests::device` passes (2026-11-30, about 12 minutes on that device).
+Rosetta on Metal, natively on the i7's Intel UHD Graphics 630 under Mesa's Vulkan (2026-11-30,
+about 12 minutes on that device), and on an NVIDIA L4 under NVIDIA's Vulkan driver (2026-12-19, all
+23 `tests::device` passing including `test_device_parallel_readback_matches_cpu` at `>= 4 MiB`).
 
 ## 9. Rules the code keeps
 

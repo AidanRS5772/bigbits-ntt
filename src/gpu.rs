@@ -1983,6 +1983,8 @@ struct Gpu {
     shared: bool,
     layouts: HashMap<&'static str, (wgpu::BindGroupLayout, wgpu::PipelineLayout)>,
     stride: u64,
+    // Leaf cache of `(uniforms, Binds) -> BindGroup`; never locks `state` while held.
+    bind_groups: Mutex<HashMap<(wgpu::Buffer, Binds), wgpu::BindGroup>>,
     state: Mutex<State>,
 }
 
@@ -2138,7 +2140,21 @@ fn open() -> Option<Gpu> {
     }
     let align = limits.min_uniform_buffer_offset_alignment.max(4) as u64;
     let stride = (4 * CRT_WORDS.max(WORDS64) as u64).div_ceil(align) * align;
-    Some(Gpu { device, queue, name, limits, int64, broken, broken64, stray, shared, layouts, stride, state: Mutex::new(State::default()) })
+    Some(Gpu {
+        device,
+        queue,
+        name,
+        limits,
+        int64,
+        broken,
+        broken64,
+        stray,
+        shared,
+        layouts,
+        stride,
+        bind_groups: Mutex::new(HashMap::new()),
+        state: Mutex::new(State::default()),
+    })
 }
 
 const PARAM_WORDS: usize = 24;
@@ -2197,6 +2213,17 @@ fn as_bytes_mut<T: Word>(words: &mut [T]) -> &mut [u8] {
 }
 
 impl Gpu {
+    const BIND_GROUP_CAP: usize = 512;
+
+    fn clear_bind_groups(&self) {
+        self.bind_groups.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    fn evict_bind_groups(&self, buffer: &wgpu::Buffer) {
+        let mut cache = self.bind_groups.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|(uniforms, binds), _| uniforms != buffer && binds.bounds.iter().all(|b| &b.buffer != buffer));
+    }
+
     fn most(&self, storage: bool) -> u64 {
         let buffer = self.limits.max_buffer_size;
         if storage {
@@ -2214,7 +2241,9 @@ impl Gpu {
         if size > self.most(usage.contains(wgpu::BufferUsages::STORAGE)) {
             return Err(too_large(format!("{bytes} bytes are past the device's limits")));
         }
-        *slot = None;
+        if let Some(old) = slot.take() {
+            self.evict_bind_groups(&old);
+        }
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
         *slot = Some(buffer.clone());
         Ok(buffer)
@@ -2333,6 +2362,7 @@ impl Gpu {
                 state.tables[idx].core = prev_core;
                 state.tables[idx].stages.truncate(prev_stages);
             }
+            self.clear_bind_groups();
         } else {
             state.pending_pipelines.clear();
             state.pending_tables.clear();
@@ -3332,18 +3362,24 @@ impl<'g> Job<'g> {
             });
             wgpu::BindGroupEntry { binding, resource }
         }
-        let groups: Vec<wgpu::BindGroup> = self
-            .binds
-            .iter()
-            .map(|binds| {
-                let Binds { access, at: first, words, bounds } = binds;
-                let entries: Vec<_> = std::iter::once(params(*first, *words)).chain(bounds.iter().zip(first + 1..).map(|(bound, binding)| at(binding, bound))).collect();
-                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &gpu.layouts[*access].0, entries: &entries })
-            })
-            .collect();
+        let keys: Vec<(wgpu::Buffer, Binds)> = self.binds.into_iter().map(|binds| (uniforms.clone(), binds)).collect();
         for step in &self.steps {
             gpu.ensure_pipeline(state, &step.key);
         }
+        let mut cache = gpu.bind_groups.lock().unwrap_or_else(|e| e.into_inner());
+        let misses = keys.iter().filter(|key| !cache.contains_key(*key)).count();
+        if misses > 0 && cache.len() + misses > Gpu::BIND_GROUP_CAP {
+            cache.clear();
+        }
+        for key in &keys {
+            if !cache.contains_key(key) {
+                let Binds { access, at: first, words, bounds } = &key.1;
+                let entries: Vec<_> = std::iter::once(params(*first, *words)).chain(bounds.iter().zip(first + 1..).map(|(bound, binding)| at(binding, bound))).collect();
+                let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &gpu.layouts[*access].0, entries: &entries });
+                cache.insert(key.clone(), group);
+            }
+        }
+        let groups: Vec<&wgpu::BindGroup> = keys.iter().map(|key| &cache[key]).collect();
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         // Compute passes, broken where a copy comes between them.
         let (mut at, mut copies) = (0, self.copies.iter().peekable());
@@ -3358,7 +3394,7 @@ impl<'g> Job<'g> {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
             for step in &self.steps[at..stop] {
                 pass.set_pipeline(&state.pipelines[&step.key]);
-                pass.set_bind_group(0, &groups[step.binds], &[step.offset]);
+                pass.set_bind_group(0, groups[step.binds], &[step.offset]);
                 pass.dispatch_workgroups(step.grid[0], step.grid[1], step.grid[2]);
             }
             at = stop;
@@ -3499,7 +3535,8 @@ pub(crate) fn product(sizes: &NttSizes, a: &[u64], b: Option<&[u64]>, out: Out<'
         job.crt(&res, &limbs, len, 0, &crt, carry, group)?;
         Ok(limbs)
     };
-    run(t, bytes, work, |limbs| land(limbs, out, group as usize))
+    let threads = read_threads(gpu, t.pool_from);
+    run(t, bytes, work, |limbs| land(limbs, out, group as usize, threads))
 }
 
 /// 1D overlap-add chunked product on the device's 30-bit pool tier: uploads `short` once and
@@ -3588,12 +3625,13 @@ pub(crate) fn product_chunked32(
             }
 
             let mapped = job.submit(state, &out_buf, batch.out_bytes)?;
+            let threads = read_threads(gpu, t.pool_from);
             read(&mapped, batch.out_bytes, |bytes| {
                 for slot in &batch.slots {
                     let start = slot.out_offset as usize;
                     let end = start + slot.out_bytes as usize;
                     let overlap = if slot.base == 0 { 0 } else { s };
-                    land_chunk(&bytes[start..end], &mut out[slot.base..slot.base + slot.mi], overlap, &mut pending_top, group as usize);
+                    land_chunk_with(&bytes[start..end], &mut out[slot.base..slot.base + slot.mi], overlap, &mut pending_top, group as usize, threads);
                 }
             })?;
         }
@@ -3717,12 +3755,13 @@ pub(crate) fn product_chunked64(
             }
 
             let mapped = job.submit(state, &out_buf, batch.out_bytes)?;
+            let threads = read_threads(gpu, t.pool_from64);
             read(&mapped, batch.out_bytes, |bytes| {
                 for slot in &batch.slots {
                     let start = slot.out_offset as usize;
                     let end = start + slot.out_bytes as usize;
                     let overlap = if slot.base == 0 { 0 } else { s };
-                    land_chunk(&bytes[start..end], &mut out[slot.base..slot.base + slot.mi], overlap, &mut pending_top, group as usize);
+                    land_chunk_with(&bytes[start..end], &mut out[slot.base..slot.base + slot.mi], overlap, &mut pending_top, group as usize, threads);
                 }
             })?;
         }
@@ -3742,6 +3781,7 @@ fn clear_state_buffers(gpu: &Gpu) {
     let mut state = gpu.state.lock().unwrap_or_else(|e| e.into_inner());
     let (pipelines, uniforms) = (std::mem::take(&mut state.pipelines), state.uniforms.take());
     *state = State { pipelines, uniforms, ..Default::default() };
+    gpu.clear_bind_groups();
 }
 
 pub(crate) fn release_buffers() {
@@ -3881,7 +3921,9 @@ fn tables64<Q: NTTPrime64>(gpu: &Gpu, state: &mut State, n: usize, t: &Tuning) -
     if let Some(table) = state.tables64[Q::IDX].get(&odd).filter(|table| core <= 1 << table.cs) {
         return Ok(table.clone());
     }
-    state.tables64[Q::IDX].remove(&odd);
+    if let Some(old) = state.tables64[Q::IDX].remove(&odd) {
+        gpu.evict_bind_groups(&old.buffer);
+    }
     let mut job = Job::new(gpu, t);
     let table = TableSpec64::whole::<Q>(n, usize::MAX, core.trailing_zeros()).make::<Q>(&mut job, &mut None, &mut state.aux64)?;
     job.submit_wait(state)?;
@@ -3910,7 +3952,8 @@ fn whole_product64(n: usize, a: &[u64], b: Option<&[u64]>, out: Out<'_>, t: &Tun
         job.crt64(&res, &limbs, len, 0, n, &crt, carry, group)?;
         Ok(limbs)
     };
-    run(t, bytes, work, |limbs| land(limbs, out, group as usize))
+    let threads = read_threads(gpu, t.pool_from64);
+    run(t, bytes, work, |limbs| land(limbs, out, group as usize, threads))
 }
 
 fn one_table_product64(n: usize, a: &[u64], b: Option<&[u64]>, out: Out<'_>, t: &Tuning) -> Result<(), Declined> {
@@ -3928,6 +3971,7 @@ fn one_table_product64(n: usize, a: &[u64], b: Option<&[u64]>, out: Out<'_>, t: 
         let ops = Operands::up(gpu, state, a, b, 8 * n as u64, 8 * n as u64)?;
         let (first, b) = ((&ops.a, a.len()), ops.b());
         state.tables64 = Default::default();
+        gpu.clear_bind_groups();
         let mut res = Vec::new();
         for idx in 0..3 {
             let mut job = Job::new(gpu, t);
@@ -3944,7 +3988,8 @@ fn one_table_product64(n: usize, a: &[u64], b: Option<&[u64]>, out: Out<'_>, t: 
         let mut job = Job::new(gpu, t);
         job.crt64(&res, &out_buffer, len, 0, n, &CRT64.scaled(n), carry, group)?;
         let mapped = job.submit(state, &out_buffer, bytes)?;
-        read(&mapped, bytes, |limbs| land(limbs, out, group as usize))
+        let threads = read_threads(gpu, t.pool_from64);
+        read(&mapped, bytes, |limbs| land(limbs, out, group as usize, threads))
     })
 }
 
@@ -3964,11 +4009,76 @@ fn limbs_out_bytes(gpu: &Gpu, state: &mut State, bytes: u64) -> Result<wgpu::Buf
     gpu.ensure(&mut state.out, bytes, wgpu::BufferUsages::STORAGE | read)
 }
 
-fn spread(limbs: &[u8], out: [&mut [u64]; 3]) {
-    let ends = 8 * out[0].len();
-    for (k, limb) in out.into_iter().enumerate() {
-        as_bytes_mut(limb).copy_from_slice(&limbs[k * ends..(k + 1) * ends]);
+const PARALLEL_READ_MIN_BYTES: usize = 4 << 20;
+
+// Threads for copying out of a discrete GPU's mapped readback buffer. Unified/shared memory
+// (`gpu.shared`) and single-thread tunings (`pool.is_none()`) stay on the caller's thread.
+fn read_threads(gpu: &Gpu, pool: Option<usize>) -> usize {
+    if gpu.shared || pool.is_none() {
+        1
+    } else {
+        rayon::current_num_threads().clamp(1, 4)
     }
+}
+
+// Copy `src` into `dst`, fanning across `threads` OS threads via `std::thread::scope` when
+// `threads > 1` and the buffer is large enough to amortize thread wakeup (never via rayon, so a
+// caller holding `gpu.state` cannot deadlock by stealing another device call).
+fn copy_bytes(dst: &mut [u8], src: &[u8], threads: usize) {
+    debug_assert_eq!(dst.len(), src.len());
+    if threads <= 1 || dst.len() < PARALLEL_READ_MIN_BYTES {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let chunk = dst.len().div_ceil(threads).next_multiple_of(4096);
+    std::thread::scope(|scope| {
+        let mut dst_rest = dst;
+        let mut src_rest = src;
+        while dst_rest.len() > chunk {
+            let (d, dr) = dst_rest.split_at_mut(chunk);
+            let (s, sr) = src_rest.split_at(chunk);
+            scope.spawn(move || d.copy_from_slice(s));
+            dst_rest = dr;
+            src_rest = sr;
+        }
+        dst_rest.copy_from_slice(src_rest);
+    });
+}
+
+fn spread(limbs: &[u8], out: [&mut [u64]; 3], threads: usize) {
+    let ends = 8 * out[0].len();
+    if threads <= 1 || 3 * ends < PARALLEL_READ_MIN_BYTES {
+        for (k, limb) in out.into_iter().enumerate() {
+            as_bytes_mut(limb).copy_from_slice(&limbs[k * ends..(k + 1) * ends]);
+        }
+        return;
+    }
+    let chunk = ends.div_ceil(threads).next_multiple_of(4096);
+    let [lo, mid, hi] = out;
+    let (mut d0, mut d1, mut d2) = (as_bytes_mut(lo), as_bytes_mut(mid), as_bytes_mut(hi));
+    let (s0, rest) = limbs[..3 * ends].split_at(ends);
+    let (s1, s2) = rest.split_at(ends);
+    let (mut s0, mut s1, mut s2) = (s0, s1, s2);
+    std::thread::scope(|scope| {
+        while d0.len() > chunk {
+            let (a0, r0) = d0.split_at_mut(chunk);
+            let (a1, r1) = d1.split_at_mut(chunk);
+            let (a2, r2) = d2.split_at_mut(chunk);
+            let (b0, sr0) = s0.split_at(chunk);
+            let (b1, sr1) = s1.split_at(chunk);
+            let (b2, sr2) = s2.split_at(chunk);
+            scope.spawn(move || {
+                a0.copy_from_slice(b0);
+                a1.copy_from_slice(b1);
+                a2.copy_from_slice(b2);
+            });
+            (d0, d1, d2) = (r0, r1, r2);
+            (s0, s1, s2) = (sr0, sr1, sr2);
+        }
+        d0.copy_from_slice(s0);
+        d1.copy_from_slice(s1);
+        d2.copy_from_slice(s2);
+    });
 }
 
 // Apply each workgroup's two-limb carry tail from a device carrying CRT pass into `out` and `top`.
@@ -4016,13 +4126,13 @@ fn apply_carry_tails(out: &mut [u64], top: &mut u64, tails: &[[u8; 8]], group: u
 
 // The CRT's limbs into `out`: apart (lo, mid, hi in turn), or carried on the device (one limb a
 // coefficient, then each workgroup's two-limb carry tail).
-fn land(limbs: &[u8], out: Out<'_>, group: usize) {
+fn land(limbs: &[u8], out: Out<'_>, group: usize, threads: usize) {
     match out {
-        Out::Split(out) => spread(limbs, out),
+        Out::Split(out) => spread(limbs, out, threads),
         Out::Carried(out, top) => {
             let len = out.len();
             let groups = len.div_ceil(group);
-            as_bytes_mut(out).copy_from_slice(&limbs[..8 * len]);
+            copy_bytes(as_bytes_mut(out), &limbs[..8 * len], threads);
             *top = 0;
             let tails = limbs[8 * len..8 * (len + 2 * groups)].as_chunks::<8>().0;
             apply_carry_tails(out, top, tails, group);
@@ -4032,12 +4142,17 @@ fn land(limbs: &[u8], out: Out<'_>, group: usize) {
 
 // Land one GPU chunk's carrying-CRT output directly into `out_dst` (`mi` limbs), overlap-adding
 // `overlap` (`0` for chunk 0, `s` for chunks >= 1) limbs including the prior chunk's `pending_top`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn land_chunk(limbs: &[u8], out_dst: &mut [u64], overlap: usize, pending_top: &mut u64, group: usize) {
+    land_chunk_with(limbs, out_dst, overlap, pending_top, group, 1);
+}
+
+fn land_chunk_with(limbs: &[u8], out_dst: &mut [u64], overlap: usize, pending_top: &mut u64, group: usize, threads: usize) {
     let mi = out_dst.len();
     let groups = mi.div_ceil(group);
     let tails = limbs[8 * mi..8 * (mi + 2 * groups)].as_chunks::<8>().0;
     if overlap == 0 {
-        as_bytes_mut(out_dst).copy_from_slice(&limbs[..8 * mi]);
+        copy_bytes(as_bytes_mut(out_dst), &limbs[..8 * mi], threads);
         *pending_top = 0;
         apply_carry_tails(out_dst, pending_top, tails, group);
         return;
@@ -4062,7 +4177,7 @@ pub(crate) fn land_chunk(limbs: &[u8], out_dst: &mut [u64], overlap: usize, pend
         at += 1;
     }
     if at < mi {
-        as_bytes_mut(&mut out_dst[at..mi]).copy_from_slice(&limbs[8 * at..8 * mi]);
+        copy_bytes(as_bytes_mut(&mut out_dst[at..mi]), &limbs[8 * at..8 * mi], threads);
     }
     let mut top = carry;
     apply_carry_tails(out_dst, &mut top, tails, group);
@@ -4766,13 +4881,21 @@ impl NTTPrimeFn for PlanTable<'_, '_> {
     }
 }
 
-fn commit_table32(state: &mut State, built: PendingTable32) {
+fn commit_table32(gpu: &Gpu, state: &mut State, built: PendingTable32) {
     if built.core.is_none() && built.stages.is_empty() {
         return;
     }
     let slot = &mut state.tables[built.idx];
     let prev_stages = slot.stages.len();
-    let prev_core = if let Some(core) = built.core { slot.core.replace(core) } else { slot.core.clone() };
+    let prev_core = if let Some(core) = built.core {
+        let old = slot.core.replace(core);
+        if let Some((old_buf, _)) = &old {
+            gpu.evict_bind_groups(old_buf);
+        }
+        old
+    } else {
+        slot.core.clone()
+    };
     state.pending_tables.push(Table32Undo { idx: built.idx, prev_core, prev_stages });
     slot.stages.extend(built.stages);
 }
@@ -4791,7 +4914,7 @@ fn ensure_tables32(gpu: &Gpu, state: &mut State, t: &Tuning, sizes: &NttSizes) -
             job.send(state)?;
         }
         for built in pending {
-            commit_table32(state, built);
+            commit_table32(gpu, state, built);
         }
     }
     Ok(sizes
@@ -4812,7 +4935,7 @@ fn ensure_table32<P: NTTPrime32>(gpu: &Gpu, state: &mut State, t: &Tuning, n: us
     if !job.steps.is_empty() {
         job.send(state)?;
     }
-    commit_table32(state, built);
+    commit_table32(gpu, state, built);
     Ok((Prime::of::<P>(), have_tables32(&state.tables[P::IDX], n).expect("table was just built")))
 }
 
@@ -4823,6 +4946,18 @@ fn ensure_table32<P: NTTPrime32>(gpu: &Gpu, state: &mut State, t: &Tuning, n: us
 /// eight on the 60-bit.
 pub(crate) struct DeviceSpectrum {
     buffers: Vec<wgpu::Buffer>,
+}
+
+impl Drop for DeviceSpectrum {
+    fn drop(&mut self) {
+        if self.buffers.is_empty() {
+            return;
+        }
+        if let Some(gpu) = GPU.get().and_then(|g| g.as_ref()) {
+            let mut cache = gpu.bind_groups.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|(_, binds), _| !binds.bounds.iter().any(|b| self.buffers.contains(&b.buffer)));
+        }
+    }
 }
 
 impl std::fmt::Debug for DeviceSpectrum {
@@ -5398,7 +5533,9 @@ pub(crate) fn spectrum_invert32(sizes: &NttSizes, s: &DeviceSpectrum, crt: &Scal
         job.crt(&res, &limbs, len, from, crt, false, crt_group)?;
         Ok(limbs)
     };
-    run(t, 24 * len as u64, work, |limbs| spread(limbs, out))
+    let gpu = device()?;
+    let threads = read_threads(gpu, t.pool_from);
+    run(t, 24 * len as u64, work, |limbs| spread(limbs, out, threads))
 }
 
 /// The same on the three 60-bit primes at n points, first brought under p where a forward transform
@@ -5420,7 +5557,9 @@ pub(crate) fn spectrum_invert64(n: usize, s: &DeviceSpectrum, wide: bool, crt: &
         job.crt64(&s.buffers, &limbs, len, from, n, crt, false, crt_group)?;
         Ok(limbs)
     };
-    run(t, 24 * len as u64, work, |limbs| spread(limbs, out))
+    let gpu = device()?;
+    let threads = read_threads(gpu, t.pool_from64);
+    run(t, 24 * len as u64, work, |limbs| spread(limbs, out, threads))
 }
 
 /// Every submission done: for the profiles, which time calls the host does not wait for (a

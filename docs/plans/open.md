@@ -8,11 +8,10 @@ so anything here that a caller would see waits on that.
 
 ## Targets
 
-- **AVX-512 has never run**, in either tier: neither development machine has it. On the first
-  CPU with AVX-512F (and DQ) the suite checks its lanes (`guides/testing.md`), and the 30-bit
-  tier's sixteen lanes and the 60-bit tier's eight want timing against AVX2's (a build with
-  `+avx2` alone is the answer where AVX2 wins). x86-64's presets and cost table are the i7's,
-  an AVX2 machine.
+- **AVX-512 presets and IFMA.** AVX-512F+DQ was verified, profiled, and optimized on Cascade Lake
+  Xeon (2026-12-19, `.prof-opt/2026-12-19-avx512-nvidia/final.md`), beating AVX2 by 1.19–1.23x
+  across both tiers; x86-64's presets and cost table are still the i7's (AVX2), and AVX-512 IFMA
+  (`+avx512ifma`) on Ice Lake / Zen 4+ has not yet been timed.
 - **WebAssembly is timed only under V8 on the M1.**
 - **The build without `std` has run only on targets that have it** (x86-64 Linux, and checked
   for AArch64 and wasm32): no bare-metal target is installed on either machine. Known ahead:
@@ -43,9 +42,14 @@ so anything here that a caller would see waits on that.
 
 ## The GPU
 
-- **A discrete card.** Every figure is from shared memory, where transfers cost little; on a card
-  with its own memory the bytes crossing the bus would be time, and rows and out of core have been
-  tested but not timed against a bus.
+- **Discrete-GPU preset split and large (`>64 MiB`) uploads.** An NVIDIA L4 (24 GB GDDR6, PCIe
+  Gen 3 x16, Vulkan) was verified and profiled on 2026-12-19
+  (`.prof-opt/2026-12-19-avx512-nvidia/final.md`): bind-group caching and 4-thread discrete
+  `MAP_READ` copy landed, and Vulkan compute/DMA already nears hardware ceilings up to ~2M limbs.
+  Remaining discrete-card items: deciding x86-64 defaults (`device_native64 = 1, device_group64 =
+  256` wins 1.19–1.28x on L4 60-bit but regresses Intel UHD 630 iGPU), persistent `MAP_WRITE`
+  upload staging past 64 MiB (where `queue.write_buffer` slows down), and timing row-split /
+  out-of-core across the PCIe bus.
 - **A spectrum past the device's memory** (held as rows, as a product is). Today
   `device_storage` is a `Device` error there.
 - **Lent tables on the device.** The device makes and keeps its own, and its calls allocate: a

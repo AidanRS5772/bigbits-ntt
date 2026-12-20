@@ -107,6 +107,15 @@ pub(crate) const fn pow2_mod64(e: i64, p: u64) -> u64 {
 pub(crate) trait Sink {
     // SAFETY: the outputs hold coefficient t.
     unsafe fn put(&mut self, t: usize, limbs: [u64; 3], out: [*mut u64; 3]);
+    #[cfg(target_pointer_width = "64")]
+    #[inline(always)]
+    unsafe fn put8(&mut self, t: usize, l0: [u64; 8], l1: [u64; 8], l2: [u64; 8], out: [*mut u64; 3]) {
+        let mut i = 0;
+        while i < 8 {
+            self.put(t + i, [l0[i], l1[i], l2[i]], out);
+            i += 1;
+        }
+    }
 }
 
 pub(crate) struct Split;
@@ -117,6 +126,13 @@ impl Sink for Split {
         *lo.add(t) = l0;
         *mid.add(t) = l1;
         *hi.add(t) = l2;
+    }
+    #[cfg(target_pointer_width = "64")]
+    #[inline(always)]
+    unsafe fn put8(&mut self, t: usize, l0: [u64; 8], l1: [u64; 8], l2: [u64; 8], [lo, mid, hi]: [*mut u64; 3]) {
+        core::ptr::copy_nonoverlapping(l0.as_ptr(), lo.add(t), 8);
+        core::ptr::copy_nonoverlapping(l1.as_ptr(), mid.add(t), 8);
+        core::ptr::copy_nonoverlapping(l2.as_ptr(), hi.add(t), 8);
     }
 }
 
@@ -384,11 +400,44 @@ unsafe fn digit_range<V: Lanes, B: Block, G: Flag, const J: usize>(crt: &ScaledC
     }
 }
 
+#[cold]
+#[inline(never)]
+unsafe fn digit_tail<B: Block, G: Flag, const J: usize>(crt: &ScaledCrt32, res: *const u32, digit: *mut u32, whole: usize, cnt: usize) {
+    digit_range::<u32, B, G, J>(crt, res, digit, (whole, cnt));
+}
+
 #[inline(always)]
 unsafe fn digit_block<V: Lanes, B: Block, G: Flag, const J: usize>(crt: &ScaledCrt32, res: *const u32, digit: *mut u32, cnt: usize) {
     let whole = cnt - cnt % V::N;
     digit_range::<V, B, G, J>(crt, res, digit, (0, whole));
-    digit_range::<u32, B, G, J>(crt, res, digit, (whole, cnt));
+    if whole < cnt {
+        digit_tail::<B, G, J>(crt, res, digit, whole, cnt);
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn assemble_tail<B: Block, G: Flag, S: Sink, const K: usize>(
+    crt: &ScaledCrt32,
+    block: *const u32,
+    from: usize,
+    cnt: usize,
+    at: usize,
+    out: [*mut u64; 3],
+    sink: &mut S,
+) {
+    let mut t = from;
+    while t < cnt {
+        let mut x = [0u32; K];
+        let mut j = 0;
+        while j < K {
+            x[j] = *block.add(j * B::N + t);
+            j += 1;
+        }
+        let limbs = assemble::<K>(crt, x);
+        sink.put(at + t, if G::ON { sub192(limbs, crt.offset) } else { limbs }, out);
+        t += 1;
+    }
 }
 
 #[inline(always)]
@@ -420,17 +469,46 @@ unsafe fn crt_on<V: Lanes, B: Block, G: Flag, S: Sink, const K: usize>(
         if K == 6 {
             digit_block::<V, B, G, 5>(crt, res[5].as_ptr().add(at), block, cnt);
         }
-        let mut t = 0;
-        while t < cnt {
-            let mut x = [0u32; K];
-            let mut j = 0;
-            while j < K {
-                x[j] = *block.add(j * B::N + t);
-                j += 1;
+        #[cfg(target_pointer_width = "64")]
+        if V::WIDE_CRT {
+            let whole = cnt & !7;
+            let mut t = 0;
+            while t < whole {
+                let (l0, l1, l2) = V::assemble_wide8::<K>(&crt.p, crt.wide.0, crt.wide.1, crt.offset, G::ON, block, B::N, t);
+                sink.put8(at + t, l0, l1, l2, out);
+                t += 8;
             }
-            let limbs = assemble::<K>(crt, x);
-            sink.put(at + t, if G::ON { sub192(limbs, crt.offset) } else { limbs }, out);
-            t += 1;
+            if whole < cnt {
+                assemble_tail::<B, G, S, K>(crt, block, whole, cnt, at, out, sink);
+            }
+        } else {
+            let mut t = 0;
+            while t < cnt {
+                let mut x = [0u32; K];
+                let mut j = 0;
+                while j < K {
+                    x[j] = *block.add(j * B::N + t);
+                    j += 1;
+                }
+                let limbs = assemble::<K>(crt, x);
+                sink.put(at + t, if G::ON { sub192(limbs, crt.offset) } else { limbs }, out);
+                t += 1;
+            }
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            let mut t = 0;
+            while t < cnt {
+                let mut x = [0u32; K];
+                let mut j = 0;
+                while j < K {
+                    x[j] = *block.add(j * B::N + t);
+                    j += 1;
+                }
+                let limbs = assemble::<K>(crt, x);
+                sink.put(at + t, if G::ON { sub192(limbs, crt.offset) } else { limbs }, out);
+                t += 1;
+            }
         }
         at += cnt;
     }

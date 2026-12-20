@@ -263,8 +263,9 @@ products a coefficient for five primes and twenty-one for six, with each 1/n and
 the first constant (a size's inverse is a shift and its odd part's constant, about 50 ns). The
 digits are made in lanes over a block of `crt_block` coefficients (256), a digit at a time, so a
 pass holds only that digit's constants; the limbs are made from them with 128-bit products on
-64-bit targets and from 32-bit words elsewhere. About 3.4 ns a coefficient for five primes,
-near a tenth of a product.
+64-bit targets (vectorized 8-wide in pure AVX-512F via `Avx512::assemble_wide8`, ~5.2 ns a
+coefficient on Cascade Lake Xeon) and from 32-bit words elsewhere. About 3.4 ns a coefficient for
+five primes on the M1, near a tenth of a product.
 
 The signed form (`Bound::Signed`, for spectra) adds 2^bits mod each prime before the digits and
 takes 2^bits off the 192-bit value after, so a negative coefficient comes out as two's
@@ -290,8 +291,10 @@ Under SGX nothing is asked (CPUID faults in an enclave) and the kernels run a la
 asked for here with everything it brings.
 
 AVX2 runs natively on the i7 (a Core i7-8750H), both asked of the CPU and compiled in, and agrees
-with the one-lane form there. AVX-512 has never run. It compiles, its shuffle tables are checked,
-and the suite checks its lanes on the first CPU with AVX-512F that runs it.
+with the one-lane form there. AVX-512 (F and DQ) was verified and benchmarked on a Cascade Lake
+Xeon (2026-12-19, full suite + 500-case `test_any_tuning` + runtime `generic` dispatch): at 1M
+limbs, AVX-512 is 1.23x faster than AVX2 on 30-bit `pool_product` (1t) and 1.19x faster on 60-bit
+`wide_product` (1t, 1.16–1.19x at 8t).
 
 ### 2.8 Measured
 
@@ -468,8 +471,11 @@ Each odd part beyond 1, 3, 5, 9 and 15 was built and timed against padding to th
 
 `Lanes64` is the tier's vector trait: one word, WebAssembly's two, AVX2's four, AVX-512's eight
 (F and DQ). NEON has no 64-bit multiply, so AArch64 runs a word at a time. None of the vector
-sets has the high half of a 64 by 64 product, so each makes it of four 32 by 32 products. Under
-WebAssembly the two lanes are 1.2 to 1.3 times a word at a time.
+sets has the high half of a 64 by 64 product, so each makes it of four 32 by 32 products
+(`Avx2x64` and `Avx512x64` use `vpshufd $0xF5` with an overflow-free carry reduction so LLVM keeps
+splat-multiplier `mul_hi` vectorized rather than scalarizing to `mulq`, and override `mul_lo_p` /
+`sub_mul_lo_p` / `sub_mul_hi_p` for `p = 1 + ph·2^32`). Under WebAssembly the two lanes are 1.2 to
+1.3 times a word at a time.
 
 On the i7 (2026-11-30) AVX2's four lanes and a word at a time are level on what a caller runs, and
 AVX2 stays the build's form. A whole 60-bit product of 32,768 to 2^21 limbs is within 1% either way

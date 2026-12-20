@@ -305,6 +305,24 @@ pub(crate) trait Lanes: Copy {
     // Asks for the line at `ptr` (`ahead`): NEON, AVX2 and AVX-512 do; one lane and WebAssembly not.
     #[inline(always)]
     fn prefetch(_ptr: *const u32) {}
+    // Whether this backend provides an 8-wide vectorized 30-bit CRT limb assembly (`assemble_wide8`).
+    #[cfg_attr(not(target_pointer_width = "64"), allow(dead_code))]
+    const WIDE_CRT: bool = false;
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(target_pointer_width = "64"), allow(dead_code))]
+    unsafe fn assemble_wide8<const K: usize>(
+        _p: &[u32; 6],
+        _two: u64,
+        _four: (u64, u64),
+        _offset: [u64; 3],
+        _signed: bool,
+        _block: *const u32,
+        _stride: usize,
+        _t: usize,
+    ) -> ([u64; 8], [u64; 8], [u64; 8]) {
+        unreachable!()
+    }
 }
 
 pub(crate) const MAX_LANES: usize = 16;
@@ -901,6 +919,105 @@ impl Lanes for Avx512 {
             let order = _mm512_loadu_si512(Self::REVERSE.as_ptr() as *const _);
             Avx512(_mm512_permutexvar_epi32(order, self.0))
         }
+    }
+    const WIDE_CRT: bool = true;
+    #[inline(always)]
+    unsafe fn assemble_wide8<const K: usize>(
+        p: &[u32; 6],
+        two: u64,
+        four: (u64, u64),
+        offset: [u64; 3],
+        signed: bool,
+        block: *const u32,
+        stride: usize,
+        t: usize,
+    ) -> ([u64; 8], [u64; 8], [u64; 8]) {
+        use core::arch::x86_64::*;
+        #[inline(always)]
+        unsafe fn mul60x60(a: __m512i, b_lo: __m512i, b_hi: __m512i) -> (__m512i, __m512i) {
+            let ah = _mm512_shuffle_epi32::<0xF5>(a);
+            let ll = _mm512_mul_epu32(a, b_lo);
+            let lh = _mm512_mul_epu32(a, b_hi);
+            let hl = _mm512_mul_epu32(ah, b_lo);
+            let hh = _mm512_mul_epu32(ah, b_hi);
+            let sum = _mm512_add_epi64(_mm512_srli_epi64::<32>(ll), _mm512_add_epi64(lh, hl));
+            let lo = _mm512_mask_blend_epi32(0xAAAA, ll, _mm512_slli_epi64::<32>(sum));
+            let hi = _mm512_add_epi64(hh, _mm512_srli_epi64::<32>(sum));
+            (lo, hi)
+        }
+        #[inline(always)]
+        unsafe fn mul60x64(a: __m512i, b_lo: __m512i, b_hi: __m512i, low: __m512i) -> (__m512i, __m512i) {
+            let ah = _mm512_shuffle_epi32::<0xF5>(a);
+            let ll = _mm512_mul_epu32(a, b_lo);
+            let lh = _mm512_mul_epu32(a, b_hi);
+            let hl = _mm512_mul_epu32(ah, b_lo);
+            let hh = _mm512_mul_epu32(ah, b_hi);
+            let s = _mm512_add_epi64(lh, _mm512_srli_epi64::<32>(ll));
+            let u = _mm512_add_epi64(hl, _mm512_and_si512(s, low));
+            let lo = _mm512_mask_blend_epi32(0xAAAA, ll, _mm512_slli_epi64::<32>(u));
+            let hi = _mm512_add_epi64(_mm512_add_epi64(hh, _mm512_srli_epi64::<32>(s)), _mm512_srli_epi64::<32>(u));
+            (lo, hi)
+        }
+        #[inline(always)]
+        unsafe fn mul30x64(a: __m512i, b_lo: __m512i, b_hi: __m512i) -> (__m512i, __m512i) {
+            let ll = _mm512_mul_epu32(a, b_lo);
+            let lh = _mm512_mul_epu32(a, b_hi);
+            let s = _mm512_add_epi64(_mm512_srli_epi64::<32>(ll), lh);
+            let lo = _mm512_mask_blend_epi32(0xAAAA, ll, _mm512_slli_epi64::<32>(s));
+            let hi = _mm512_srli_epi64::<32>(s);
+            (lo, hi)
+        }
+        let splat = |v: u64| _mm512_set1_epi64(v as i64);
+        let ld = |j: usize| _mm512_cvtepu32_epi64(_mm256_loadu_si256(block.add(j * stride + t) as *const _));
+        let (x0, x1, x2, x3, x4) = (ld(0), ld(1), ld(2), ld(3), ld(4));
+        let d0 = _mm512_add_epi64(x0, _mm512_mul_epu32(x1, splat(p[0] as u64)));
+        let d1 = _mm512_add_epi64(x2, _mm512_mul_epu32(x3, splat(p[2] as u64)));
+        let d2 = if K == 6 {
+            _mm512_add_epi64(x4, _mm512_mul_epu32(ld(5), splat(p[4] as u64)))
+        } else {
+            x4
+        };
+        let (mid_lo, mid_hi) = mul60x60(d1, splat(two as u32 as u64), splat(two >> 32));
+        let (f0l, f0h) = (splat(four.0 as u32 as u64), splat(four.0 >> 32));
+        let (f1l, f1h) = (splat(four.1 as u32 as u64), splat(four.1 >> 32));
+        let (top_lo_0, top_lo_1, top_hi_0, top_hi_1) = if K == 6 {
+            let low = splat(0xffff_ffff);
+            let (a0, a1) = mul60x64(d2, f0l, f0h, low);
+            let (b0, b1) = mul60x60(d2, f1l, f1h);
+            (a0, a1, b0, b1)
+        } else {
+            let (a0, a1) = mul30x64(d2, f0l, f0h);
+            let (b0, b1) = mul30x64(d2, f1l, f1h);
+            (a0, a1, b0, b1)
+        };
+        let one = splat(1);
+        let s0 = _mm512_add_epi64(d0, mid_lo);
+        let c0 = _mm512_cmplt_epu64_mask(s0, d0);
+        let mut l0 = _mm512_add_epi64(s0, top_lo_0);
+        let c1 = _mm512_cmplt_epu64_mask(l0, s0);
+        let s1 = _mm512_add_epi64(mid_hi, top_lo_1);
+        let s1 = _mm512_mask_add_epi64(s1, c0, s1, one);
+        let s1 = _mm512_mask_add_epi64(s1, c1, s1, one);
+        let mut l1 = _mm512_add_epi64(s1, top_hi_0);
+        let c2 = _mm512_cmplt_epu64_mask(l1, s1);
+        let mut l2 = _mm512_mask_add_epi64(top_hi_1, c2, top_hi_1, one);
+        if signed {
+            let (o0, o1, o2) = (splat(offset[0]), splat(offset[1]), splat(offset[2]));
+            let zero = _mm512_setzero_si512();
+            let b0 = _mm512_cmplt_epu64_mask(l0, o0);
+            l0 = _mm512_sub_epi64(l0, o0);
+            let b1 = _mm512_cmplt_epu64_mask(l1, o1);
+            let t1 = _mm512_sub_epi64(l1, o1);
+            let b1x = _mm512_mask_cmpeq_epu64_mask(b0, t1, zero);
+            l1 = _mm512_mask_sub_epi64(t1, b0, t1, one);
+            let t2 = _mm512_sub_epi64(l2, o2);
+            l2 = _mm512_mask_sub_epi64(t2, b1 | b1x, t2, one);
+        }
+        let (mut r0, mut r1, mut r2) = ([0u64; 8], [0u64; 8], [0u64; 8]);
+        _mm512_storeu_si512(r0.as_mut_ptr() as *mut _, l0);
+        _mm512_storeu_si512(r1.as_mut_ptr() as *mut _, l1);
+        _mm512_storeu_si512(r2.as_mut_ptr() as *mut _, l2);
+        (r0, r1, r2)
     }
 }
 
@@ -1928,13 +2045,15 @@ impl Lanes64 for Avx2x64 {
     fn mul_hi(self, rhs: Self) -> Self {
         use core::arch::x86_64::*;
         unsafe {
+            // Shuffle odd 32-bit halves with `vpshufd` so LLVM keeps `vpmuludq` vectorized
+            // rather than folding splat `rhs` into scalar `mulq`.
             let (a, b, low) = (self.0, rhs.0, _mm256_set1_epi64x(0xffff_ffff));
-            let (ah, bh) = (_mm256_srli_epi64::<32>(a), _mm256_srli_epi64::<32>(b));
+            let (ah, bh) = (_mm256_shuffle_epi32::<0xF5>(a), _mm256_shuffle_epi32::<0xF5>(b));
             let (ll, lh) = (_mm256_mul_epu32(a, b), _mm256_mul_epu32(a, bh));
             let (hl, hh) = (_mm256_mul_epu32(ah, b), _mm256_mul_epu32(ah, bh));
-            let mid = _mm256_add_epi64(_mm256_srli_epi64::<32>(ll), _mm256_add_epi64(_mm256_and_si256(lh, low), _mm256_and_si256(hl, low)));
-            let carried = _mm256_add_epi64(_mm256_srli_epi64::<32>(lh), _mm256_srli_epi64::<32>(hl));
-            Avx2x64(_mm256_add_epi64(_mm256_add_epi64(hh, carried), _mm256_srli_epi64::<32>(mid)))
+            let t = _mm256_add_epi64(lh, _mm256_srli_epi64::<32>(ll));
+            let u = _mm256_add_epi64(hl, _mm256_and_si256(t, low));
+            Avx2x64(_mm256_add_epi64(_mm256_add_epi64(hh, _mm256_srli_epi64::<32>(t)), _mm256_srli_epi64::<32>(u)))
         }
     }
     #[inline(always)]
@@ -2069,13 +2188,23 @@ impl Lanes64 for Avx512x64 {
     fn mul_hi(self, rhs: Self) -> Self {
         use core::arch::x86_64::*;
         unsafe {
+            // Shuffle odd 32-bit halves with `vpshufd` so LLVM keeps `vpmuludq` vectorized
+            // rather than folding splat `rhs` into scalar `mulq`.
             let (a, b, low) = (self.0, rhs.0, _mm512_set1_epi64(0xffff_ffff));
-            let (ah, bh) = (_mm512_srli_epi64::<32>(a), _mm512_srli_epi64::<32>(b));
+            let (ah, bh) = (_mm512_shuffle_epi32::<0xF5>(a), _mm512_shuffle_epi32::<0xF5>(b));
             let (ll, lh) = (_mm512_mul_epu32(a, b), _mm512_mul_epu32(a, bh));
             let (hl, hh) = (_mm512_mul_epu32(ah, b), _mm512_mul_epu32(ah, bh));
-            let mid = _mm512_add_epi64(_mm512_srli_epi64::<32>(ll), _mm512_add_epi64(_mm512_and_si512(lh, low), _mm512_and_si512(hl, low)));
-            let carried = _mm512_add_epi64(_mm512_srli_epi64::<32>(lh), _mm512_srli_epi64::<32>(hl));
-            Avx512x64(_mm512_add_epi64(_mm512_add_epi64(hh, carried), _mm512_srli_epi64::<32>(mid)))
+            let t = _mm512_add_epi64(lh, _mm512_srli_epi64::<32>(ll));
+            let u = _mm512_add_epi64(hl, _mm512_and_si512(t, low));
+            Avx512x64(_mm512_add_epi64(_mm512_add_epi64(hh, _mm512_srli_epi64::<32>(t)), _mm512_srli_epi64::<32>(u)))
+        }
+    }
+    #[inline(always)]
+    fn mul_lo_p(self, p: Self) -> Self {
+        use core::arch::x86_64::*;
+        unsafe {
+            let ph = _mm512_srli_epi64::<32>(p.0);
+            Avx512x64(_mm512_add_epi64(self.0, _mm512_slli_epi64::<32>(_mm512_mul_epu32(self.0, ph))))
         }
     }
     #[inline(always)]
@@ -2086,6 +2215,28 @@ impl Lanes64 for Avx512x64 {
             let xh = _mm512_srli_epi64::<32>(self.0);
             let mid = _mm512_add_epi64(xh, _mm512_mul_epu32(self.0, ph));
             Avx512x64(_mm512_add_epi64(_mm512_mul_epu32(xh, ph), _mm512_srli_epi64::<32>(mid)))
+        }
+    }
+    #[inline(always)]
+    fn sub_mul_lo_p(self, q: Self, p: Self) -> Self {
+        use core::arch::x86_64::*;
+        unsafe {
+            let ph = _mm512_srli_epi64::<32>(p.0);
+            let t = _mm512_sub_epi64(self.0, q.0);
+            Avx512x64(_mm512_sub_epi64(t, _mm512_slli_epi64::<32>(_mm512_mul_epu32(q.0, ph))))
+        }
+    }
+    #[inline(always)]
+    fn sub_mul_hi_p(self, m: Self, p: Self) -> Self {
+        use core::arch::x86_64::*;
+        unsafe {
+            let ph = _mm512_srli_epi64::<32>(p.0);
+            let xh = _mm512_srli_epi64::<32>(m.0);
+            let mid = _mm512_add_epi64(xh, _mm512_mul_epu32(m.0, ph));
+            let neg_ph = _mm512_sub_epi64(_mm512_set1_epi64(1i64 << 32), ph);
+            let t = _mm512_sub_epi64(self.0, _mm512_srli_epi64::<32>(mid));
+            let t = _mm512_add_epi64(t, _mm512_mul_epu32(xh, neg_ph));
+            Avx512x64(_mm512_sub_epi64(t, _mm512_slli_epi64::<32>(xh)))
         }
     }
     #[inline(always)]

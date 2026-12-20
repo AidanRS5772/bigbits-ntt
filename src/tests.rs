@@ -5258,6 +5258,51 @@ mod device {
         }
     }
 
+    // Exercise the discrete-GPU parallel `MAP_READ` readback path (`>= 4 MiB`, non-page-multiple
+    // limb counts) for both carried (`copy_bytes`) and split (`spread`) outputs on 30-bit and
+    // 60-bit tiers, verifying bit-exact agreement with the CPU.
+    #[test]
+    fn test_device_parallel_readback_matches_cpu() {
+        if !here("test_device_parallel_readback_matches_cpu") {
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(0x6060);
+        // Carried: 262_145 + 262_145 = 524_290 limbs (> 4 MiB, non-page-multiple).
+        let n_car = 262_145usize;
+        let a_car: Vec<u64> = (0..n_car).map(|_| rng.gen()).collect();
+        let b_car: Vec<u64> = (0..n_car).map(|_| rng.gen()).collect();
+        for &(base, wide) in &[(DEVICE, None), (DEVICE64, Some(0))] {
+            let gpu_t = base.with_wide(wide).with_pool_from(Some(0)).with_pool_from64(Some(0));
+            let cpu_t = gpu_t.with_device_from(None);
+            let pg = Product::new(n_car, n_car, &gpu_t).unwrap();
+            let pc = Product::new(n_car, n_car, &cpu_t).unwrap();
+            let (mut out_g, mut out_c) = (vec![0u64; 2 * n_car], vec![0u64; 2 * n_car]);
+            let before = gpu::PRODUCTS.get();
+            let top_g = pg.mul(&a_car, &b_car, &mut out_g, &mut vec![0u64; pg.scratch_len()]);
+            assert!(gpu::PRODUCTS.get() > before, "carried parallel readback declined on device");
+            let top_c = pc.mul(&a_car, &b_car, &mut out_c, &mut vec![0u64; pc.scratch_len()]);
+            assert!(out_g == out_c && top_g == top_c, "carried parallel readback mismatch (wide={wide:?})");
+        }
+        // Split: 174_765 + 174_765 - 1 = 349_529 limbs x 3 (> 8 MiB, non-page-multiple).
+        let n_spl = 174_765usize;
+        let len_spl = 2 * n_spl - 1;
+        let a_spl: Vec<u64> = (0..n_spl).map(|_| rng.gen()).collect();
+        let b_spl: Vec<u64> = (0..n_spl).map(|_| rng.gen()).collect();
+        for &(base, wide) in &[(DEVICE, None), (DEVICE64, Some(0))] {
+            let gpu_t = base.with_wide(wide).with_pool_from(Some(0)).with_pool_from64(Some(0));
+            let cpu_t = gpu_t.with_device_from(None);
+            let (mut lo_g, mut mid_g, mut hi_g) = (vec![0u64; len_spl], vec![0u64; len_spl], vec![0u64; len_spl]);
+            let (mut lo_c, mut mid_c, mut hi_c) = (vec![0u64; len_spl], vec![0u64; len_spl], vec![0u64; len_spl]);
+            let mut sg = vec![0u64; ntt_product_scratch_len(n_spl, n_spl, &gpu_t).unwrap()];
+            let mut sc = vec![0u64; ntt_product_scratch_len(n_spl, n_spl, &cpu_t).unwrap()];
+            let before = gpu::PRODUCTS.get();
+            ntt_product(&a_spl, Some(&b_spl), &mut lo_g, &mut mid_g, &mut hi_g, &mut sg, &gpu_t).unwrap();
+            assert!(gpu::PRODUCTS.get() > before, "split parallel readback declined on device");
+            ntt_product(&a_spl, Some(&b_spl), &mut lo_c, &mut mid_c, &mut hi_c, &mut sc, &cpu_t).unwrap();
+            assert!(lo_g == lo_c && mid_g == mid_c && hi_g == hi_c, "split parallel readback mismatch (wide={wide:?})");
+        }
+    }
+
     // OPT-04: GPU 60-bit carrying CRT in `Mode64::Rows` and `Mode64::Out`, explicitly covering
     // Hazard #3 (straddling `total` strictly inside a workgroup with max carry into `top`,
     // including `count == 1`, interior, `count == group - 1`, and exact boundary `count == 0`),
